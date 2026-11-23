@@ -340,6 +340,22 @@ class PySearch:
             bp_tolerance: float,
         ) -> "PySearch.BeliefPropagation": ...
 
+    @final
+    class NeuralRelaxedMdd(PySearch):
+        __match_args__ = ("destroy_kind", "destroy_fraction", "width")
+        @property
+        def destroy_kind(self) -> PyDestroyKind: ...
+        @property
+        def destroy_fraction(self) -> float: ...
+        @property
+        def width(self) -> int: ...
+        def __new__(
+            cls,
+            destroy_kind: PyDestroyKind,
+            destroy_fraction: float,
+            width: int,
+        ) -> "PySearch.NeuralRelaxedMdd": ...
+
 @final
 class PySolveConfig:
     search: PySearch
