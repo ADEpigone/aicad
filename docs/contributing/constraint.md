@@ -15,10 +15,12 @@ therefore has to be added to this crate; it cannot be plugged in from another on
 1. **Write the module** `src/constraints/<name>.rs`, with the `//!` header sections of the
    existing ones: meaning, how it compiles (property update, node merging, edge filtering), design
    notes, example. Say what an empty scope, a repeated variable and a changed domain do.
-2. **Implement `Constraint`** and a private property type implementing `ConstraintProperty`. The
+2. **Implement `Constraint` and `Propagator`**, and a property type implementing `Property` (the
+   `Propagator::Property` associated type). The
    constructor should panic, with a clear message, on input that cannot mean anything.
    `is_satisfied` is the specification: everything else is an implementation of it that can be wrong.
-3. **Declare it** in `src/constraints/mod.rs` and add a builder in `builders.rs` that creates the
+3. **Declare it** in `src/constraints/mod.rs` (module, re-exports, and the `sealed::Sealed` impls
+   of the constraint and of its property) and add a builder in `builders.rs` that creates the
    constraint and adds it to a `Problem`.
 4. **Add a variant to `ConstraintShapeKey`** (in `src/modelling/constraint.rs`) and to `arity`, and
    return it from `structural_key`. The key must hold everything the compiled structure depends on
@@ -26,14 +28,18 @@ therefore has to be added to this crate; it cannot be plugged in from another on
    share a structure.
 5. **Rebuild it in the arena**: add the case to `instantiate_constraint` in `src/mdd/arena.rs`. The
    match is exhaustive, so the compiler points at it.
-6. **Expose it to Python**:
+6. **Wire it into the compiler**: add a variant to the `Compiled` enum in `src/mdd/compiler.rs`,
+   a branch in `Compiled::new` and an arm in each of the two matches of the `compiled!` macro.
+   The property type must be `Clone + PartialEq + Eq + Hash + Debug`; equality and hashing must
+   compare the state only, never the data shared with the constraint.
+7. **Expose it to Python**:
    - a method on `PyProblem` in `src/pyaicad/problem.rs` that checks its arguments and calls the
      builder (errors are `PyValueError`s with a message that names the argument);
    - a constraint class and a function in `python/pyaicad/model.py`, validating the arguments
      with the helpers there and calling the native method in `_apply`;
    - an export in `python/pyaicad/__init__.py`, an entry in `python/pyaicad/_core.pyi`, and a line
      in `docs/api.md`.
-7. **Document it** where users look: the docstring of the Python function (with a small doctest)
+8. **Document it** where users look: the docstring of the Python function (with a small doctest)
    and, if it opens a new kind of model, a sentence in the modelling chapter of the Python and Rust guides.
 
 ## Worked example: `Sum`
@@ -61,13 +67,10 @@ and several parents are combined by widening; merging two nodes does the same.
 
 ```{literalinclude} ../../src/constraints/sum.rs
 :language: rust
-:start-at: fn update(&mut self, other: &dyn ConstraintProperty, assignment: isize, in_scope: bool) {
-:end-before: fn order_key
+:start-at: fn update(&mut self, other: &SumProperty, assignment: isize, in_scope: bool) {
+:end-before: fn push_order_key
 :dedent: 4
 ```
-
-(The `downcast_ref` and its `panic!` only check that the compiler did not hand a property of another
-kind of constraint to this one; every property type repeats it.)
 
 **Filtering** is what makes the diagram smaller. An edge between a parent whose sums lie in
 $[m_p, M_p]$ and a child in $[m_c, M_c]$ lies on paths whose total is somewhere in
@@ -114,7 +117,7 @@ counts:
 :dedent: 8
 ```
 
-**The builder and the Python side** (steps 3 and 6) are a few lines each:
+**The builder and the Python side** (steps 3 and 7) are a few lines each:
 
 ```rust
 // src/constraints/builders.rs

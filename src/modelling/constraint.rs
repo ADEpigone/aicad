@@ -8,7 +8,6 @@ use super::{Problem, VariableIndex};
 use deepsize::DeepSizeOf;
 use dyn_clone::DynClone;
 use std::any::Any;
-use std::hash::Hasher;
 
 /// A constraint on the variables of its scope, and the filtering it does on an MDD.
 ///
@@ -46,32 +45,10 @@ pub trait Constraint: DeepSizeOf + DynClone + Send + Sync {
     fn is_satisfied(&self, assignment: &[isize]) -> bool;
     /// Name of the kind of constraint, used as a label in logs and metrics.
     fn name(&self) -> &'static str;
-    /// The constraint as [`Any`], to downcast to its concrete type.
+    /// The constraint as [`Any`], to downcast to its concrete type. The compiler uses this, once
+    /// per compilation, to store the constraint with the typed property it computes: see
+    /// [`Propagator`](crate::constraints::Propagator).
     fn as_any(&self) -> &dyn Any;
-    /// The summary of no path at all: the start of a fold, and the neutral element of
-    /// [`merge`](ConstraintProperty::merge).
-    fn identity_property(&self) -> Box<dyn ConstraintProperty>;
-    /// The summary of the empty path, which is the top-down property of the root. Defaults to the
-    /// identity, which is right when the empty path summarises to nothing.
-    fn empty_property(&self) -> Box<dyn ConstraintProperty> {
-        self.identity_property()
-    }
-    /// The summary of the empty path read from the sink, which is the bottom-up property of the
-    /// sink. Defaults to [`empty_property`](Constraint::empty_property), which is right when the
-    /// two directions are symmetric.
-    fn empty_property_backward(&self) -> Box<dyn ConstraintProperty> {
-        self.empty_property()
-    }
-    /// True if the edge of value `assignment` at `layer` can be removed, given the top-down
-    /// property of its `parent` and the bottom-up property of its `child`. Only called for the
-    /// layers in the scope. Must be sound; see the laws in the [module documentation](crate::constraints).
-    fn is_assignment_invalid(
-        &self,
-        parent: &dyn ConstraintProperty,
-        child: &dyn ConstraintProperty,
-        layer: usize,
-        assignment: isize,
-    ) -> bool;
 }
 
 // Needed so that a `Box<dyn Constraint>` can be cloned.
@@ -228,65 +205,3 @@ impl ConstraintShapeKey {
         }
     }
 }
-
-/// The state that the compiler keeps on a node of the MDD for one constraint: a summary of the
-/// partial assignments of the paths that reach the node (top-down) or leave it (bottom-up),
-/// restricted to the scope of the constraint.
-///
-/// See the [module documentation](crate::constraints) for how properties are folded, merged and compared, and
-/// for the laws that they must obey.
-pub trait ConstraintProperty: DeepSizeOf + DynClone + Send + Sync {
-    /// Absorbs into `self` one edge above the node: `other` is the top-down property of the
-    /// parent and `assignment` the value of the edge. The value is part of the summary only if
-    /// `in_scope`, which tells whether the layer of the parent is in the scope; otherwise the
-    /// edge adds nothing and `other` is absorbed as it is. Accumulates, never overwrites.
-    fn update(&mut self, other: &dyn ConstraintProperty, assignment: isize, in_scope: bool);
-    /// Absorbs into `self` one edge below the node: `other` is the bottom-up property of the
-    /// child. Defaults to [`update`](ConstraintProperty::update), which is right when the summary
-    /// does not depend on the direction.
-    fn update_backward(
-        &mut self,
-        other: &dyn ConstraintProperty,
-        assignment: isize,
-        in_scope: bool,
-    ) {
-        self.update(other, assignment, in_scope);
-    }
-    /// Replaces `self` by a property that describes at least the paths of both. A join:
-    /// idempotent, commutative, associative, and neutral on the identity.
-    fn merge(&mut self, other: &dyn ConstraintProperty);
-    /// Feeds the hasher with what [`eq`](ConstraintProperty::eq) compares.
-    fn hash(&self, hasher: &mut dyn Hasher);
-    /// True if the two properties are the same state: they filter the same edges, and nodes that
-    /// hold them can be collapsed. Panics if `other` is the property of another constraint.
-    fn eq(&self, other: &dyn ConstraintProperty) -> bool;
-    /// Coordinates that place this property in the state space of its constraint, used by
-    /// `MergeHeuristic::StateSimilarity` to merge the nodes that are closest. Finite numbers, and
-    /// always the same count for a given constraint. Properties that are close must be similar;
-    /// equal ones do not reach the heuristic, since `collapse` merges them first.
-    fn order_key(&self) -> Vec<f64>;
-    /// True if the property describes a single state of the constraint: all the paths it
-    /// summarises lead to the same state. A property in a node resulting from non-interchangeable
-    /// paths must return false.
-    fn is_single_state(&self) -> bool;
-    /// The property as [`Any`], to downcast to its concrete type.
-    fn as_any(&self) -> &dyn Any;
-    /// Name of the kind of property, used in panic messages.
-    fn name(&self) -> &'static str;
-}
-
-dyn_clone::clone_trait_object!(ConstraintProperty);
-
-impl std::hash::Hash for dyn ConstraintProperty {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        ConstraintProperty::hash(self, state)
-    }
-}
-
-impl PartialEq for dyn ConstraintProperty {
-    fn eq(&self, other: &Self) -> bool {
-        ConstraintProperty::eq(self, other)
-    }
-}
-
-impl Eq for dyn ConstraintProperty {}

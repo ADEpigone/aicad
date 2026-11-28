@@ -13,9 +13,9 @@
 //! variable, and every constraint is satisfied: that is the specification the rest of the crate
 //! is tested against.
 //!
-//! The traits that a constraint implements, [`Constraint`] and [`ConstraintProperty`], are
-//! defined here because a problem stores its constraints as trait objects. The constraints
-//! themselves are in [`constraints`](crate::constraints).
+//! The trait that a constraint implements, [`Constraint`], is defined here because a problem
+//! stores its constraints as trait objects. The constraints themselves, and the typed property
+//! the compiler folds with them, are in [`constraints`](crate::constraints).
 //!
 //! # Design notes
 //!
@@ -57,7 +57,7 @@ pub(crate) mod solution;
 pub(crate) mod variable;
 
 #[doc(no_inline)]
-pub use constraint::{Constraint, ConstraintProperty, ConstraintShapeKey, SetupRelaxation};
+pub use constraint::{Constraint, ConstraintShapeKey, SetupRelaxation};
 pub use problem::Problem;
 pub use solution::{Solution, Status};
 pub use variable::Variable;

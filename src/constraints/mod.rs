@@ -13,10 +13,11 @@
 //! - [`Constraint`] is the constraint itself: its scope, the test
 //!   [`is_satisfied`](Constraint::is_satisfied) that defines what it means, its structural key,
 //!   and the filtering of the edges of an MDD.
-//! - [`ConstraintProperty`] is the state that the compiler attaches to every node of the MDD for
-//!   this constraint. It summarises the partial assignments (restricted to the scope) of the
-//!   paths that reach the node, or that leave it. What is summarised, and how coarsely, is the
-//!   whole design of a constraint: see the table [below](#the-constraints).
+//! - [`Propagator`] and [`Property`] (see the [`propagator`] module) are the state that the
+//!   compiler attaches to every node of the MDD for this constraint, and the operations the
+//!   compiler runs on it. A property summarises the partial assignments (restricted to the scope)
+//!   of the paths that reach the node, or that leave it. What is summarised, and how coarsely, is
+//!   the whole design of a constraint: see the table [below](#the-constraints).
 //!
 //! [`is_satisfied`](Constraint::is_satisfied) is the specification. Everything else is an
 //! implementation of it that can be wrong, and the tests of every constraint compare the compiled
@@ -45,35 +46,35 @@
 //! root to the node and a *bottom-up* one for the paths from the node to the sink. Only the
 //! layers in the scope of the constraint count; the others copy the property.
 //!
-//! - The top-down property of the root is [`empty_property`](Constraint::empty_property), and the
+//! - The top-down property of the root is [`empty_property`](Propagator::empty_property), and the
 //!   bottom-up property of the sink is
-//!   [`empty_property_backward`](Constraint::empty_property_backward): the summary of the empty
+//!   [`empty_property_backward`](Propagator::empty_property_backward): the summary of the empty
 //!   path.
 //! - Every other property is computed as a **fold**. It starts from
-//!   [`identity_property`](Constraint::identity_property), the summary of no path at all, and
-//!   absorbs one incident edge at a time: [`update`](ConstraintProperty::update) with the parent's
+//!   [`identity_property`](Propagator::identity_property), the summary of no path at all, and
+//!   absorbs one incident edge at a time: [`update`](Property::update) with the parent's
 //!   property for the edges above a node, and
-//!   [`update_backward`](ConstraintProperty::update_backward) with the child's for the edges
+//!   [`update_backward`](Property::update_backward) with the child's for the edges
 //!   below. `update` accumulates into `self`; it never overwrites. The edge value is part of the
 //!   summary only if `in_scope` is true.
 //!
 //! ## Merging and collapsing
 //!
 //! To keep a layer under the width limit, the compiler merges two nodes: their properties are
-//! combined with [`merge`](ConstraintProperty::merge), and the merged node keeps the edges of
+//! combined with [`merge`](Property::merge), and the merged node keeps the edges of
 //! both. The merged property must describe at least the paths of both, so a merged node accepts
 //! more than the nodes it replaces: this is a relaxation.
 //!
-//! Two nodes whose top-down and bottom-up properties are equal for every constraint (compared with
-//! [`eq`](ConstraintProperty::eq), after [`hash`](ConstraintProperty::hash)) are collapsed into
-//! one without any loss. [`order_key`](ConstraintProperty::order_key) gives the coordinates used
+//! Two nodes whose top-down and bottom-up properties are equal for every constraint (compared
+//! with the standard [`PartialEq`] and [`Hash`] of the property types) are collapsed into
+//! one without any loss. [`push_order_key`](Property::push_order_key) gives the coordinates used
 //! by the similarity-based merge heuristic to decide which nodes to merge.
 //!
 //! ## Edge filtering
 //!
 //! Once the properties of a layer are up to date, every edge of a layer in the scope of the
 //! constraint is given to
-//! [`is_assignment_invalid`](Constraint::is_assignment_invalid), with the top-down property of its
+//! [`is_assignment_invalid`](Propagator::is_assignment_invalid), with the top-down property of its
 //! parent, the bottom-up property of its child and its value. If the answer is true the edge is
 //! removed, and so are the nodes that this leaves without parent or child.
 //!
@@ -83,19 +84,20 @@
 //! constraint by the tests of this module, with no MDD involved.
 //!
 //! 1. **Merge is a join.** `merge` is idempotent, commutative and associative, and
-//!    [`identity_property`](Constraint::identity_property) is neutral for it.
+//!    [`identity_property`](Propagator::identity_property) is neutral for it.
 //! 2. **A fold is a merge.** Absorbing two edges with `update` (or `update_backward`) gives the
 //!    same property, whatever the order, as merging the properties obtained from each edge alone.
 //! 3. **Equality is faithful.** Equal properties have equal hashes, and filter the same edges, so
-//!    collapsing them loses nothing. `eq` may be finer than the filtering needs, never coarser.
+//!    collapsing them loses nothing. Equality may be finer than the filtering needs, never
+//!    coarser.
 //! 4. **Filtering is sound.** For an assignment that satisfies the constraint,
-//!    [`is_assignment_invalid`](Constraint::is_assignment_invalid) is never true on its edges,
+//!    [`is_assignment_invalid`](Propagator::is_assignment_invalid) is never true on its edges,
 //!    whether the properties come from that single path or from nodes obtained by merging any
 //!    number of paths. It may be false on an edge that no solution uses: that is incompleteness,
 //!    and the price of a relaxation.
 //! 5. **Order keys have a fixed length** and hold finite numbers.
 //! 6. **A single path is a single state.** The property of one path, and the empty property of
-//!    the root, answer true to [`is_single_state`](ConstraintProperty::is_single_state). Merging
+//!    the root, answer true to [`is_single_state`](Property::is_single_state). Merging
 //!    two paths in different states gives a property that answers false, unless the constraint
 //!    has nothing left to decide (see each module).
 //!
@@ -159,7 +161,7 @@
 //! - S. Hoda, W.-J. van Hoeve and J. N. Hooker. *A systematic approach to MDD-based constraint
 //!   programming.* CP 2010, LNCS 6308, pp. 266-280. Propagators written as a top-down and a
 //!   bottom-up information on the nodes, combined along the edges, which is the shape of a
-//!   [`ConstraintProperty`].
+//!   [`Property`].
 //! - R. Gentzel, L. Michel and W.-J. van Hoeve. *HADDOCK: a language and architecture for decision
 //!   diagram compilation.* CP 2020. The same scheme made generic: states, forward and reverse
 //!   transitions, relaxation and transition existence functions as the specification of a
@@ -171,17 +173,21 @@
 //!    ones: *Meaning*, *How it compiles* (*Property update*, *Node merging*, *Edge filtering*),
 //!    *Design notes*, *Example*. [`among`](mod@among) is the shortest model to follow. Say what an empty
 //!    scope, a repeated variable and a changed domain do.
-//! 2. **Implement [`Constraint`]** and a private property type that implements
-//!    [`ConstraintProperty`]. Let the constructor panic on input that cannot mean anything.
-//! 3. **Declare it** here (`pub mod` and `pub use`).
+//! 2. **Implement [`Constraint`] and [`Propagator`]**: the constraint names its property type,
+//!    which implements [`Property`]. See the [`propagator`] module for the division of work
+//!    between the two traits. Let the constructor panic on input that cannot mean anything.
+//! 3. **Declare it** here (`pub mod` and `pub use`, and the `sealed::Sealed` impls of the
+//!    constraint and of its property).
 //! 4. **Add a variant to [`ConstraintShapeKey`]** and to [`arity`](ConstraintShapeKey::arity), and
 //!    return it from `structural_key`. The key must hold everything the compiled structure
 //!    depends on and nothing else, in a canonical form (sort the sets).
 //! 5. **Rebuild it in the arena**: add the case to `instantiate_constraint` in `mdd/arena.rs`;
 //!    the compiler points at it, since the match is exhaustive.
-//! 6. **Expose it**: a function in `modelling`, and the Python binding in `pyaicad` if it is
+//! 6. **Wire it into the compiler**: a variant of the `Compiled` enum in `mdd/compiler.rs`, a
+//!    branch of `Compiled::new`, and an arm in each match of the `compiled!` macro.
+//! 7. **Expose it**: a function in `modelling`, and the Python binding in `pyaicad` if it is
 //!    part of the Python model.
-//! 7. **Test it** against `is_satisfied` and a brute-force oracle: the compiled MDD must contain
+//! 8. **Test it** against `is_satisfied` and a brute-force oracle: the compiled MDD must contain
 //!    every solution at every width, and be exact once it is fully refined and propagated. Add
 //!    an instance to `test_contract` at the end of this file, which checks the laws above.
 //!
@@ -191,7 +197,7 @@
 //! take the value 1; after `x1 = 1` and before `x3 = 0`, the middle variable must be 1.
 //!
 //! ```
-//! use aicad::constraints::{Among, Constraint, ConstraintProperty};
+//! use aicad::constraints::{Among, Constraint, Propagator, Property};
 //! use aicad::modelling::*;
 //! use rustc_hash::FxHashSet;
 //!
@@ -203,15 +209,15 @@
 //!
 //! // The node reached by x1 = 1, from the root.
 //! let mut above = among.identity_property();
-//! above.update(&*among.empty_property(), 1, among.is_layer_in_scope(0));
+//! above.update(&among.empty_property(), 1, among.is_layer_in_scope(0));
 //!
 //! // The node left by x3 = 0, towards the sink.
 //! let mut below = among.identity_property();
-//! below.update_backward(&*among.empty_property_backward(), 0, among.is_layer_in_scope(2));
+//! below.update_backward(&among.empty_property_backward(), 0, among.is_layer_in_scope(2));
 //!
 //! // At layer 1, x2 = 0 would leave a single 1, x2 = 1 makes two.
-//! assert!(among.is_assignment_invalid(&*above, &*below, 1, 0));
-//! assert!(!among.is_assignment_invalid(&*above, &*below, 1, 1));
+//! assert!(among.is_assignment_invalid(&above, &below, 1, 0));
+//! assert!(!among.is_assignment_invalid(&above, &below, 1, 1));
 //! ```
 #![deny(missing_docs)]
 #![warn(clippy::missing_docs_in_private_items)]
@@ -223,6 +229,7 @@ mod builders;
 pub mod disjunctive;
 pub mod gcc;
 pub mod not_equals;
+pub mod propagator;
 pub mod regular;
 pub mod sum;
 pub mod table;
@@ -231,31 +238,351 @@ use std::any::Any;
 
 use crate::modelling::*;
 
-pub use all_different::AllDifferent;
-pub use among::Among;
-pub use at_least::AtLeast;
-pub use disjunctive::{Disjunctive, SetupTimes};
-pub use gcc::Gcc;
-pub use not_equals::NotEquals;
-pub use regular::Regular;
-pub use sum::Sum;
-pub use table::Table;
+pub use all_different::{AllDifferent, AllDifferentProperty};
+pub use among::{Among, AmongProperty};
+pub use at_least::{AtLeast, AtLeastProperty};
+pub use disjunctive::{Disjunctive, DisjunctiveProperty, SetupTimes};
+pub use gcc::{Gcc, GccProperty};
+pub use not_equals::{NotEquals, NotEqualsProperty};
+pub use regular::{Regular, RegularProperty};
+pub use sum::{Sum, SumProperty};
+pub use table::{Table, TableProperty};
 
 #[doc(inline)]
-pub use crate::modelling::{Constraint, ConstraintProperty, ConstraintShapeKey, SetupRelaxation};
+pub use propagator::{Propagator, Property};
+
+#[doc(inline)]
+pub use crate::modelling::{Constraint, ConstraintShapeKey, SetupRelaxation};
 pub use builders::*;
+
+/// Marks the types that may implement [`Property`] and [`Propagator`]: the set of constraints is
+/// closed (see [`ConstraintShapeKey`]), and this keeps their property machinery an internal
+/// contract that the compiler can rely on.
+pub(crate) mod sealed {
+    /// Implemented for the nine constraints of the crate and for their nine property types.
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for AllDifferent {}
+impl sealed::Sealed for Among {}
+impl sealed::Sealed for AtLeast {}
+impl sealed::Sealed for Disjunctive {}
+impl sealed::Sealed for Gcc {}
+impl sealed::Sealed for NotEquals {}
+impl sealed::Sealed for Regular {}
+impl sealed::Sealed for Sum {}
+impl sealed::Sealed for Table {}
+
+impl sealed::Sealed for all_different::AllDifferentProperty {}
+impl sealed::Sealed for among::AmongProperty {}
+impl sealed::Sealed for at_least::AtLeastProperty {}
+impl sealed::Sealed for disjunctive::DisjunctiveProperty {}
+impl sealed::Sealed for gcc::GccProperty {}
+impl sealed::Sealed for not_equals::NotEqualsProperty {}
+impl sealed::Sealed for regular::RegularProperty {}
+impl sealed::Sealed for sum::SumProperty {}
+impl sealed::Sealed for table::TableProperty {}
 
 #[cfg(test)]
 mod test_contract {
-    //! Tests of the contract itself, run on every constraint through the traits only. No MDD is
+    //! Tests of the contract itself, run on every constraint. No MDD is
     //! built: the properties are walked by hand, the way the compiler walks them, on a few tiny
     //! instances. What is specific to one constraint is tested in its own module.
+    //!
+    //! The traits are typed, so the tests dispatch on a small enum that pairs each constraint of
+    //! the crate with its property. It is the test-side mirror of what the compiler does with its
+    //! `Compiled` variants.
 
     use super::*;
     use deepsize::DeepSizeOf;
     use rustc_hash::{FxHashSet, FxHasher};
     use std::any::TypeId;
-    use std::hash::Hasher;
+    use std::hash::Hash;
+
+    // ----------------------------------------------------------------------------------------
+    // The test shim: one property type for all the constraints
+    // ----------------------------------------------------------------------------------------
+
+    /// A property of any constraint of the crate, for the tests that walk every constraint
+    /// through the same code.
+    #[derive(Clone, Debug)]
+    enum AnyProperty {
+        AllDifferent(AllDifferentProperty),
+        Among(AmongProperty),
+        AtLeast(AtLeastProperty),
+        Disjunctive(DisjunctiveProperty),
+        Gcc(GccProperty),
+        NotEquals(NotEqualsProperty),
+        Regular(RegularProperty),
+        Sum(SumProperty),
+        Table(TableProperty),
+    }
+
+    /// Turns the concrete property of a constraint into an [`AnyProperty`].
+    trait IntoAnyProperty {
+        fn into_any_property(self) -> AnyProperty;
+    }
+
+    macro_rules! into_any_property {
+        ($($variant:ident => $ty:ty),* $(,)?) => {
+            $(impl IntoAnyProperty for $ty {
+                fn into_any_property(self) -> AnyProperty {
+                    AnyProperty::$variant(self)
+                }
+            })*
+        };
+    }
+
+    into_any_property!(
+        AllDifferent => AllDifferentProperty,
+        Among => AmongProperty,
+        AtLeast => AtLeastProperty,
+        Disjunctive => DisjunctiveProperty,
+        Gcc => GccProperty,
+        NotEquals => NotEqualsProperty,
+        Regular => RegularProperty,
+        Sum => SumProperty,
+        Table => TableProperty,
+    );
+
+    impl AnyProperty {
+        fn new<P: Property + IntoAnyProperty>(property: P) -> Self {
+            property.into_any_property()
+        }
+    }
+
+    /// Calls a `Property` method with the same name on the concrete property.
+    macro_rules! on_property {
+        ($property:expr, $method:ident($($args:expr),*)) => {
+            match $property {
+                AnyProperty::AllDifferent(p) => Property::$method(p, $($args),*),
+                AnyProperty::Among(p) => Property::$method(p, $($args),*),
+                AnyProperty::AtLeast(p) => Property::$method(p, $($args),*),
+                AnyProperty::Disjunctive(p) => Property::$method(p, $($args),*),
+                AnyProperty::Gcc(p) => Property::$method(p, $($args),*),
+                AnyProperty::NotEquals(p) => Property::$method(p, $($args),*),
+                AnyProperty::Regular(p) => Property::$method(p, $($args),*),
+                AnyProperty::Sum(p) => Property::$method(p, $($args),*),
+                AnyProperty::Table(p) => Property::$method(p, $($args),*),
+            }
+        };
+    }
+
+    /// Calls a `Property` method on a pair of properties of the same constraint.
+    macro_rules! on_pair {
+        ($a:expr, $b:expr, $method:ident($($args:expr),*)) => {
+            match ($a, $b) {
+                (AnyProperty::AllDifferent(a), AnyProperty::AllDifferent(b)) => {
+                    Property::$method(a, b, $($args),*)
+                }
+                (AnyProperty::Among(a), AnyProperty::Among(b)) => Property::$method(a, b, $($args),*),
+                (AnyProperty::AtLeast(a), AnyProperty::AtLeast(b)) => {
+                    Property::$method(a, b, $($args),*)
+                }
+                (AnyProperty::Disjunctive(a), AnyProperty::Disjunctive(b)) => {
+                    Property::$method(a, b, $($args),*)
+                }
+                (AnyProperty::Gcc(a), AnyProperty::Gcc(b)) => Property::$method(a, b, $($args),*),
+                (AnyProperty::NotEquals(a), AnyProperty::NotEquals(b)) => {
+                    Property::$method(a, b, $($args),*)
+                }
+                (AnyProperty::Regular(a), AnyProperty::Regular(b)) => {
+                    Property::$method(a, b, $($args),*)
+                }
+                (AnyProperty::Sum(a), AnyProperty::Sum(b)) => Property::$method(a, b, $($args),*),
+                (AnyProperty::Table(a), AnyProperty::Table(b)) => Property::$method(a, b, $($args),*),
+                _ => unreachable!("properties of two different constraints"),
+            }
+        };
+    }
+
+    /// Builds a property with the `Propagator` method of the same name on the concrete
+    /// constraint, wrapped into an [`AnyProperty`].
+    macro_rules! new_property {
+        ($constraint:expr, $method:ident($($args:expr),*)) => {
+            {
+                let constraint: &dyn Constraint = $constraint;
+                let constraint = constraint.as_any();
+                if let Some(c) = constraint.downcast_ref::<AllDifferent>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else if let Some(c) = constraint.downcast_ref::<Among>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else if let Some(c) = constraint.downcast_ref::<AtLeast>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else if let Some(c) = constraint.downcast_ref::<Disjunctive>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else if let Some(c) = constraint.downcast_ref::<Gcc>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else if let Some(c) = constraint.downcast_ref::<NotEquals>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else if let Some(c) = constraint.downcast_ref::<Regular>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else if let Some(c) = constraint.downcast_ref::<Sum>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else if let Some(c) = constraint.downcast_ref::<Table>() {
+                    AnyProperty::new(Propagator::$method(c, $($args),*))
+                } else {
+                    unreachable!("unknown constraint kind")
+                }
+            }
+        };
+    }
+
+    /// Calls [`Propagator::is_assignment_invalid`] on the concrete constraint and properties.
+    macro_rules! invalid {
+        ($constraint:expr, $parent:expr, $child:expr, $layer:expr, $assignment:expr) => {{
+            let constraint: &dyn Constraint = $constraint;
+            let constraint = constraint.as_any();
+            let parent = $parent;
+            let child = $child;
+            if let Some(c) = constraint.downcast_ref::<AllDifferent>() {
+                if let (AnyProperty::AllDifferent(p), AnyProperty::AllDifferent(ch)) =
+                    (parent, child)
+                {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else if let Some(c) = constraint.downcast_ref::<Among>() {
+                if let (AnyProperty::Among(p), AnyProperty::Among(ch)) = (parent, child) {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else if let Some(c) = constraint.downcast_ref::<AtLeast>() {
+                if let (AnyProperty::AtLeast(p), AnyProperty::AtLeast(ch)) = (parent, child) {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else if let Some(c) = constraint.downcast_ref::<Disjunctive>() {
+                if let (AnyProperty::Disjunctive(p), AnyProperty::Disjunctive(ch)) = (parent, child)
+                {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else if let Some(c) = constraint.downcast_ref::<Gcc>() {
+                if let (AnyProperty::Gcc(p), AnyProperty::Gcc(ch)) = (parent, child) {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else if let Some(c) = constraint.downcast_ref::<NotEquals>() {
+                if let (AnyProperty::NotEquals(p), AnyProperty::NotEquals(ch)) = (parent, child) {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else if let Some(c) = constraint.downcast_ref::<Regular>() {
+                if let (AnyProperty::Regular(p), AnyProperty::Regular(ch)) = (parent, child) {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else if let Some(c) = constraint.downcast_ref::<Sum>() {
+                if let (AnyProperty::Sum(p), AnyProperty::Sum(ch)) = (parent, child) {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else if let Some(c) = constraint.downcast_ref::<Table>() {
+                if let (AnyProperty::Table(p), AnyProperty::Table(ch)) = (parent, child) {
+                    Propagator::is_assignment_invalid(c, p, ch, $layer, $assignment)
+                } else {
+                    unreachable!("properties of two different constraints")
+                }
+            } else {
+                unreachable!("unknown constraint kind")
+            }
+        }};
+    }
+
+    impl AnyProperty {
+        /// [`Property::update`]
+        fn update(&mut self, other: &Self, assignment: isize, in_scope: bool) {
+            on_pair!(self, other, update(assignment, in_scope));
+        }
+
+        /// [`Property::update_backward`]
+        fn update_backward(&mut self, other: &Self, assignment: isize, in_scope: bool) {
+            on_pair!(self, other, update_backward(assignment, in_scope));
+        }
+
+        /// [`Property::merge`]
+        fn merge(&mut self, other: &Self) {
+            on_pair!(self, other, merge());
+        }
+
+        /// [`Property::push_order_key`]
+        fn order_key(&self) -> Vec<f64> {
+            let mut key = Vec::new();
+            on_property!(self, push_order_key(&mut key));
+            key
+        }
+
+        /// [`Property::is_single_state`]
+        fn is_single_state(&self) -> bool {
+            on_property!(self, is_single_state())
+        }
+
+        /// The size of the concrete property, as `deep_size_of` reports it.
+        fn deep_size(&self) -> usize {
+            match self {
+                AnyProperty::AllDifferent(p) => p.deep_size_of(),
+                AnyProperty::Among(p) => p.deep_size_of(),
+                AnyProperty::AtLeast(p) => p.deep_size_of(),
+                AnyProperty::Disjunctive(p) => p.deep_size_of(),
+                AnyProperty::Gcc(p) => p.deep_size_of(),
+                AnyProperty::NotEquals(p) => p.deep_size_of(),
+                AnyProperty::Regular(p) => p.deep_size_of(),
+                AnyProperty::Sum(p) => p.deep_size_of(),
+                AnyProperty::Table(p) => p.deep_size_of(),
+            }
+        }
+
+        fn hash_of(&self) -> u64 {
+            use std::hash::Hasher;
+            let mut hasher = FxHasher::default();
+            Hash::hash(self, &mut hasher);
+            hasher.finish()
+        }
+    }
+
+    impl PartialEq for AnyProperty {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Self::AllDifferent(a), Self::AllDifferent(b)) => a == b,
+                (Self::Among(a), Self::Among(b)) => a == b,
+                (Self::AtLeast(a), Self::AtLeast(b)) => a == b,
+                (Self::Disjunctive(a), Self::Disjunctive(b)) => a == b,
+                (Self::Gcc(a), Self::Gcc(b)) => a == b,
+                (Self::NotEquals(a), Self::NotEquals(b)) => a == b,
+                (Self::Regular(a), Self::Regular(b)) => a == b,
+                (Self::Sum(a), Self::Sum(b)) => a == b,
+                (Self::Table(a), Self::Table(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    impl Eq for AnyProperty {}
+
+    impl std::hash::Hash for AnyProperty {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            match self {
+                AnyProperty::AllDifferent(p) => p.hash(state),
+                AnyProperty::Among(p) => p.hash(state),
+                AnyProperty::AtLeast(p) => p.hash(state),
+                AnyProperty::Disjunctive(p) => p.hash(state),
+                AnyProperty::Gcc(p) => p.hash(state),
+                AnyProperty::NotEquals(p) => p.hash(state),
+                AnyProperty::Regular(p) => p.hash(state),
+                AnyProperty::Sum(p) => p.hash(state),
+                AnyProperty::Table(p) => p.hash(state),
+            }
+        }
+    }
 
     // ----------------------------------------------------------------------------------------
     // Instances
@@ -670,11 +997,11 @@ mod test_contract {
     }
 
     /// The top-down property of a node reached by the path `prefix`, from the root.
-    fn top_down(constraint: &dyn Constraint, prefix: &[isize]) -> Box<dyn ConstraintProperty> {
-        let mut property = constraint.empty_property();
+    fn top_down(constraint: &dyn Constraint, prefix: &[isize]) -> AnyProperty {
+        let mut property = new_property!(constraint, empty_property());
         for (layer, &value) in prefix.iter().enumerate() {
-            let mut next = constraint.identity_property();
-            next.update(&*property, value, constraint.is_layer_in_scope(layer));
+            let mut next = new_property!(constraint, identity_property());
+            next.update(&property, value, constraint.is_layer_in_scope(layer));
             property = next;
         }
         property
@@ -682,15 +1009,11 @@ mod test_contract {
 
     /// The bottom-up property of the node at layer `from`, left by the path `t[from..]`, down to
     /// the sink of an MDD of `t.len()` layers.
-    fn bottom_up(
-        constraint: &dyn Constraint,
-        from: usize,
-        t: &[isize],
-    ) -> Box<dyn ConstraintProperty> {
-        let mut property = constraint.empty_property_backward();
+    fn bottom_up(constraint: &dyn Constraint, from: usize, t: &[isize]) -> AnyProperty {
+        let mut property = new_property!(constraint, empty_property_backward());
         for layer in (from..t.len()).rev() {
-            let mut next = constraint.identity_property();
-            next.update_backward(&*property, t[layer], constraint.is_layer_in_scope(layer));
+            let mut next = new_property!(constraint, identity_property());
+            next.update_backward(&property, t[layer], constraint.is_layer_in_scope(layer));
             property = next;
         }
         property
@@ -700,7 +1023,7 @@ mod test_contract {
     fn removed_at(constraint: &dyn Constraint, t: &[isize], layer: usize) -> bool {
         let parent = top_down(constraint, &t[..layer]);
         let child = bottom_up(constraint, layer + 1, t);
-        constraint.is_assignment_invalid(&*parent, &*child, layer, t[layer])
+        invalid!(constraint, &parent, &child, layer, t[layer])
     }
 
     /// A small deterministic generator, to sample the pairs and triples of properties.
@@ -718,16 +1041,15 @@ mod test_contract {
 
     /// For each layer `l`, the top-down properties of every prefix of length `l`, plus a few
     /// merges of two of them (relaxed nodes).
-    fn top_down_pool(instance: &Instance, rng: &mut Lcg) -> Vec<Vec<Box<dyn ConstraintProperty>>> {
+    fn top_down_pool(instance: &Instance, rng: &mut Lcg) -> Vec<Vec<AnyProperty>> {
         let c = instance.constraint.as_ref();
         let all = assignments(instance);
         (0..instance.layers())
             .map(|l| {
-                let mut pool: Vec<Box<dyn ConstraintProperty>> =
-                    all.iter().map(|t| top_down(c, &t[..l])).collect();
+                let mut pool: Vec<AnyProperty> = all.iter().map(|t| top_down(c, &t[..l])).collect();
                 for _ in 0..20 {
                     let mut merged = pool[rng.below(pool.len())].clone();
-                    merged.merge(&*pool[rng.below(pool.len())]);
+                    merged.merge(&pool[rng.below(pool.len())]);
                     pool.push(merged);
                 }
                 pool
@@ -736,16 +1058,15 @@ mod test_contract {
     }
 
     /// For each layer `l`, the bottom-up properties of every suffix starting at `l`, plus merges.
-    fn bottom_up_pool(instance: &Instance, rng: &mut Lcg) -> Vec<Vec<Box<dyn ConstraintProperty>>> {
+    fn bottom_up_pool(instance: &Instance, rng: &mut Lcg) -> Vec<Vec<AnyProperty>> {
         let c = instance.constraint.as_ref();
         let all = assignments(instance);
         (0..=instance.layers())
             .map(|l| {
-                let mut pool: Vec<Box<dyn ConstraintProperty>> =
-                    all.iter().map(|t| bottom_up(c, l, t)).collect();
+                let mut pool: Vec<AnyProperty> = all.iter().map(|t| bottom_up(c, l, t)).collect();
                 for _ in 0..20 {
                     let mut merged = pool[rng.below(pool.len())].clone();
-                    merged.merge(&*pool[rng.below(pool.len())]);
+                    merged.merge(&pool[rng.below(pool.len())]);
                     pool.push(merged);
                 }
                 pool
@@ -753,22 +1074,9 @@ mod test_contract {
             .collect()
     }
 
-    fn same(a: &dyn ConstraintProperty, b: &dyn ConstraintProperty) -> bool {
-        ConstraintProperty::eq(a, b)
-    }
-
-    fn hash_of(property: &dyn ConstraintProperty) -> u64 {
-        use std::hash::Hasher;
-        let mut hasher = FxHasher::default();
-        property.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    fn merged(
-        a: &(dyn ConstraintProperty + 'static),
-        b: &dyn ConstraintProperty,
-    ) -> Box<dyn ConstraintProperty> {
-        let mut m = dyn_clone::clone_box(a);
+    /// The merge of two properties, starting from a copy of `a`.
+    fn merged(a: &AnyProperty, b: &AnyProperty) -> AnyProperty {
+        let mut m = a.clone();
         m.merge(b);
         m
     }
@@ -843,7 +1151,7 @@ mod test_contract {
         let mut rng = Lcg(1);
         for instance in instances() {
             let c = instance.constraint.as_ref();
-            let identity = c.identity_property();
+            let identity = new_property!(c, identity_property());
             for pool in top_down_pool(&instance, &mut rng)
                 .into_iter()
                 .chain(bottom_up_pool(&instance, &mut rng))
@@ -853,24 +1161,21 @@ mod test_contract {
                     let b = &pool[rng.below(pool.len())];
                     let d = &pool[rng.below(pool.len())];
                     let name = instance.name;
-                    assert!(same(&*merged(&**a, &**a), &**a), "{name}: not idempotent");
-                    assert!(
-                        same(&*merged(&**a, &**b), &*merged(&**b, &**a)),
-                        "{name}: not commutative"
-                    );
-                    assert!(
-                        same(
-                            &*merged(&*merged(&**a, &**b), &**d),
-                            &*merged(&**a, &*merged(&**b, &**d))
-                        ),
+                    assert_eq!(merged(a, a), *a, "{name}: not idempotent");
+                    assert_eq!(merged(a, b), merged(b, a), "{name}: not commutative");
+                    assert_eq!(
+                        merged(&merged(a, b), d),
+                        merged(a, &merged(b, d)),
                         "{name}: not associative"
                     );
-                    assert!(
-                        same(&*merged(&**a, &*identity), &**a),
+                    assert_eq!(
+                        merged(a, &identity),
+                        *a,
                         "{name}: the identity is not neutral on the right"
                     );
-                    assert!(
-                        same(&*merged(&*identity, &**a), &**a),
+                    assert_eq!(
+                        merged(&identity, a),
+                        *a,
                         "{name}: the identity is not neutral on the left"
                     );
                 }
@@ -892,27 +1197,27 @@ mod test_contract {
                             for _ in 0..100 {
                                 let a = &pool[rng.below(pool.len())];
                                 let b = &pool[rng.below(pool.len())];
-                                let fold = |others: &[&dyn ConstraintProperty]| {
-                                    let mut p = c.identity_property();
+                                let fold = |others: &[&AnyProperty]| {
+                                    let mut p = new_property!(c, identity_property());
                                     for other in others {
                                         if backward {
-                                            p.update_backward(*other, value, in_scope);
+                                            p.update_backward(other, value, in_scope);
                                         } else {
-                                            p.update(*other, value, in_scope);
+                                            p.update(other, value, in_scope);
                                         }
                                     }
                                     p
                                 };
-                                let both = fold(&[&**a, &**b]);
-                                let reversed = fold(&[&**b, &**a]);
-                                let apart = merged(&*fold(&[&**a]), &*fold(&[&**b]));
+                                let both = fold(&[a, b]);
+                                let reversed = fold(&[b, a]);
+                                let apart = merged(&fold(&[a]), &fold(&[b]));
                                 let name = instance.name;
-                                assert!(
-                                    same(&*both, &*apart),
+                                assert_eq!(
+                                    both, apart,
                                     "{name}: folding two parents differs from merging the folds (layer {layer}, value {value}, in scope {in_scope}, backward {backward})"
                                 );
-                                assert!(
-                                    same(&*both, &*reversed),
+                                assert_eq!(
+                                    both, reversed,
                                     "{name}: the fold depends on the order of the parents"
                                 );
                             }
@@ -944,14 +1249,14 @@ mod test_contract {
                         .collect();
                     let mut parent = top_down(c, &prefixes[0][..layer]);
                     for p in &prefixes[1..] {
-                        parent.merge(&*top_down(c, &p[..layer]));
+                        parent.merge(&top_down(c, &p[..layer]));
                     }
                     let mut child = bottom_up(c, layer + 1, suffixes[0]);
                     for s in &suffixes[1..] {
-                        child.merge(&*bottom_up(c, layer + 1, s));
+                        child.merge(&bottom_up(c, layer + 1, s));
                     }
                     for &value in &instance.domains[layer] {
-                        let invalid = c.is_assignment_invalid(&*parent, &*child, layer, value);
+                        let invalid = invalid!(c, &parent, &child, layer, value);
                         removed += usize::from(invalid);
                         for p in &prefixes {
                             for s in &suffixes {
@@ -988,23 +1293,19 @@ mod test_contract {
             let pools = top_down_pool(&instance, &mut rng);
             for pool in pools {
                 for a in &pool {
-                    assert!(same(&**a, &**a), "{}: eq is not reflexive", instance.name);
+                    assert_eq!(a, a, "{}: eq is not reflexive", instance.name);
                     let copy = a.clone();
-                    assert!(same(&*copy, &**a) && hash_of(&*copy) == hash_of(&**a));
+                    assert_eq!(copy, *a);
+                    assert_eq!(copy.hash_of(), a.hash_of());
                 }
                 for _ in 0..300 {
                     let a = &pool[rng.below(pool.len())];
                     let b = &pool[rng.below(pool.len())];
-                    assert_eq!(
-                        same(&**a, &**b),
-                        same(&**b, &**a),
-                        "{}: eq is not symmetric",
-                        instance.name
-                    );
-                    if same(&**a, &**b) {
+                    assert_eq!(a == b, b == a, "{}: eq is not symmetric", instance.name);
+                    if a == b {
                         assert_eq!(
-                            hash_of(&**a),
-                            hash_of(&**b),
+                            a.hash_of(),
+                            b.hash_of(),
                             "{}: equal properties hash differently",
                             instance.name
                         );
@@ -1015,18 +1316,17 @@ mod test_contract {
     }
 
     #[test]
-    fn dyn_properties_can_be_deduplicated_in_a_hash_set() {
+    fn properties_can_be_deduplicated_in_a_hash_set() {
         let mut rng = Lcg(5);
         for instance in instances() {
             let pool = &top_down_pool(&instance, &mut rng)[instance.layers() - 1];
-            let mut classes: Vec<&Box<dyn ConstraintProperty>> = vec![];
+            let mut classes: Vec<&AnyProperty> = vec![];
             for p in pool {
-                if !classes.iter().any(|q| same(&***q, &**p)) {
+                if !classes.iter().any(|q| **q == *p) {
                     classes.push(p);
                 }
             }
-            let hashed: std::collections::HashSet<Box<dyn ConstraintProperty>> =
-                pool.iter().cloned().collect();
+            let hashed: std::collections::HashSet<AnyProperty> = pool.iter().cloned().collect();
             assert_eq!(hashed.len(), classes.len(), "{}", instance.name);
         }
     }
@@ -1047,7 +1347,7 @@ mod test_contract {
                     ("child", &bu[layer + 1], &td[layer]),
                 ] {
                     for (i, a) in pool.iter().enumerate() {
-                        let Some(b) = pool[..i].iter().find(|b| same(&***b, &**a)) else {
+                        let Some(b) = pool[..i].iter().find(|b| **b == *a) else {
                             continue;
                         };
                         pairs += 1;
@@ -1055,13 +1355,13 @@ mod test_contract {
                             for &value in &instance.domains[layer] {
                                 let (ra, rb) = if side == "parent" {
                                     (
-                                        c.is_assignment_invalid(&**a, &**o, layer, value),
-                                        c.is_assignment_invalid(&**b, &**o, layer, value),
+                                        invalid!(c, a, o, layer, value),
+                                        invalid!(c, b, o, layer, value),
                                     )
                                 } else {
                                     (
-                                        c.is_assignment_invalid(&**o, &**a, layer, value),
-                                        c.is_assignment_invalid(&**o, &**b, layer, value),
+                                        invalid!(c, o, a, layer, value),
+                                        invalid!(c, o, b, layer, value),
                                     )
                                 };
                                 assert_eq!(
@@ -1088,10 +1388,10 @@ mod test_contract {
                 let b = &pool[rng.below(pool.len())];
                 let snapshot = a.clone();
                 let mut copy = a.clone();
-                copy.merge(&**b);
-                copy.update(&**b, instance.domains[0][0], true);
-                assert!(
-                    same(&**a, &*snapshot),
+                copy.merge(b);
+                copy.update(b, instance.domains[0][0], true);
+                assert_eq!(
+                    *a, snapshot,
                     "{}: changing a clone changed the original",
                     instance.name
                 );
@@ -1104,7 +1404,7 @@ mod test_contract {
         let mut rng = Lcg(8);
         for instance in instances() {
             let c = instance.constraint.as_ref();
-            let length = c.empty_property().order_key().len();
+            let length = new_property!(c, empty_property()).order_key().len();
             for pool in top_down_pool(&instance, &mut rng)
                 .into_iter()
                 .chain(bottom_up_pool(&instance, &mut rng))
@@ -1120,7 +1420,7 @@ mod test_contract {
                 }
             }
             assert_eq!(
-                c.identity_property().order_key().len(),
+                new_property!(c, identity_property()).order_key().len(),
                 length,
                 "{}",
                 instance.name
@@ -1219,7 +1519,7 @@ mod test_contract {
     fn the_size_of_a_property_is_reported() {
         for instance in instances() {
             assert!(
-                instance.constraint.identity_property().deep_size_of() > 0,
+                new_property!(instance.constraint.as_ref(), identity_property()).deep_size() > 0,
                 "{}",
                 instance.name
             );
@@ -1234,31 +1534,32 @@ mod test_contract {
     #[derive(Clone, deepsize::DeepSizeOf)]
     struct Counter(usize);
 
-    impl ConstraintProperty for Counter {
-        fn update(&mut self, _: &dyn ConstraintProperty, _: isize, _: bool) {
+    impl super::sealed::Sealed for Counter {}
+
+    impl Property for Counter {
+        fn update(&mut self, _: &Self, _: isize, _: bool) {
             self.0 += 1;
         }
-        fn merge(&mut self, _: &dyn ConstraintProperty) {}
-        fn hash(&self, hasher: &mut dyn Hasher) {
-            hasher.write_usize(self.0);
-        }
-        fn eq(&self, other: &dyn ConstraintProperty) -> bool {
-            other
-                .as_any()
-                .downcast_ref::<Counter>()
-                .is_some_and(|o| o.0 == self.0)
-        }
-        fn order_key(&self) -> Vec<f64> {
-            vec![self.0 as f64]
+        fn merge(&mut self, _: &Self) {}
+        fn push_order_key(&self, out: &mut Vec<f64>) {
+            out.push(self.0 as f64);
         }
         fn is_single_state(&self) -> bool {
             true
         }
-        fn as_any(&self) -> &dyn Any {
-            self
+    }
+
+    impl PartialEq for Counter {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
         }
-        fn name(&self) -> &'static str {
-            "Counter"
+    }
+
+    impl Eq for Counter {}
+
+    impl std::hash::Hash for Counter {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            state.write_usize(self.0);
         }
     }
 
@@ -1287,27 +1588,39 @@ mod test_contract {
                 fn as_any(&self) -> &dyn Any {
                     self
                 }
-                fn identity_property(&self) -> Box<dyn ConstraintProperty> {
-                    Box::new(Counter(7))
+            }
+
+            impl super::sealed::Sealed for $name {}
+
+            impl Propagator for $name {
+                type Property = Counter;
+
+                fn identity_property(&self) -> Counter {
+                    Counter(7)
                 }
-                fn is_assignment_invalid(&self, _: &dyn ConstraintProperty, _: &dyn ConstraintProperty, _: usize, _: isize) -> bool {
-                    false
+                fn set_identity(&self, property: &mut Counter) {
+                    property.0 = 7;
                 }
                 $($extra)*
+                fn is_assignment_invalid(
+                    &self,
+                    _: &Counter,
+                    _: &Counter,
+                    _: usize,
+                    _: isize,
+                ) -> bool {
+                    false
+                }
             }
         };
     }
 
     constraint_with_defaults!(OnlyRequired, {});
     constraint_with_defaults!(WithEmpty, {
-        fn empty_property(&self) -> Box<dyn ConstraintProperty> {
-            Box::new(Counter(9))
+        fn empty_property(&self) -> Counter {
+            Counter(9)
         }
     });
-
-    fn counter_of(property: &dyn ConstraintProperty) -> usize {
-        property.as_any().downcast_ref::<Counter>().unwrap().0
-    }
 
     #[test]
     fn by_default_there_is_no_precedence_requirement() {
@@ -1316,14 +1629,14 @@ mod test_contract {
 
     #[test]
     fn by_default_the_root_and_the_sink_hold_the_identity() {
-        assert_eq!(counter_of(&*OnlyRequired.empty_property()), 7);
-        assert_eq!(counter_of(&*OnlyRequired.empty_property_backward()), 7);
+        assert_eq!(OnlyRequired.empty_property().0, 7);
+        assert_eq!(OnlyRequired.empty_property_backward().0, 7);
     }
 
     #[test]
     fn by_default_the_sink_holds_the_property_of_the_root() {
-        assert_eq!(counter_of(&*WithEmpty.empty_property()), 9);
-        assert_eq!(counter_of(&*WithEmpty.empty_property_backward()), 9);
+        assert_eq!(WithEmpty.empty_property().0, 9);
+        assert_eq!(WithEmpty.empty_property_backward().0, 9);
     }
 
     #[test]
@@ -1423,7 +1736,11 @@ mod test_contract {
     fn the_property_of_a_single_path_is_a_single_state() {
         for instance in instances() {
             let c = instance.constraint.as_ref();
-            assert!(c.empty_property().is_single_state(), "{}", instance.name);
+            assert!(
+                new_property!(c, empty_property()).is_single_state(),
+                "{}",
+                instance.name
+            );
             for tuple in assignments(&instance) {
                 for layer in 0..=instance.layers() {
                     assert!(

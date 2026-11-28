@@ -122,25 +122,16 @@ impl MergeHeuristic {
                 (probability_mass / parents, node)
             })),
             Self::StateSimilarity => {
-                // One composite key per node: every constraint's top-down `order_key()` then its
-                // bottom-up `order_key()`, in the MDD's own constraint order. Sorting
+                // One composite key per node: every constraint's top-down order key then its
+                // bottom-up one, in the MDD's own constraint order. Sorting
                 // lexicographically, rather than collapsing the keys to one weighted scalar,
                 // keeps one constraint's scale (a Gcc key in the hundreds) from drowning
                 // another's (a Regular popcount in the single digits): nodes that agree on more
                 // constraints end up adjacent.
                 let mut keyed: Vec<(Vec<f64>, NodeIndex)> = active_nodes()
                     .map(|node| {
-                        let key = compiler
-                            .top_down_properties(node)
-                            .iter()
-                            .zip(compiler.bottom_up_properties(node))
-                            .flat_map(|(top_down, bottom_up)| {
-                                top_down
-                                    .order_key()
-                                    .into_iter()
-                                    .chain(bottom_up.order_key())
-                            })
-                            .collect();
+                        let mut key = Vec::new();
+                        compiler.push_order_keys(node, &mut key);
                         (key, node)
                     })
                     .collect();

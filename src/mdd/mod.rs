@@ -70,8 +70,10 @@ pub use arena::{CompiledConstraint, MddCompilationConfig, compile_constraints};
 pub(crate) use edge::Edge;
 pub(crate) use node::Node;
 
+// The builders of the constraints are part of what `mdd` offers its test modules, which compile
+// diagrams of them.
+#[cfg(test)]
 use crate::constraints::*;
-use std::hash::{Hash, Hasher};
 
 /// Address of a node: its layer, then its position in the layer.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
@@ -80,39 +82,3 @@ pub struct NodeIndex(pub usize, pub usize);
 /// Address of an edge: the layer it leaves, then its position among the edges of that layer.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct EdgeIndex(pub usize, pub usize);
-
-/// What makes two nodes of a layer interchangeable: all their top-down and bottom-up properties
-/// are equal. `Compiler::collapse` merges the nodes that share a key, which does not relax the diagram.
-struct MergeKey<'a> {
-    /// The node's top-down property for each compiled constraint.
-    td_properties: &'a [Box<dyn ConstraintProperty>],
-    /// The node's bottom-up property for each compiled constraint.
-    bu_properties: &'a [Box<dyn ConstraintProperty>],
-}
-
-impl<'a> Hash for MergeKey<'a> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        for td_property in self.td_properties {
-            td_property.hash(state);
-        }
-        for bu_property in self.bu_properties {
-            bu_property.hash(state);
-        }
-    }
-}
-
-impl<'a> PartialEq for MergeKey<'a> {
-    fn eq(&self, other: &Self) -> bool {
-        self.td_properties
-            .iter()
-            .zip(other.td_properties.iter())
-            .all(|(p1, p2)| p1.eq(p2))
-            && self
-                .bu_properties
-                .iter()
-                .zip(other.bu_properties.iter())
-                .all(|(p1, p2)| p1.eq(p2))
-    }
-}
-
-impl<'a> Eq for MergeKey<'a> {}

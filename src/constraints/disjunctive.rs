@@ -298,7 +298,6 @@ use super::all_different::{AllDifferent, AllDifferentProperty};
 use super::*;
 use crate::modelling::VariableIndex;
 use rustc_hash::FxHashSet;
-use std::hash::Hasher;
 use std::sync::Arc;
 
 /// No path has reached the property yet, the neutral element of [`join_job`].
@@ -371,7 +370,7 @@ fn job_set_len(n: usize) -> usize {
 /// of its merge: best case `isize::MAX` and worst case `isize::MIN` top-down, the reverse
 /// bottom-up. A slot is therefore *populated* when its best and worst case are in the order of a
 /// real value (`best <= worst` top-down, `best >= worst` bottom-up).
-#[derive(Clone, deepsize::DeepSizeOf)]
+#[derive(Clone, Debug, deepsize::DeepSizeOf)]
 struct Arcs {
     /// Top-down, for each last job: the smallest earliest completion time over the paths.
     ect_best: Vec<isize>,
@@ -492,7 +491,7 @@ impl Arcs {
 /// What a property remembers about the job at the open end of its paths, for the setup time that
 /// comes next: nothing without setup times, and otherwise what the [`SetupRelaxation`] says. The
 /// variant is the same for all the properties of a constraint.
-#[derive(Clone, deepsize::DeepSizeOf)]
+#[derive(Clone, Debug, deepsize::DeepSizeOf)]
 enum Open {
     /// No setup times.
     Nothing,
@@ -564,7 +563,7 @@ impl Open {
     }
 
     /// Feeds the state to `hasher`.
-    fn hash(&self, hasher: &mut dyn Hasher) {
+    fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
         match self {
             Self::Nothing => {}
             Self::Job(job) => hasher.write_u32(*job),
@@ -622,7 +621,7 @@ fn set_bit(set: &mut [u64], bit: usize) {
 
 /// The setup times, and the numbers that the filtering needs when the job at the open end is not
 /// known. Built once, shared through [`Jobs`].
-#[derive(Clone, deepsize::DeepSizeOf)]
+#[derive(Clone, Debug, deepsize::DeepSizeOf)]
 struct Setup {
     /// How the open end of the paths is represented in the properties.
     relaxation: SetupRelaxation,
@@ -759,7 +758,7 @@ impl Setup {
 }
 
 /// The data of the jobs, shared by the constraint and by all of its properties.
-#[derive(Clone, deepsize::DeepSizeOf)]
+#[derive(Clone, Debug, deepsize::DeepSizeOf)]
 struct Jobs {
     /// Release date of each job.
     release: Vec<isize>,
@@ -798,8 +797,8 @@ struct Jobs {
 ///
 /// One struct serves both directions, each one touching its own fields only. The fields of the
 /// other direction hold the neutral element of their merge, so that merging stays a join.
-#[derive(Clone, deepsize::DeepSizeOf)]
-struct DisjunctiveProperty {
+#[derive(Clone, Debug, deepsize::DeepSizeOf)]
+pub struct DisjunctiveProperty {
     /// The data of the jobs, shared with the constraint.
     jobs: Arc<Jobs>,
     /// $(A, S)$: the jobs placed on all, respectively on some, of the paths.
@@ -817,6 +816,32 @@ struct DisjunctiveProperty {
     open: Open,
 }
 
+/// Two properties of the same `Disjunctive` are equal when their permutation state and their time
+/// bounds are: the job data is shared with the constraint, and it is not part of the state.
+impl PartialEq for DisjunctiveProperty {
+    fn eq(&self, other: &Self) -> bool {
+        self.permutation == other.permutation
+            && self.ect_best == other.ect_best
+            && self.ect_worst == other.ect_worst
+            && self.lst_best == other.lst_best
+            && self.lst_worst == other.lst_worst
+            && self.open.eq(&other.open)
+    }
+}
+
+impl Eq for DisjunctiveProperty {}
+
+impl std::hash::Hash for DisjunctiveProperty {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.permutation, state);
+        state.write_isize(self.ect_best);
+        state.write_isize(self.ect_worst);
+        state.write_isize(self.lst_best);
+        state.write_isize(self.lst_worst);
+        self.open.hash(state);
+    }
+}
+
 impl DisjunctiveProperty {
     /// True if no path has contributed to the top-down bounds (the sentinels of the identity).
     fn has_no_ect(&self) -> bool {
@@ -826,16 +851,6 @@ impl DisjunctiveProperty {
     /// True if no path has contributed to the bottom-up bounds.
     fn has_no_lst(&self) -> bool {
         self.lst_best < self.lst_worst
-    }
-
-    /// The property behind `other`, which must be a `DisjunctiveProperty` too.
-    fn downcast<'a>(other: &'a dyn ConstraintProperty, action: &str) -> &'a Self {
-        other.as_any().downcast_ref::<Self>().unwrap_or_else(|| {
-            panic!(
-                "Calling {action} on property DisjunctiveProperty with other property of type {}",
-                other.name()
-            );
-        })
     }
 }
 
@@ -1274,16 +1289,54 @@ impl Constraint for Disjunctive {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+impl Propagator for Disjunctive {
+    type Property = DisjunctiveProperty;
+
+    fn identity_property(&self) -> DisjunctiveProperty {
+        DisjunctiveProperty {
+            jobs: self.jobs.clone(),
+            permutation: self.all_different.identity(),
+            ect_best: isize::MAX,
+            ect_worst: isize::MIN,
+            lst_best: isize::MIN,
+            lst_worst: isize::MAX,
+            open: Open::identity(&self.jobs.setup),
+        }
+    }
+
+    fn set_identity(&self, property: &mut DisjunctiveProperty) {
+        self.all_different.set_identity(&mut property.permutation);
+        property.ect_best = isize::MAX;
+        property.ect_worst = isize::MIN;
+        property.lst_best = isize::MIN;
+        property.lst_worst = isize::MAX;
+        property.open = Open::identity(&self.jobs.setup);
+    }
+
+    /// Nothing is placed at the root, which is not before any time ($-\infty$); and nothing
+    /// remains at the sink, which is not after any time ($+\infty$). The two bounds that the
+    /// other direction would read are not used.
+    fn empty_property(&self) -> DisjunctiveProperty {
+        DisjunctiveProperty {
+            jobs: self.jobs.clone(),
+            permutation: self.all_different.empty(),
+            ect_best: isize::MIN,
+            ect_worst: isize::MIN,
+            lst_best: isize::MAX,
+            lst_worst: isize::MAX,
+            open: Open::empty(&self.jobs.setup),
+        }
+    }
 
     fn is_assignment_invalid(
         &self,
-        parent: &dyn ConstraintProperty,
-        child: &dyn ConstraintProperty,
+        parent: &DisjunctiveProperty,
+        child: &DisjunctiveProperty,
         layer: usize,
         assignment: isize,
     ) -> bool {
-        let parent = DisjunctiveProperty::downcast(parent, "is_assignment_invalid (parent)");
-        let child = DisjunctiveProperty::downcast(child, "is_assignment_invalid (child)");
         // A value that is not a job is never allowed, except the dummy job of a padded sequence.
         let Some(job) = job_of(assignment, self.jobs_count()) else {
             return !self.jobs.padding || self.is_dummy_invalid(child);
@@ -1333,38 +1386,10 @@ impl Constraint for Disjunctive {
                 .iter()
                 .any(|&after| !child.permutation.is_some_bit(after))
     }
-
-    fn identity_property(&self) -> Box<dyn ConstraintProperty> {
-        Box::new(DisjunctiveProperty {
-            jobs: self.jobs.clone(),
-            permutation: self.all_different.identity(),
-            ect_best: isize::MAX,
-            ect_worst: isize::MIN,
-            lst_best: isize::MIN,
-            lst_worst: isize::MAX,
-            open: Open::identity(&self.jobs.setup),
-        })
-    }
-
-    /// Nothing is placed at the root, which is not before any time ($-\infty$); and nothing
-    /// remains at the sink, which is not after any time ($+\infty$). The two bounds that the
-    /// other direction would read are not used.
-    fn empty_property(&self) -> Box<dyn ConstraintProperty> {
-        Box::new(DisjunctiveProperty {
-            jobs: self.jobs.clone(),
-            permutation: self.all_different.empty(),
-            ect_best: isize::MIN,
-            ect_worst: isize::MIN,
-            lst_best: isize::MAX,
-            lst_worst: isize::MAX,
-            open: Open::empty(&self.jobs.setup),
-        })
-    }
 }
 
-impl ConstraintProperty for DisjunctiveProperty {
-    fn update(&mut self, parent: &dyn ConstraintProperty, assignment: isize, in_scope: bool) {
-        let parent = Self::downcast(parent, "update");
+impl Property for DisjunctiveProperty {
+    fn update(&mut self, parent: &DisjunctiveProperty, assignment: isize, in_scope: bool) {
         if !in_scope {
             self.permutation
                 .update(&parent.permutation, assignment, false);
@@ -1431,13 +1456,7 @@ impl ConstraintProperty for DisjunctiveProperty {
         }
     }
 
-    fn update_backward(
-        &mut self,
-        child: &dyn ConstraintProperty,
-        assignment: isize,
-        in_scope: bool,
-    ) {
-        let child = Self::downcast(child, "update_backward");
+    fn update_backward(&mut self, child: &DisjunctiveProperty, assignment: isize, in_scope: bool) {
         if !in_scope {
             self.permutation
                 .update_backward(&child.permutation, assignment, false);
@@ -1500,8 +1519,7 @@ impl ConstraintProperty for DisjunctiveProperty {
         }
     }
 
-    fn merge(&mut self, other: &dyn ConstraintProperty) {
-        let other = Self::downcast(other, "merge");
+    fn merge(&mut self, other: &DisjunctiveProperty) {
         self.permutation.merge(&other.permutation);
         self.ect_best = self.ect_best.min(other.ect_best);
         self.ect_worst = self.ect_worst.max(other.ect_worst);
@@ -1510,11 +1528,9 @@ impl ConstraintProperty for DisjunctiveProperty {
         self.open.merge(&other.open);
     }
 
-    fn order_key(&self) -> Vec<f64> {
-        // One allocation of the right size: this runs for every node when merging.
+    fn push_order_key(&self, out: &mut Vec<f64>) {
         let [all, some] = self.permutation.order_key_parts();
-        let mut key = Vec::with_capacity(8);
-        key.extend([
+        out.extend([
             all,
             some,
             self.ect_best as f64,
@@ -1522,27 +1538,7 @@ impl ConstraintProperty for DisjunctiveProperty {
             self.lst_best as f64,
             self.lst_worst as f64,
         ]);
-        self.open.push_order_key(self.jobs.release.len(), &mut key);
-        key
-    }
-
-    fn hash(&self, hasher: &mut dyn Hasher) {
-        self.permutation.hash(hasher);
-        hasher.write_isize(self.ect_best);
-        hasher.write_isize(self.ect_worst);
-        hasher.write_isize(self.lst_best);
-        hasher.write_isize(self.lst_worst);
-        self.open.hash(hasher);
-    }
-
-    fn eq(&self, other: &dyn ConstraintProperty) -> bool {
-        let other = Self::downcast(other, "eq");
-        ConstraintProperty::eq(&self.permutation, &other.permutation)
-            && self.ect_best == other.ect_best
-            && self.ect_worst == other.ect_worst
-            && self.lst_best == other.lst_best
-            && self.lst_worst == other.lst_worst
-            && self.open.eq(&other.open)
+        self.open.push_order_key(self.jobs.release.len(), out);
     }
 
     /// $A = S$ and each time bound that holds a value has its two cases equal (see the module
@@ -1552,14 +1548,6 @@ impl ConstraintProperty for DisjunctiveProperty {
             && (self.has_no_ect() || self.ect_best == self.ect_worst)
             && (self.has_no_lst() || self.lst_best == self.lst_worst)
             && self.open.is_single_state()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn name(&self) -> &'static str {
-        "DisjunctiveProperty"
     }
 }
 
@@ -1688,38 +1676,39 @@ mod test_disjunctive {
 
     /// The property of a single path that places `jobs` in this order, top-down, built the way the
     /// compiler builds it.
-    fn top_down(c: &Disjunctive, jobs: &[isize]) -> Box<dyn ConstraintProperty> {
+    fn top_down(c: &Disjunctive, jobs: &[isize]) -> DisjunctiveProperty {
         let mut property = c.empty_property();
         for &job in jobs {
             let mut next = c.identity_property();
-            next.update(&*property, job, true);
+            next.update(&property, job, true);
             property = next;
         }
         property
     }
 
     /// The property of a single path that places `jobs` in this order, read from the sink.
-    fn bottom_up(c: &Disjunctive, jobs: &[isize]) -> Box<dyn ConstraintProperty> {
+    fn bottom_up(c: &Disjunctive, jobs: &[isize]) -> DisjunctiveProperty {
         let mut property = c.empty_property_backward();
         for &job in jobs.iter().rev() {
             let mut next = c.identity_property();
-            next.update_backward(&*property, job, true);
+            next.update_backward(&property, job, true);
             property = next;
         }
         property
     }
 
-    fn merged(properties: &[Box<dyn ConstraintProperty>]) -> Box<dyn ConstraintProperty> {
-        let mut result = dyn_clone::clone_box(&*properties[0]);
+    fn merged(properties: &[DisjunctiveProperty]) -> DisjunctiveProperty {
+        let mut result = properties[0].clone();
         for other in &properties[1..] {
-            result.merge(&**other);
+            result.merge(other);
         }
         result
     }
 
     /// `[ect_best, ect_worst, lst_best, lst_worst]`, the last four numbers of the order key.
-    fn times(property: &dyn ConstraintProperty) -> [isize; 4] {
-        let key = property.order_key();
+    fn times(property: &DisjunctiveProperty) -> [isize; 4] {
+        let mut key = Vec::with_capacity(8);
+        property.push_order_key(&mut key);
         // With setup times the key ends with the job at the open end.
         let n = key.len().min(6);
         [
@@ -1730,10 +1719,18 @@ mod test_disjunctive {
         ]
     }
 
-    fn hash_of(property: &dyn ConstraintProperty) -> u64 {
+    fn hash_of(property: &DisjunctiveProperty) -> u64 {
+        use std::hash::Hash as _;
         let mut hasher = FxHasher::default();
         property.hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// The order key of a property, collected into a vector so the tests can compare lengths.
+    fn order_key(property: &DisjunctiveProperty) -> Vec<f64> {
+        let mut key = Vec::new();
+        property.push_order_key(&mut key);
+        key
     }
 
     struct Lcg(u64);
@@ -2032,15 +2029,15 @@ mod test_disjunctive {
         let spec = vec![(2, 20, 3), (0, 14, 4), (1, 14, 2)];
         let c = disj(&spec);
         assert_eq!(
-            times(&*top_down(&c, &[])),
+            times(&top_down(&c, &[])),
             [isize::MIN, isize::MIN, isize::MAX, isize::MAX]
         );
         // Job 2 starts at 1, ends at 3. Then job 1 starts at 3, ends at 7. Then job 0 at 7..10.
-        assert_eq!(times(&*top_down(&c, &[2]))[..2], [3, 3]);
-        assert_eq!(times(&*top_down(&c, &[2, 1]))[..2], [7, 7]);
-        assert_eq!(times(&*top_down(&c, &[2, 1, 0]))[..2], [10, 10]);
+        assert_eq!(times(&top_down(&c, &[2]))[..2], [3, 3]);
+        assert_eq!(times(&top_down(&c, &[2, 1]))[..2], [7, 7]);
+        assert_eq!(times(&top_down(&c, &[2, 1, 0]))[..2], [10, 10]);
         // Job 0 first waits for its release date: 2..5.
-        assert_eq!(times(&*top_down(&c, &[0]))[..2], [5, 5]);
+        assert_eq!(times(&top_down(&c, &[0]))[..2], [5, 5]);
     }
 
     #[test]
@@ -2048,14 +2045,14 @@ mod test_disjunctive {
         let spec = vec![(2, 20, 3), (0, 14, 4), (1, 14, 2)];
         let c = disj(&spec);
         // Nothing after: no limit.
-        assert_eq!(times(&*bottom_up(&c, &[]))[2..], [isize::MAX, isize::MAX]);
+        assert_eq!(times(&bottom_up(&c, &[]))[2..], [isize::MAX, isize::MAX]);
         // Job 1 last: starts by 14 - 4 = 10. Job 2 before it: ends by 10, so starts by 8.
-        assert_eq!(times(&*bottom_up(&c, &[1]))[2..], [10, 10]);
-        assert_eq!(times(&*bottom_up(&c, &[2, 1]))[2..], [8, 8]);
+        assert_eq!(times(&bottom_up(&c, &[1]))[2..], [10, 10]);
+        assert_eq!(times(&bottom_up(&c, &[2, 1]))[2..], [8, 8]);
         // Job 0 before them: ends by 8, starts by 5.
-        assert_eq!(times(&*bottom_up(&c, &[0, 2, 1]))[2..], [5, 5]);
+        assert_eq!(times(&bottom_up(&c, &[0, 2, 1]))[2..], [5, 5]);
         // The deadline of the job itself can be the binding one.
-        assert_eq!(times(&*bottom_up(&c, &[0]))[2..], [17, 17]);
+        assert_eq!(times(&bottom_up(&c, &[0]))[2..], [17, 17]);
     }
 
     #[test]
@@ -2066,10 +2063,10 @@ mod test_disjunctive {
         let a = top_down(&c, &[0]);
         let b = top_down(&c, &[1]);
         let mut node = c.identity_property();
-        node.update(&*a, 2, true);
-        node.update(&*b, 2, true);
+        node.update(&a, 2, true);
+        node.update(&b, 2, true);
         // Through job 0: 3 + 1 = 4. Through job 1: 5 + 1 = 6.
-        assert_eq!(times(&*node)[..2], [4, 6]);
+        assert_eq!(times(&node)[..2], [4, 6]);
         assert!(!node.is_single_state());
     }
 
@@ -2079,13 +2076,13 @@ mod test_disjunctive {
         let c = disj(&spec);
         // Job 1 is released at 4: [0, 1] ends at 9, [1, 0] ends at 9 + 3 = 12.
         let m = merged(&[top_down(&c, &[0, 1]), top_down(&c, &[1, 0])]);
-        assert_eq!(times(&*m)[..2], [9, 12]);
+        assert_eq!(times(&m)[..2], [9, 12]);
         assert!(!m.is_single_state());
         // When the time agrees, it is one state.
         let spec = vec![(0, 50, 3), (0, 50, 5), (0, 50, 1)];
         let c = disj(&spec);
         let m = merged(&[top_down(&c, &[0, 1]), top_down(&c, &[1, 0])]);
-        assert_eq!(times(&*m)[..2], [8, 8]);
+        assert_eq!(times(&m)[..2], [8, 8]);
         assert!(m.is_single_state());
     }
 
@@ -2095,10 +2092,7 @@ mod test_disjunctive {
         assert!(c.empty_property().is_single_state());
         assert!(c.empty_property_backward().is_single_state());
         assert!(!c.identity_property().is_single_state());
-        assert!(!ConstraintProperty::eq(
-            &*c.identity_property(),
-            &*c.empty_property()
-        ));
+        assert_ne!(c.identity_property(), c.empty_property());
     }
 
     #[test]
@@ -2109,9 +2103,9 @@ mod test_disjunctive {
             bottom_up(&c, &[1, 0]),
             c.empty_property(),
         ] {
-            let mut with_identity = dyn_clone::clone_box(&*property);
-            with_identity.merge(&*c.identity_property());
-            assert!(ConstraintProperty::eq(&*with_identity, &*property));
+            let mut with_identity = property.clone();
+            with_identity.merge(&c.identity_property());
+            assert!(with_identity == property);
         }
     }
 
@@ -2122,18 +2116,18 @@ mod test_disjunctive {
         let p01 = top_down(&c, &[0, 1]);
         let p10 = top_down(&c, &[1, 0]);
         // The same jobs, a different time.
-        assert!(!ConstraintProperty::eq(&*p01, &*p10));
-        assert_ne!(hash_of(&*p01), hash_of(&*p10));
-        assert!(ConstraintProperty::eq(&*p01, &*top_down(&c, &[0, 1])));
-        assert_eq!(hash_of(&*p01), hash_of(&*top_down(&c, &[0, 1])));
+        assert_ne!(p01, p10);
+        assert_ne!(hash_of(&p01), hash_of(&p10));
+        assert!(p01 == top_down(&c, &[0, 1]));
+        assert_eq!(hash_of(&p01), hash_of(&top_down(&c, &[0, 1])));
         // The same time, different jobs: [2, 0] ends at 4 (job 2: 0..1, job 0: 1..4),
         // [0, 2] ends at 4 as well (0..3, 3..4).
         let a = top_down(&c, &[2, 0]);
         let b = top_down(&c, &[0, 2]);
-        assert_eq!(times(&*a)[..2], times(&*b)[..2]);
-        assert!(ConstraintProperty::eq(&*a, &*b));
+        assert_eq!(times(&a)[..2], times(&b)[..2]);
+        assert!(a == b);
         let c2 = top_down(&c, &[2, 1]);
-        assert!(!ConstraintProperty::eq(&*a, &*c2));
+        assert_ne!(a, c2);
     }
 
     #[test]
@@ -2141,12 +2135,12 @@ mod test_disjunctive {
         let c = disj(&tight());
         let parent = top_down(&c, &[1, 0]);
         let mut child = c.identity_property();
-        child.update(&*parent, 99, false);
-        assert!(ConstraintProperty::eq(&*child, &*parent));
+        child.update(&parent, 99, false);
+        assert!(child == parent);
         let below = bottom_up(&c, &[0, 2]);
         let mut above = c.identity_property();
-        above.update_backward(&*below, 99, false);
-        assert!(ConstraintProperty::eq(&*above, &*below));
+        above.update_backward(&below, 99, false);
+        assert!(above == below);
     }
 
     #[test]
@@ -2154,42 +2148,22 @@ mod test_disjunctive {
         let c = disj(&tight());
         let parent = top_down(&c, &[1]);
         let mut child = c.identity_property();
-        child.update(&*parent, 7, true);
-        child.update(&*parent, -2, true);
-        assert!(ConstraintProperty::eq(&*child, &*c.identity_property()));
-    }
-
-    #[test]
-    #[should_panic(expected = "Calling update on property DisjunctiveProperty")]
-    fn update_with_a_property_of_another_constraint_is_rejected() {
-        let c = disj(&tight());
-        let mut problem = Problem::default();
-        let vars = problem.add_variables(2, vec![0, 1]);
-        let foreign = NotEquals::new(vars[0], vars[1], &problem).identity_property();
-        c.identity_property().update(&*foreign, 0, true);
-    }
-
-    #[test]
-    #[should_panic(expected = "Calling merge on property DisjunctiveProperty")]
-    fn merge_with_a_property_of_another_constraint_is_rejected() {
-        let c = disj(&tight());
-        let mut problem = Problem::default();
-        let vars = problem.add_variables(2, vec![0, 1]);
-        let foreign = NotEquals::new(vars[0], vars[1], &problem).identity_property();
-        c.identity_property().merge(&*foreign);
+        child.update(&parent, 7, true);
+        child.update(&parent, -2, true);
+        assert!(child == c.identity_property());
     }
 
     #[test]
     fn the_order_key_has_a_fixed_length_and_is_finite() {
         let c = disj(&tight());
-        let length = c.empty_property().order_key().len();
+        let length = order_key(&c.empty_property()).len();
         for property in [
             c.identity_property(),
             c.empty_property(),
             top_down(&c, &[1, 2]),
             bottom_up(&c, &[1, 2]),
         ] {
-            let key = property.order_key();
+            let key = order_key(&property);
             assert_eq!(key.len(), length);
             assert!(key.iter().all(|x| x.is_finite()));
         }
@@ -2201,12 +2175,7 @@ mod test_disjunctive {
 
     /// Is job `job` at layer `layer` removed, given the jobs `above` (before) and `below` (after)?
     fn removed(c: &Disjunctive, above: &[isize], job: isize, below: &[isize]) -> bool {
-        c.is_assignment_invalid(
-            &*top_down(c, above),
-            &*bottom_up(c, below),
-            above.len(),
-            job,
-        )
+        c.is_assignment_invalid(&top_down(c, above), &bottom_up(c, below), above.len(), job)
     }
 
     #[test]
@@ -2250,8 +2219,8 @@ mod test_disjunctive {
         let c = disj(&tight());
         for value in [-1, 3, 17] {
             assert!(c.is_assignment_invalid(
-                &*c.empty_property(),
-                &*c.empty_property_backward(),
+                &c.empty_property(),
+                &c.empty_property_backward(),
                 0,
                 value
             ));
@@ -2267,7 +2236,7 @@ mod test_disjunctive {
         let above = merged(&[top_down(&c, &[0]), top_down(&c, &[1])]);
         let below = merged(&[bottom_up(&c, &[0, 1]), bottom_up(&c, &[1, 0])]);
         // Layer 1 of 4. Some above: {0, 1}; some below: {0, 1}. Union with job 2: 3 < 4.
-        assert!(c.is_assignment_invalid(&*above, &*below, 1, 2));
+        assert!(c.is_assignment_invalid(&above, &below, 1, 2));
         // On the exact properties of the path 0, 1, 2, 3 the same edge is fine.
         assert!(!removed(&c, &[0], 1, &[2, 3]));
     }
@@ -2277,23 +2246,13 @@ mod test_disjunctive {
         let c = disj(&tight());
         for job in 0..3 {
             assert!(c.is_assignment_invalid(
-                &*c.identity_property(),
-                &*c.empty_property_backward(),
+                &c.identity_property(),
+                &c.empty_property_backward(),
                 0,
                 job
             ));
-            assert!(c.is_assignment_invalid(&*c.empty_property(), &*c.identity_property(), 0, job));
+            assert!(c.is_assignment_invalid(&c.empty_property(), &c.identity_property(), 0, job));
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "Calling is_assignment_invalid")]
-    fn a_property_of_another_constraint_is_rejected() {
-        let c = disj(&tight());
-        let mut problem = Problem::default();
-        let vars = problem.add_variables(2, vec![0, 1]);
-        let foreign = NotEquals::new(vars[0], vars[1], &problem).identity_property();
-        c.is_assignment_invalid(&*foreign, &*c.identity_property(), 0, 0);
     }
 
     #[test]
@@ -2308,8 +2267,8 @@ mod test_disjunctive {
             for tuple in all_tuples(n, n as isize) {
                 let some_edge_removed = (0..n).any(|k| {
                     c.is_assignment_invalid(
-                        &*top_down(&c, &tuple[..k]),
-                        &*bottom_up(&c, &tuple[k + 1..]),
+                        &top_down(&c, &tuple[..k]),
+                        &bottom_up(&c, &tuple[k + 1..]),
                         k,
                         tuple[k],
                     )
@@ -2714,7 +2673,7 @@ mod test_disjunctive {
         let c = disj_prec(&spec, &vec![(2, 0)]);
         let above = merged(&[top_down(&c, &[2]), top_down(&c, &[1])]);
         let below = bottom_up(&c, &[3]);
-        assert!(!c.is_assignment_invalid(&*above, &*below, 1, 0));
+        assert!(!c.is_assignment_invalid(&above, &below, 1, 0));
     }
 
     #[test]
@@ -2728,8 +2687,8 @@ mod test_disjunctive {
             for tuple in all_tuples(n, n as isize) {
                 let some_edge_removed = (0..n).any(|k| {
                     c.is_assignment_invalid(
-                        &*top_down(&c, &tuple[..k]),
-                        &*bottom_up(&c, &tuple[k + 1..]),
+                        &top_down(&c, &tuple[..k]),
+                        &bottom_up(&c, &tuple[k + 1..]),
                         k,
                         tuple[k],
                     )
@@ -3086,13 +3045,13 @@ mod test_disjunctive {
         let spec = vec![(0, 99, 2); 3];
         let setup = vec![vec![0, 3, 0], vec![0, 0, 1], vec![0, 0, 0]];
         let c = disj_setup(mode, &spec, &vec![], &setup);
-        assert_eq!(times(&*top_down(&c, &[0]))[..2], [2, 2]);
-        assert_eq!(times(&*top_down(&c, &[0, 1]))[..2], [7, 7]);
-        assert_eq!(times(&*top_down(&c, &[0, 1, 2]))[..2], [10, 10]);
+        assert_eq!(times(&top_down(&c, &[0]))[..2], [2, 2]);
+        assert_eq!(times(&top_down(&c, &[0, 1]))[..2], [7, 7]);
+        assert_eq!(times(&top_down(&c, &[0, 1, 2]))[..2], [10, 10]);
         // Read from the sink: job 2 starts by 97, job 1 by 97 - 1 - 2 = 94, job 0 by 94 - 3 - 2.
-        assert_eq!(times(&*bottom_up(&c, &[2]))[2..], [97, 97]);
-        assert_eq!(times(&*bottom_up(&c, &[1, 2]))[2..], [94, 94]);
-        assert_eq!(times(&*bottom_up(&c, &[0, 1, 2]))[2..], [89, 89]);
+        assert_eq!(times(&bottom_up(&c, &[2]))[2..], [97, 97]);
+        assert_eq!(times(&bottom_up(&c, &[1, 2]))[2..], [94, 94]);
+        assert_eq!(times(&bottom_up(&c, &[0, 1, 2]))[2..], [89, 89]);
     }
 
     each_relaxation!(the_completion_time_of_a_path_includes_the_setups_modes => the_completion_time_of_a_path_includes_the_setups);
@@ -3107,9 +3066,9 @@ mod test_disjunctive {
         let c = disj_setup(mode, &spec, &vec![], &setup);
         let a = top_down(&c, &[0, 1]);
         let b = top_down(&c, &[1, 0]);
-        assert_eq!(times(&*a)[..2], times(&*b)[..2]);
+        assert_eq!(times(&a)[..2], times(&b)[..2]);
         let m = merged(&[a, b]);
-        assert_eq!(times(&*m)[..2], [3, 3]);
+        assert_eq!(times(&m)[..2], [3, 3]);
         assert!(!m.is_single_state());
         // Without setup times the same two paths are one state.
         let c = disj(&spec);
@@ -3157,12 +3116,12 @@ mod test_disjunctive {
         let c = disj_setup(mode, &spec, &vec![], &setup);
         let above = merged(&[top_down(&c, &[0]), top_down(&c, &[1])]);
         let below = c.empty_property_backward();
-        assert!(!c.is_assignment_invalid(&*above, &*below, 1, 2));
+        assert!(!c.is_assignment_invalid(&above, &below, 1, 2));
         // With the setup after 1 raised to 3, it would be late whatever came before.
         let setup = vec![vec![0, 0, 6], vec![0, 0, 3], vec![0, 0, 0]];
         let c = disj_setup(mode, &spec, &vec![], &setup);
         let above = merged(&[top_down(&c, &[0]), top_down(&c, &[1])]);
-        assert!(c.is_assignment_invalid(&*above, &*c.empty_property_backward(), 1, 2));
+        assert!(c.is_assignment_invalid(&above, &c.empty_property_backward(), 1, 2));
         // The exact nodes know the setup: after job 0 it is late, after job 1 it is not.
         let c = disj_setup(
             mode,
@@ -3189,8 +3148,8 @@ mod test_disjunctive {
             for tuple in all_tuples(n, n as isize) {
                 let some_edge_removed = (0..n).any(|k| {
                     c.is_assignment_invalid(
-                        &*top_down(&c, &tuple[..k]),
-                        &*bottom_up(&c, &tuple[k + 1..]),
+                        &top_down(&c, &tuple[..k]),
+                        &bottom_up(&c, &tuple[k + 1..]),
                         k,
                         tuple[k],
                     )
@@ -3310,10 +3269,10 @@ mod test_disjunctive {
             1
         };
         assert_eq!(
-            c.empty_property().order_key().len(),
-            plain.empty_property().order_key().len() + extra
+            order_key(&c.empty_property()).len(),
+            order_key(&plain.empty_property()).len() + extra
         );
-        let length = c.empty_property().order_key().len();
+        let length = order_key(&c.empty_property()).len();
         for property in [
             c.identity_property(),
             c.empty_property(),
@@ -3321,7 +3280,7 @@ mod test_disjunctive {
             bottom_up(&c, &[1, 2]),
             merged(&[top_down(&c, &[0, 1]), top_down(&c, &[1, 0])]),
         ] {
-            let key = property.order_key();
+            let key = order_key(&property);
             assert_eq!(key.len(), length);
             assert!(key.iter().all(|x| x.is_finite()));
         }
@@ -3336,10 +3295,10 @@ mod test_disjunctive {
         // Same jobs, same time, different last job.
         let a = top_down(&c, &[0, 1]);
         let b = top_down(&c, &[1, 0]);
-        assert_eq!(times(&*a)[..2], times(&*b)[..2]);
-        assert!(!ConstraintProperty::eq(&*a, &*b));
-        assert_ne!(hash_of(&*a), hash_of(&*b));
-        assert!(ConstraintProperty::eq(&*a, &*top_down(&c, &[0, 1])));
+        assert_eq!(times(&a)[..2], times(&b)[..2]);
+        assert_ne!(a, b);
+        assert_ne!(hash_of(&a), hash_of(&b));
+        assert!(a == top_down(&c, &[0, 1]));
     }
 
     each_relaxation!(eq_and_hash_see_the_job_at_the_open_end_modes => eq_and_hash_see_the_job_at_the_open_end);
@@ -3349,12 +3308,12 @@ mod test_disjunctive {
         let c = disj_setup(mode, &spec, &vec![], &vec![vec![0, 2], vec![2, 0]]);
         let parent = top_down(&c, &[1]);
         let mut child = c.identity_property();
-        child.update(&*parent, 99, false);
-        assert!(ConstraintProperty::eq(&*child, &*parent));
+        child.update(&parent, 99, false);
+        assert!(child == parent);
         let below = bottom_up(&c, &[0]);
         let mut above = c.identity_property();
-        above.update_backward(&*below, 99, false);
-        assert!(ConstraintProperty::eq(&*above, &*below));
+        above.update_backward(&below, 99, false);
+        assert!(above == below);
     }
 
     each_relaxation!(out_of_scope_layers_copy_the_job_at_the_open_end_modes => out_of_scope_layers_copy_the_job_at_the_open_end);
@@ -3368,9 +3327,9 @@ mod test_disjunctive {
             bottom_up(&c, &[1, 0]),
             c.empty_property(),
         ] {
-            let mut with_identity = dyn_clone::clone_box(&*property);
-            with_identity.merge(&*c.identity_property());
-            assert!(ConstraintProperty::eq(&*with_identity, &*property));
+            let mut with_identity = property.clone();
+            with_identity.merge(&c.identity_property());
+            assert!(with_identity == property);
         }
     }
 
@@ -3423,7 +3382,7 @@ mod test_disjunctive {
     ) -> bool {
         let parents: Vec<_> = above.iter().map(|path| top_down(c, path)).collect();
         let layer = above[0].len();
-        c.is_assignment_invalid(&*merged(&parents), &*bottom_up(c, below), layer, job)
+        c.is_assignment_invalid(&merged(&parents), &bottom_up(c, below), layer, job)
     }
 
     #[test]
@@ -3541,7 +3500,7 @@ mod test_disjunctive {
                 .iter()
                 .map(|path| bottom_up(&c, path))
                 .collect();
-            c.is_assignment_invalid(&*top_down(&c, &[]), &*merged(&below), 0, 0)
+            c.is_assignment_invalid(&top_down(&c, &[]), &merged(&below), 0, 0)
         };
         assert!(!removed_with(SetupRelaxation::LastJob));
         assert!(removed_with(SetupRelaxation::LastSet));
@@ -3581,14 +3540,14 @@ mod test_disjunctive {
         let setup = vec![vec![0, 0, 0], vec![0, 0, 9], vec![0, 0, 0]];
         let c = setup_constraint(SetupRelaxation::ArcTimes, &spec, &setup);
         let m = merged(&[top_down(&c, &[0]), top_down(&c, &[1])]);
-        assert_eq!(times(&*m)[..2], [2, 10]);
+        assert_eq!(times(&m)[..2], [2, 10]);
         // After job 2, whose setup is 0 or 9: ends at 11 (from 0) or at 12 (from 1).
         let mut child = c.identity_property();
-        child.update(&*m, 2, true);
-        assert_eq!(times(&*child)[..2], [11, 12]);
+        child.update(&m, 2, true);
+        assert_eq!(times(&child)[..2], [11, 12]);
         // With the last job known, the setup is the one of the path.
-        assert_eq!(times(&*top_down(&c, &[1, 2]))[..2], [12, 12]);
-        assert_eq!(times(&*top_down(&c, &[0, 2]))[..2], [11, 11]);
+        assert_eq!(times(&top_down(&c, &[1, 2]))[..2], [12, 12]);
+        assert_eq!(times(&top_down(&c, &[0, 2]))[..2], [11, 11]);
     }
 
     #[test]
@@ -3604,11 +3563,11 @@ mod test_disjunctive {
         for mode in SetupRelaxation::ALL {
             let c = setup_constraint(mode, &spec, &setup);
             // Job 66 ends at 1, then job 67 comes after a setup of 1: it ends at 3.
-            assert_eq!(times(&*top_down(&c, &[66, 67]))[..2], [3, 3], "{mode:?}");
+            assert_eq!(times(&top_down(&c, &[66, 67]))[..2], [3, 3], "{mode:?}");
             // In the other order, job 66 comes after 67 without setup.
-            assert_eq!(times(&*top_down(&c, &[67, 66]))[..2], [2, 2], "{mode:?}");
+            assert_eq!(times(&top_down(&c, &[67, 66]))[..2], [2, 2], "{mode:?}");
             assert_eq!(
-                times(&*bottom_up(&c, &[65, 66]))[2..],
+                times(&bottom_up(&c, &[65, 66]))[2..],
                 [996, 996],
                 "{mode:?}"
             );
@@ -3616,7 +3575,7 @@ mod test_disjunctive {
             assert!(!m.is_single_state(), "{mode:?}");
             assert!(top_down(&c, &[69]).is_single_state(), "{mode:?}");
             // The first job of the path is on the other side of the word boundary.
-            assert_eq!(times(&*top_down(&c, &[0, 1, 2]))[..2], [5, 5], "{mode:?}");
+            assert_eq!(times(&top_down(&c, &[0, 1, 2]))[..2], [5, 5], "{mode:?}");
         }
     }
 
@@ -3889,8 +3848,8 @@ mod test_disjunctive {
             for sequence in all_tuples(slots, spec.len() as isize + 1) {
                 let some_edge_removed = (0..slots).any(|k| {
                     c.is_assignment_invalid(
-                        &*top_down(&c, &sequence[..k]),
-                        &*bottom_up(&c, &sequence[k + 1..]),
+                        &top_down(&c, &sequence[..k]),
+                        &bottom_up(&c, &sequence[k + 1..]),
                         k,
                         sequence[k],
                     )
@@ -3913,26 +3872,23 @@ mod test_disjunctive {
         for mode in SetupRelaxation::ALL {
             let c = padded(mode, &spec, &vec![], &setup, 4);
             assert_eq!(
-                times(&*top_down(&c, &[0, 3, 3])),
-                times(&*top_down(&c, &[0])),
+                times(&top_down(&c, &[0, 3, 3])),
+                times(&top_down(&c, &[0])),
                 "{mode:?}"
             );
             assert_eq!(
-                times(&*bottom_up(&c, &[3, 3, 1])),
-                times(&*bottom_up(&c, &[1])),
+                times(&bottom_up(&c, &[3, 3, 1])),
+                times(&bottom_up(&c, &[1])),
                 "{mode:?}"
             );
             // A machine with only dummies has placed nothing: no time yet.
             assert_eq!(
-                times(&*top_down(&c, &[3, 3]))[..2],
-                times(&*top_down(&c, &[]))[..2],
+                times(&top_down(&c, &[3, 3]))[..2],
+                times(&top_down(&c, &[]))[..2],
                 "{mode:?}"
             );
             // The dummy is part of the state: the same jobs with and without a dummy differ.
-            assert!(
-                !ConstraintProperty::eq(&*top_down(&c, &[0, 3]), &*top_down(&c, &[0])),
-                "{mode:?}"
-            );
+            assert!(top_down(&c, &[0, 3]) != top_down(&c, &[0]), "{mode:?}");
             // One path with a dummy is a single state, and merging it with a path that has none
             // is not.
             assert!(top_down(&c, &[0, 3]).is_single_state(), "{mode:?}");

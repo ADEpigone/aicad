@@ -5,7 +5,7 @@
 //! A [`Compiler`] starts from the fully relaxed universe MDD (one node per layer) and tighten it with
 //! [`Compiler::refine`] up to a given maximum width.
 //! To tighten it, we leverage constraint propagation on the MDD. Each constraint keeps a summary
-//! (a `ConstraintProperty`) of the paths that reach a node from the root (top-down properties) and
+//! (a [`Property`](crate::constraints::Property)) of the paths that reach a node from the root (top-down properties) and
 //! the paths that leave that node to the sink (bottom-up properties).
 //! An edge leaving a node can be filtered when the node's properties prove that no feasible path
 //! use that edge. For a complete description of the constraints' propagator, see the
@@ -26,7 +26,7 @@
 //!
 //! ## Properties and filtering
 //!
-//! A `ConstraintProperty` is a small summary that a constraint keeps of a set of paths. The
+//! A property is a small summary that a constraint keeps of a set of paths. The
 //! top-down property of a node summarises the paths from the root to it, the bottom-up property
 //! the paths from it to the sink. Each is built by folding over the edges around the node:
 //! starting from the constraint's identity property, `update` absorbs a parent's top-down
@@ -80,7 +80,7 @@
 //! and its parents are exact : a node below a relaxed one is reached by paths that the
 //! relaxed node mixes. A node that is not exact is *relaxed*, and the diagram is exact if no node
 //! is. The state of a node is the top-down property of each constraint, and "the paths lead to the
-//! same state" is `ConstraintProperty::is_single_state` for each of them.
+//! same state" is [`Property::is_single_state`](crate::constraints::Property::is_single_state) for each of them.
 //! `update_exactness` computes the flag of a layer from the flags of the layer above and from the
 //! properties, once the propagation of the layer is done; the root is exact.
 //!
@@ -167,6 +167,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::constraints::{
+    AllDifferent, Among, AtLeast, Disjunctive, Gcc, NotEquals, Propagator, Property, Regular, Sum,
+    Table,
+};
+
 /// The compilation of some constraints of a problem into a decision diagram, and the state it
 /// needs to go on.
 pub struct Compiler {
@@ -174,16 +179,373 @@ pub struct Compiler {
     mdd: Mdd,
     /// Constraints compiled in this diagram, in the order given to [`Compiler::new`]. They are
     /// copies of the problem's constraints: each one keeps the state that depends on this
-    /// diagram's variable order (which layers it is in the scope of).
-    constraints: Vec<Box<dyn Constraint>>,
+    /// diagram's variable order (which layers it is in the scope of), together with the tables of
+    /// properties it keeps on the nodes.
+    constraints: Vec<Compiled>,
     /// Heuristic used to score nodes during merging operation
     merge_heuristic: MergeHeuristic,
     /// Heuristic to select nodes to split
     select_heuristic: SelectHeuristic,
-    /// Top down properties of the constraints: `[layer][position][constraint]`
-    top_down_properties: Vec<Vec<Vec<Box<dyn ConstraintProperty>>>>,
-    /// Bottom up properties of the constraints: `[layer][position][constraint]`
-    bottom_up_properties: Vec<Vec<Vec<Box<dyn ConstraintProperty>>>>,
+}
+
+/// One constraint compiled into this diagram: the concrete constraint, paired with the tables of
+/// the properties it keeps on the nodes.
+///
+/// The kind of the constraint and the type of its property are both known statically (the two
+/// traits are sealed, and the set of constraints is closed), so every operation the compiler runs
+/// on them is a direct call: there is no trait object in the folds, merges and comparisons of the
+/// properties, and no downcast after [`Compiled::new`]. The properties of a node, one per
+/// compiled constraint, are held by its constraint's own tables, indexed `[layer][position]`
+/// like `Mdd::nodes`.
+enum Compiled {
+    /// [`AllDifferent`](crate::constraints::AllDifferent) and its table of bitsets.
+    AllDifferent(Tables<AllDifferent>),
+    /// [`Among`](crate::constraints::Among) and its counted values and bounds.
+    Among(Tables<Among>),
+    /// [`AtLeast`](crate::constraints::AtLeast) and its counted values and bound.
+    AtLeast(Tables<AtLeast>),
+    /// [`Disjunctive`](crate::constraints::Disjunctive) and its scheduling state.
+    Disjunctive(Tables<Disjunctive>),
+    /// [`Gcc`](crate::constraints::Gcc) and its per-value cardinality bounds.
+    Gcc(Tables<Gcc>),
+    /// [`NotEquals`](crate::constraints::NotEquals) and its pair of values.
+    NotEquals(Tables<NotEquals>),
+    /// [`Regular`](crate::constraints::Regular) and its automaton states.
+    Regular(Tables<Regular>),
+    /// [`Sum`](crate::constraints::Sum) and its bounds.
+    Sum(Tables<Sum>),
+    /// [`Table`](crate::constraints::Table) and its compiled table positions.
+    Table(Tables<Table>),
+}
+
+impl Compiled {
+    /// Pairs `constraint` (a copy of a problem's constraint, whose variable order has already
+    /// been set) with empty property tables of `number_layers` + 1 layers, sink layer included.
+    ///
+    /// # Panics
+    ///
+    /// If the kind of `constraint` is none of the kinds of [`Constraint`](crate::modelling::Constraint)
+    /// the compiler knows, which cannot happen for the constraints of a [`Problem`].
+    fn new(constraint: Box<dyn Constraint>, number_layers: usize) -> Self {
+        let any = constraint.as_any();
+        // The list of kinds must stay in sync with the `Compiled` enum and with the arms of the
+        // `compiled!` macro.
+        if let Some(propagator) = any.downcast_ref::<AllDifferent>() {
+            return Compiled::AllDifferent(Tables::new(propagator.clone(), number_layers));
+        }
+        if let Some(propagator) = any.downcast_ref::<Among>() {
+            return Compiled::Among(Tables::new(propagator.clone(), number_layers));
+        }
+        if let Some(propagator) = any.downcast_ref::<AtLeast>() {
+            return Compiled::AtLeast(Tables::new(propagator.clone(), number_layers));
+        }
+        if let Some(propagator) = any.downcast_ref::<Disjunctive>() {
+            return Compiled::Disjunctive(Tables::new(propagator.clone(), number_layers));
+        }
+        if let Some(propagator) = any.downcast_ref::<Gcc>() {
+            return Compiled::Gcc(Tables::new(propagator.clone(), number_layers));
+        }
+        if let Some(propagator) = any.downcast_ref::<NotEquals>() {
+            return Compiled::NotEquals(Tables::new(propagator.clone(), number_layers));
+        }
+        if let Some(propagator) = any.downcast_ref::<Regular>() {
+            return Compiled::Regular(Tables::new(propagator.clone(), number_layers));
+        }
+        if let Some(propagator) = any.downcast_ref::<Sum>() {
+            return Compiled::Sum(Tables::new(propagator.clone(), number_layers));
+        }
+        if let Some(propagator) = any.downcast_ref::<Table>() {
+            return Compiled::Table(Tables::new(propagator.clone(), number_layers));
+        }
+        panic!(
+            "cannot compile a `{}` into an MDD: unknown kind of constraint",
+            constraint.name()
+        );
+    }
+}
+
+/// The property tables a compiled constraint keeps on the nodes of the diagram, paired with the
+/// constraint that computes them. `top_down` and `bottom_up` are indexed `[layer][position]`,
+/// like `Mdd::nodes`. `scratch` holds the spare property every fold is computed into, and is
+/// swapped with the slot it replaces: the buffers a property allocated survive the fold.
+#[derive(Clone)]
+struct Tables<C: Propagator> {
+    /// The constraint itself, which builds and tests the properties.
+    propagator: C,
+    /// Top-down properties of the nodes, indexed `[layer][position]`.
+    top_down: Vec<Vec<C::Property>>,
+    /// Bottom-up properties of the nodes, indexed `[layer][position]`.
+    bottom_up: Vec<Vec<C::Property>>,
+    /// Spare property the folds are computed into.
+    scratch: C::Property,
+}
+
+impl<C: Propagator> Tables<C> {
+    /// Empty tables, one layer of properties per layer of the diagram (the sink layer included).
+    fn new(propagator: C, number_layers: usize) -> Self {
+        let scratch = propagator.identity_property();
+        Self {
+            propagator,
+            top_down: vec![Vec::new(); number_layers + 1],
+            bottom_up: vec![Vec::new(); number_layers + 1],
+            scratch,
+        }
+    }
+
+    /// Drops the properties of every layer. Used when the diagram turns out to be unsatisfiable.
+    fn clear(&mut self) {
+        self.top_down.clear();
+        self.bottom_up.clear();
+    }
+
+    /// Pushes the properties of the node at the end of the layer `layer`: the identity of the
+    /// constraint for both directions, except the top-down property of the root and the bottom-up
+    /// property of the sink, which start at the empty property (the empty path).
+    fn push_node(&mut self, layer: usize, is_root: bool, is_sink: bool) {
+        let top_down = if is_root {
+            self.propagator.empty_property()
+        } else {
+            self.propagator.identity_property()
+        };
+        self.top_down[layer].push(top_down);
+        let bottom_up = if is_sink {
+            self.propagator.empty_property_backward()
+        } else {
+            self.propagator.identity_property()
+        };
+        self.bottom_up[layer].push(bottom_up);
+    }
+
+    /// Folds into the scratch property the top-down property that the parents of `target` bring
+    /// to it: the identity of the constraint updated with each parent's own (already up to date)
+    /// top-down property through the edge's value. `variable` is branched at the layer of the
+    /// parents. This is what `target`'s top-down property should become.
+    fn fold_parents_into(&mut self, mdd: &Mdd, target: NodeIndex, variable: VariableIndex) {
+        self.propagator.set_identity(&mut self.scratch);
+        for j in 0..mdd[target].number_parents() {
+            let edge = mdd[target].parent_edge_at(j);
+            let NodeIndex(source_layer, source_index) = mdd[edge].from();
+            let in_scope = self.propagator.is_layer_in_scope(source_layer);
+            let assignment = mdd.problem[variable].value(mdd[edge].assignment());
+            let parent_property = &self.top_down[source_layer][source_index];
+            self.scratch.update(parent_property, assignment, in_scope);
+        }
+    }
+
+    /// Folds into the scratch property the bottom-up property of `target`: the identity of the
+    /// constraint updated with each child's own (already up to date) bottom-up property through
+    /// the edge's value. `variable` is branched at the layer of `target`. This is what `target`'s
+    /// bottom-up property should become.
+    fn fold_children_into(&mut self, mdd: &Mdd, target: NodeIndex, variable: VariableIndex) {
+        let NodeIndex(layer, _) = target;
+        let in_scope = self.propagator.is_layer_in_scope(layer);
+        self.propagator.set_identity(&mut self.scratch);
+        for edge_index in 0..mdd[target].number_children() {
+            let edge = mdd[target].child_edge_at(edge_index);
+            let NodeIndex(child_layer, child_index) = mdd[edge].to();
+            let assignment = mdd.problem[variable].value(mdd[edge].assignment());
+            let child_property = &self.bottom_up[child_layer][child_index];
+            self.scratch
+                .update_backward(child_property, assignment, in_scope);
+        }
+    }
+
+    /// Joins, in both tables, the properties of the node at `from_index` into those of the node
+    /// at `into_index`, both in `layer`.
+    fn merge_nodes(&mut self, layer: usize, from_index: usize, into_index: usize) {
+        merge_layer_properties(&mut self.top_down, layer, from_index, into_index);
+        merge_layer_properties(&mut self.bottom_up, layer, from_index, into_index);
+    }
+
+    /// Appends to `out` the coordinates that place the properties of the node at `(layer,
+    /// position)` in the state space of the constraint: the keys of the top-down property, then
+    /// of the bottom-up one.
+    fn push_order_keys(&self, layer: usize, position: usize, out: &mut Vec<f64>) {
+        self.top_down[layer][position].push_order_key(out);
+        self.bottom_up[layer][position].push_order_key(out);
+    }
+}
+
+/// Runs `$body` with `$tables` bound to the typed tables of the `$index`-th compiled constraint.
+/// With `mut`, the tables can be changed; without, they are only read. The arms must stay in sync
+/// with the `Compiled` enum and with the kinds of [`Compiled::new`].
+macro_rules! compiled {
+    (mut $constraints:expr, $index:expr, |$tables:ident| $body:expr) => {
+        match &mut $constraints[$index] {
+            crate::mdd::compiler::Compiled::AllDifferent($tables) => $body,
+            crate::mdd::compiler::Compiled::Among($tables) => $body,
+            crate::mdd::compiler::Compiled::AtLeast($tables) => $body,
+            crate::mdd::compiler::Compiled::Disjunctive($tables) => $body,
+            crate::mdd::compiler::Compiled::Gcc($tables) => $body,
+            crate::mdd::compiler::Compiled::NotEquals($tables) => $body,
+            crate::mdd::compiler::Compiled::Regular($tables) => $body,
+            crate::mdd::compiler::Compiled::Sum($tables) => $body,
+            crate::mdd::compiler::Compiled::Table($tables) => $body,
+        }
+    };
+    ($constraints:expr, $index:expr, |$tables:ident| $body:expr) => {
+        match &$constraints[$index] {
+            crate::mdd::compiler::Compiled::AllDifferent($tables) => $body,
+            crate::mdd::compiler::Compiled::Among($tables) => $body,
+            crate::mdd::compiler::Compiled::AtLeast($tables) => $body,
+            crate::mdd::compiler::Compiled::Disjunctive($tables) => $body,
+            crate::mdd::compiler::Compiled::Gcc($tables) => $body,
+            crate::mdd::compiler::Compiled::NotEquals($tables) => $body,
+            crate::mdd::compiler::Compiled::Regular($tables) => $body,
+            crate::mdd::compiler::Compiled::Sum($tables) => $body,
+            crate::mdd::compiler::Compiled::Table($tables) => $body,
+        }
+    };
+}
+
+/// What makes two nodes of a layer interchangeable: all their top-down and bottom-up properties
+/// are equal. `Compiler::collapse` merges the nodes that share a key, which does not relax the
+/// diagram. The key does not own the properties: it names a node of a layer of the compiler it
+/// borrows, and hashing and equality read the properties through the compiler's typed tables.
+struct MergeKey<'a> {
+    /// The compiler whose properties the key reads.
+    compiler: &'a Compiler,
+    /// The layer of the node.
+    layer: usize,
+    /// The position of the node in its layer.
+    index: usize,
+}
+
+impl Hash for MergeKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for constraint_index in 0..self.compiler.constraints.len() {
+            compiled!(self.compiler.constraints, constraint_index, |tables| {
+                tables.top_down[self.layer][self.index].hash(state);
+                tables.bottom_up[self.layer][self.index].hash(state);
+            });
+        }
+    }
+}
+
+impl PartialEq for MergeKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        debug_assert_eq!(self.layer, other.layer);
+        for constraint_index in 0..self.compiler.constraints.len() {
+            let equal = compiled!(self.compiler.constraints, constraint_index, |tables| {
+                tables.top_down[self.layer][self.index] == tables.top_down[other.layer][other.index]
+                    && tables.bottom_up[self.layer][self.index]
+                        == tables.bottom_up[other.layer][other.index]
+            });
+            if !equal {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Eq for MergeKey<'_> {}
+
+/// Joins, in the layer `layer` of `properties`, the properties of the node at `from_index` into
+/// those of the node at `into_index`.
+fn merge_layer_properties<P: Property>(
+    properties: &mut [Vec<P>],
+    layer: usize,
+    from_index: usize,
+    into_index: usize,
+) {
+    let hi = from_index.max(into_index);
+    let lo = from_index.min(into_index);
+    let (left, right) = properties[layer].split_at_mut(hi);
+    let (from_property, into_property) = if from_index < into_index {
+        (&left[lo], &mut right[0])
+    } else {
+        (&right[0], &mut left[lo])
+    };
+    into_property.merge(from_property);
+}
+
+/// Removes every child edge of `target` that `propagator` rules out, given `target`'s top-down
+/// property and the child's bottom-up property (both assumed up to date). Removing an edge can
+/// empty a node's remaining parents/children, in which case that node is removed too (cascading
+/// through `remove_node`).
+fn filter_invalid_edges<C: Propagator>(
+    mdd: &mut Mdd,
+    propagator: &C,
+    top_down: &[Vec<C::Property>],
+    bottom_up: &[Vec<C::Property>],
+    target: NodeIndex,
+    variable: VariableIndex,
+) {
+    let NodeIndex(layer, node_index) = target;
+    for edge_index in (0..mdd[target].number_children()).rev() {
+        let edge = mdd[target].child_edge_at(edge_index);
+        if !mdd[edge].is_active() {
+            continue;
+        }
+        let child = mdd[edge].to();
+        let NodeIndex(child_layer, child_index) = child;
+        let assignment = mdd.problem[variable].value(mdd[edge].assignment());
+        let parent_property = &top_down[layer][node_index];
+        let child_property = &bottom_up[child_layer][child_index];
+        let invalid =
+            propagator.is_assignment_invalid(parent_property, child_property, layer, assignment);
+        if !invalid {
+            continue;
+        }
+        mdd[target].swap_remove_child_edge(edge_index);
+        if mdd[target].number_children() == 0 {
+            remove_node(mdd, target);
+        }
+        mdd[child].remove_parent_edge(edge);
+        if mdd[child].number_parents() == 0 {
+            remove_node(mdd, child);
+        }
+        mdd[edge].deactivate();
+    }
+}
+
+/// Folds into `scratch` the top-down property that the parent edge `edge` brings to its child:
+/// the identity of the constraint updated with the parent's own top-down property and the edge's
+/// value. Folding the properties of all the parent edges of a node gives its property. Used by
+/// `is_splittable`, which only reads the tables.
+fn property_through_edge<C: Propagator>(
+    propagator: &C,
+    top_down: &[Vec<C::Property>],
+    mdd: &Mdd,
+    edge: EdgeIndex,
+    scratch: &mut C::Property,
+) {
+    let NodeIndex(source_layer, source_index) = mdd[edge].from();
+    let variable = mdd.order[source_layer];
+    let assignment = mdd.problem[variable].value(mdd[edge].assignment());
+    let in_scope = propagator.is_layer_in_scope(source_layer);
+    propagator.set_identity(scratch);
+    let parent_property = &top_down[source_layer][source_index];
+    scratch.update(parent_property, assignment, in_scope);
+}
+
+/// Deactivates `node` and all its edges, then removes in turn every neighbour left without a
+/// parent or without a child, since such a node is on no root-to-sink path. Does nothing if the
+/// node is already inactive.
+fn remove_node(mdd: &mut Mdd, node: NodeIndex) {
+    if !mdd[node].is_active() {
+        return;
+    }
+    mdd[node].deactivate();
+    for i in 0..mdd[node].number_parents() {
+        let edge = mdd[node].parent_edge_at(i);
+        mdd[edge].deactivate();
+        let parent = mdd[edge].from();
+        mdd[parent].remove_child_edge(edge);
+        if mdd[parent].number_children() == 0 {
+            remove_node(mdd, parent);
+        }
+    }
+    for i in 0..mdd[node].number_children() {
+        let edge = mdd[node].child_edge_at(i);
+        mdd[edge].deactivate();
+        let child = mdd[edge].to();
+        mdd[child].remove_parent_edge(edge);
+        if mdd[child].number_parents() == 0 {
+            remove_node(mdd, child);
+        }
+    }
 }
 
 /// Repairs `var_order` (as produced by an `OrderingHeuristic`) so it satisfies every
@@ -294,13 +656,17 @@ impl Compiler {
         for constraint in constraints.iter_mut() {
             constraint.update_variable_ordering(&var_order);
         }
+        // Pair each constraint with its typed property tables: the constraint kind is known from
+        // here on, and the compiler never downcasts again.
+        let constraints = constraints
+            .into_iter()
+            .map(|constraint| Compiled::new(constraint, number_layers))
+            .collect::<Vec<Compiled>>();
         let mut compiler = Self {
             mdd: Mdd::with_layers(problem, number_layers),
             constraints,
             merge_heuristic,
             select_heuristic,
-            top_down_properties: vec![vec![]; number_layers + 1],
-            bottom_up_properties: vec![vec![]; number_layers + 1],
         };
 
         // First, we create each layer. There is n + 1 layers, with n the number of variables. The
@@ -353,8 +719,10 @@ impl Compiler {
     /// found to have no solution.
     fn unsat(&mut self) {
         self.mdd.clear();
-        self.top_down_properties.clear();
-        self.bottom_up_properties.clear();
+        for constraint_index in 0..self.constraints.len() {
+            compiled!(mut self.constraints, constraint_index, |tables| tables
+                .clear());
+        }
     }
 
     /// Adds a node to `layer` and returns its index. Its properties start at the identity of the
@@ -368,29 +736,10 @@ impl Compiler {
 
         let is_root = layer == 0;
         let is_sink = layer == self.mdd.number_layers() - 1;
-
-        self.top_down_properties[layer].push(
-            (0..self.constraints.len())
-                .map(|i| {
-                    if is_root {
-                        self.constraints[i].empty_property()
-                    } else {
-                        self.constraints[i].identity_property()
-                    }
-                })
-                .collect(),
-        );
-        self.bottom_up_properties[layer].push(
-            (0..self.constraints.len())
-                .map(|i| {
-                    if is_sink {
-                        self.constraints[i].empty_property_backward()
-                    } else {
-                        self.constraints[i].identity_property()
-                    }
-                })
-                .collect(),
-        );
+        for constraint_index in 0..self.constraints.len() {
+            compiled!(mut self.constraints, constraint_index, |tables| tables
+                .push_node(layer, is_root, is_sink));
+        }
         index
     }
 
@@ -407,11 +756,6 @@ impl Compiler {
     /// Number of constraints compiled in this diagram.
     pub fn number_constraints(&self) -> usize {
         self.constraints.len()
-    }
-
-    /// The constraints compiled in this diagram.
-    pub fn iter_constraints(&self) -> impl Iterator<Item = &Box<dyn Constraint>> {
-        self.constraints.iter()
     }
 
     // --- split and refine strategy ---- //
@@ -589,8 +933,9 @@ impl Compiler {
                     continue;
                 }
                 let key = MergeKey {
-                    td_properties: &self.top_down_properties[layer][index],
-                    bu_properties: &self.bottom_up_properties[layer][index],
+                    compiler: self,
+                    layer,
+                    index,
                 };
                 let mut hasher = DefaultHasher::new();
                 key.hash(&mut hasher);
@@ -620,14 +965,17 @@ impl Compiler {
             }
             // Nothing is decided after the sink, so the states of its paths do not matter.
             let is_sink = layer == self.mdd.nodes.len() - 1;
+            let mut single_state = true;
+            for constraint_index in 0..self.constraints.len() {
+                compiled!(self.constraints, constraint_index, |tables| {
+                    single_state &= tables.top_down[layer][index].is_single_state();
+                });
+            }
             let relaxed = layer != 0
                 && (self.mdd[node]
                     .iter_parents()
                     .any(|edge| self.mdd[self.mdd[edge].from()].is_relaxed())
-                    || (!is_sink
-                        && !self.top_down_properties[layer][index]
-                            .iter()
-                            .all(|property| property.is_single_state())));
+                    || (!is_sink && !single_state));
             self.mdd[node].set_relaxed(relaxed);
         }
     }
@@ -641,36 +989,36 @@ impl Compiler {
         if self.mdd[node].number_parents() < 2 {
             return false;
         }
-        (0..self.constraints.len()).any(|constraint_index| {
-            let mut contributions = self.mdd[node]
-                .iter_parents()
-                .map(|edge| self.property_through_edge(edge, constraint_index));
-            let first = contributions
-                .next()
-                .expect("a node with two parents has a first one");
-            contributions.any(|other| !ConstraintProperty::eq(first.as_ref(), other.as_ref()))
-        })
-    }
-
-    /// The top-down property that the parent edge `edge` brings to its child for the constraint
-    /// `constraint_index`: the identity property updated with the parent's property and the
-    /// edge's value. Folding the properties of all the parent edges of a node gives its property.
-    fn property_through_edge(
-        &self,
-        edge: EdgeIndex,
-        constraint_index: usize,
-    ) -> Box<dyn ConstraintProperty> {
-        let NodeIndex(source_layer, source_index) = self.mdd[edge].from();
-        let variable = self.mdd.order[source_layer];
-        let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
-        let in_scope = self.constraints[constraint_index].is_layer_in_scope(source_layer);
-        let mut property = self.constraints[constraint_index].identity_property();
-        property.update(
-            self.top_down_properties[source_layer][source_index][constraint_index].as_ref(),
-            assignment,
-            in_scope,
-        );
-        property
+        for constraint_index in 0..self.constraints.len() {
+            let splittable = compiled!(self.constraints, constraint_index, |tables| {
+                let mut scratch = tables.propagator.identity_property();
+                let mut parents = self.mdd[node].iter_parents();
+                property_through_edge(
+                    &tables.propagator,
+                    &tables.top_down,
+                    &self.mdd,
+                    parents
+                        .next()
+                        .expect("a node with two parents has a first one"),
+                    &mut scratch,
+                );
+                let first = scratch.clone();
+                parents.any(|edge| {
+                    property_through_edge(
+                        &tables.propagator,
+                        &tables.top_down,
+                        &self.mdd,
+                        edge,
+                        &mut scratch,
+                    );
+                    scratch != first
+                })
+            });
+            if splittable {
+                return true;
+            }
+        }
+        false
     }
 
     /// Splits `node`, which has `n` parents, into `n` nodes, one per parent edge, and
@@ -737,15 +1085,13 @@ impl Compiler {
                 }
                 let mut changed = false;
                 for constraint_index in 0..self.constraints.len() {
-                    let new_property =
-                        self.fold_property_over_parents(target, parent_variable, constraint_index);
-                    if !ConstraintProperty::eq(
-                        new_property.as_ref(),
-                        self.top_down_properties[layer][index][constraint_index].as_ref(),
-                    ) {
-                        changed = true;
-                    }
-                    self.top_down_properties[layer][index][constraint_index] = new_property;
+                    compiled!(mut self.constraints, constraint_index, |tables| {
+                        tables.fold_parents_into(&self.mdd, target, parent_variable);
+                        if tables.scratch != tables.top_down[layer][index] {
+                            changed = true;
+                        }
+                        std::mem::swap(&mut tables.top_down[layer][index], &mut tables.scratch);
+                    });
                 }
                 if !changed {
                     continue;
@@ -759,9 +1105,18 @@ impl Compiler {
                         .collect();
                     let variable = self.mdd.order[layer];
                     for constraint_index in 0..self.constraints.len() {
-                        if self.constraints[constraint_index].is_layer_in_scope(layer) {
-                            self.filter_invalid_edges(target, variable, constraint_index);
-                        }
+                        compiled!(self.constraints, constraint_index, |tables| {
+                            if tables.propagator.is_layer_in_scope(layer) {
+                                filter_invalid_edges(
+                                    &mut self.mdd,
+                                    &tables.propagator,
+                                    &tables.top_down,
+                                    &tables.bottom_up,
+                                    target,
+                                    variable,
+                                );
+                            }
+                        });
                     }
                     for child in children_before {
                         if self.mdd[child].is_active() {
@@ -798,15 +1153,13 @@ impl Compiler {
                 }
                 let mut changed = false;
                 for constraint_index in 0..self.constraints.len() {
-                    let new_property =
-                        self.fold_property_over_children(target, variable, constraint_index);
-                    if !ConstraintProperty::eq(
-                        new_property.as_ref(),
-                        self.bottom_up_properties[layer][index][constraint_index].as_ref(),
-                    ) {
-                        changed = true;
-                    }
-                    self.bottom_up_properties[layer][index][constraint_index] = new_property;
+                    compiled!(mut self.constraints, constraint_index, |tables| {
+                        tables.fold_children_into(&self.mdd, target, variable);
+                        if tables.scratch != tables.bottom_up[layer][index] {
+                            changed = true;
+                        }
+                        std::mem::swap(&mut tables.bottom_up[layer][index], &mut tables.scratch);
+                    });
                 }
                 let parents_before: Vec<NodeIndex> = if layer > 0 {
                     self.mdd[target]
@@ -817,9 +1170,18 @@ impl Compiler {
                     Vec::new()
                 };
                 for constraint_index in 0..self.constraints.len() {
-                    if self.constraints[constraint_index].is_layer_in_scope(layer) {
-                        self.filter_invalid_edges(target, variable, constraint_index);
-                    }
+                    compiled!(self.constraints, constraint_index, |tables| {
+                        if tables.propagator.is_layer_in_scope(layer) {
+                            filter_invalid_edges(
+                                &mut self.mdd,
+                                &tables.propagator,
+                                &tables.top_down,
+                                &tables.bottom_up,
+                                target,
+                                variable,
+                            );
+                        }
+                    });
                 }
                 let target_removed = !self.mdd[target].is_active();
                 if !changed && !target_removed {
@@ -859,32 +1221,13 @@ impl Compiler {
                 }
                 let target = NodeIndex(layer, i);
                 for constraint_index in 0..self.constraints.len() {
-                    self.top_down_properties[layer][i][constraint_index] =
-                        self.fold_property_over_parents(target, variable, constraint_index);
+                    compiled!(mut self.constraints, constraint_index, |tables| {
+                        tables.fold_parents_into(&self.mdd, target, variable);
+                        std::mem::swap(&mut tables.top_down[layer][i], &mut tables.scratch);
+                    });
                 }
             }
         }
-    }
-
-    /// Folds `target`'s parent edges through `identity_property()`, using each parent's own
-    /// (already up to date) top-down property.
-    fn fold_property_over_parents(
-        &self,
-        target: NodeIndex,
-        variable: VariableIndex,
-        constraint_index: usize,
-    ) -> Box<dyn ConstraintProperty> {
-        let mut property = self.constraints[constraint_index].identity_property();
-        for j in 0..self.mdd[target].number_parents() {
-            let edge = self.mdd[target].parent_edge_at(j);
-            let NodeIndex(source_layer, source_index) = self.mdd[edge].from();
-            let in_scope = self.constraints[constraint_index].is_layer_in_scope(source_layer);
-            let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
-            let parent_property =
-                self.top_down_properties[source_layer][source_index][constraint_index].as_ref();
-            property.update(parent_property, assignment, in_scope);
-        }
-        property
     }
 
     /// Recomputes `bottom_up_properties` for every layer but the sink, whose bottom-up property
@@ -900,107 +1243,24 @@ impl Compiler {
                     continue;
                 }
                 for constraint_index in 0..self.constraints.len() {
-                    self.bottom_up_properties[layer][node_index][constraint_index] =
-                        self.fold_property_over_children(target, variable, constraint_index);
-                    if self.constraints[constraint_index].is_layer_in_scope(layer) {
-                        self.filter_invalid_edges(target, variable, constraint_index);
-                    }
+                    compiled!(mut self.constraints, constraint_index, |tables| {
+                        tables.fold_children_into(&self.mdd, target, variable);
+                        std::mem::swap(
+                            &mut tables.bottom_up[layer][node_index],
+                            &mut tables.scratch,
+                        );
+                        if tables.propagator.is_layer_in_scope(layer) {
+                            filter_invalid_edges(
+                                &mut self.mdd,
+                                &tables.propagator,
+                                &tables.top_down,
+                                &tables.bottom_up,
+                                target,
+                                variable,
+                            );
+                        }
+                    });
                 }
-            }
-        }
-    }
-
-    /// Folds `target`'s child edges through `identity_property()`, using each child's own
-    /// (already up to date) bottom-up property. This is exactly what `target`'s bottom-up
-    /// property should become.
-    fn fold_property_over_children(
-        &self,
-        target: NodeIndex,
-        variable: VariableIndex,
-        constraint_index: usize,
-    ) -> Box<dyn ConstraintProperty> {
-        let NodeIndex(layer, _) = target;
-        let in_scope = self.constraints[constraint_index].is_layer_in_scope(layer);
-        let mut property = self.constraints[constraint_index].identity_property();
-        for edge_index in 0..self.mdd[target].number_children() {
-            let edge = self.mdd[target].child_edge_at(edge_index);
-            let NodeIndex(child_layer, child_index) = self.mdd[edge].to();
-            let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
-            let child_property =
-                self.bottom_up_properties[child_layer][child_index][constraint_index].as_ref();
-            property.update_backward(child_property, assignment, in_scope);
-        }
-        property
-    }
-
-    /// Removes every child edge of `target` that `constraint_index` rules out, given `target`'s
-    /// top-down property and the child's bottom-up property (both assumed up to date). Removing
-    /// an edge can empty a node's remaining parents/children, in which case that node is removed
-    /// too (cascading through `remove_node`).
-    fn filter_invalid_edges(
-        &mut self,
-        target: NodeIndex,
-        variable: VariableIndex,
-        constraint_index: usize,
-    ) {
-        let NodeIndex(layer, node_index) = target;
-        for edge_index in (0..self.mdd[target].number_children()).rev() {
-            let edge = self.mdd[target].child_edge_at(edge_index);
-            if !self.mdd[edge].is_active() {
-                continue;
-            }
-            let child = self.mdd[edge].to();
-            let NodeIndex(child_layer, child_index) = child;
-            let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
-            let parent_property =
-                self.top_down_properties[layer][node_index][constraint_index].as_ref();
-            let child_property =
-                self.bottom_up_properties[child_layer][child_index][constraint_index].as_ref();
-            let invalid = self.constraints[constraint_index].is_assignment_invalid(
-                parent_property,
-                child_property,
-                layer,
-                assignment,
-            );
-            if !invalid {
-                continue;
-            }
-            self.mdd[target].swap_remove_child_edge(edge_index);
-            if self.mdd[target].number_children() == 0 {
-                self.remove_node(target);
-            }
-            self.mdd[child].remove_parent_edge(edge);
-            if self.mdd[child].number_parents() == 0 {
-                self.remove_node(child);
-            }
-            self.mdd[edge].deactivate();
-        }
-    }
-
-    /// Deactivates `node` and all its edges, then removes in turn every neighbour left without a
-    /// parent or without a child, since such a node is on no root-to-sink path. Does nothing if
-    /// the node is already inactive.
-    fn remove_node(&mut self, node: NodeIndex) {
-        if !self.mdd[node].is_active() {
-            return;
-        }
-        self.mdd[node].deactivate();
-        for i in 0..self.mdd[node].number_parents() {
-            let edge = self.mdd[node].parent_edge_at(i);
-            self.mdd[edge].deactivate();
-            let parent = self.mdd[edge].from();
-            self.mdd[parent].remove_child_edge(edge);
-            if self.mdd[parent].number_children() == 0 {
-                self.remove_node(parent);
-            }
-        }
-        for i in 0..self.mdd[node].number_children() {
-            let edge = self.mdd[node].child_edge_at(i);
-            self.mdd[edge].deactivate();
-            let child = self.mdd[edge].to();
-            self.mdd[child].remove_parent_edge(edge);
-            if self.mdd[child].number_parents() == 0 {
-                self.remove_node(child);
             }
         }
     }
@@ -1009,7 +1269,7 @@ impl Compiler {
     /// merge loses nothing: the nodes are interchangeable for every constraint. Returns the nodes
     /// that took over others, see [`Compiler::merge_nodes`].
     fn collapse(&mut self, layer: usize) -> Vec<NodeIndex> {
-        let mut map: FxHashMap<MergeKey, NodeIndex> = FxHashMap::default();
+        let mut map: FxHashMap<MergeKey<'_>, NodeIndex> = FxHashMap::default();
         let mut merges: Vec<(NodeIndex, NodeIndex)> = vec![];
         for index in 0..self.mdd.nodes[layer].len() {
             let node = NodeIndex(layer, index);
@@ -1017,8 +1277,9 @@ impl Compiler {
                 continue;
             }
             let key = MergeKey {
-                td_properties: &self.top_down_properties[layer][index],
-                bu_properties: &self.bottom_up_properties[layer][index],
+                compiler: self,
+                layer,
+                index,
             };
             if let Some(&primary_node) = map.get(&key) {
                 merges.push((node, primary_node));
@@ -1124,8 +1385,11 @@ impl Compiler {
                     }
                 }
             }
-            Self::merge_properties(&mut self.top_down_properties[from.0], from.1, into.1);
-            Self::merge_properties(&mut self.bottom_up_properties[from.0], from.1, into.1);
+            for constraint_index in 0..self.constraints.len() {
+                compiled!(mut self.constraints, constraint_index, |tables| {
+                    tables.merge_nodes(from.0, from.1, into.1);
+                });
+            }
             self.mdd[from].deactivate();
             absorbed.insert(from, into);
         }
@@ -1173,27 +1437,6 @@ impl Compiler {
         self.update_bottom_up(deepest_changed);
     }
 
-    /// Joins, in the layer `properties`, the properties of the node at `from_index` into those of
-    /// the node at `into_index`.
-    fn merge_properties(
-        properties: &mut [Vec<Box<dyn ConstraintProperty>>],
-        from_index: usize,
-        into_index: usize,
-    ) {
-        let hi = from_index.max(into_index);
-        let lo = from_index.min(into_index);
-        let (left, right) = properties.split_at_mut(hi);
-        let (from_properties, into_properties) = if from_index < into_index {
-            (&left[lo], &mut right[0])
-        } else {
-            (&right[0], &mut left[lo])
-        };
-        for (into_property, from_property) in into_properties.iter_mut().zip(from_properties.iter())
-        {
-            into_property.merge(from_property.as_ref());
-        }
-    }
-
     /// Drops the inactive nodes and edges and renumbers the others, keeping their order, in every
     /// vector (nodes, edges, properties), and rewrites the indices stored in the nodes and edges.
     /// The root and the sink are kept even if inactive. See the module documentation.
@@ -1212,18 +1455,15 @@ impl Compiler {
         node_remap[root.0][root.1] = Some(root.1);
         node_remap[sink.0][sink.1] = Some(sink.1);
         let middle_layers = self.mdd.nodes.len().saturating_sub(2);
-        for (((nodes, remap), top_down), bottom_up) in self
-            .mdd
-            .nodes
+        for (layer, remap) in node_remap
             .iter_mut()
+            .enumerate()
             .skip(1)
             .take(middle_layers)
-            .zip(node_remap.iter_mut().skip(1))
-            .zip(self.top_down_properties.iter_mut().skip(1))
-            .zip(self.bottom_up_properties.iter_mut().skip(1))
         {
+            let remap = &mut **remap;
             let mut new_index = 0;
-            for (index, node) in nodes.iter().enumerate() {
+            for (index, node) in self.mdd.nodes[layer].iter().enumerate() {
                 if node.is_active() {
                     remap[index] = Some(new_index);
                     new_index += 1;
@@ -1232,15 +1472,23 @@ impl Compiler {
             let mut kept = 0;
             for (index, target) in remap.iter().enumerate() {
                 if target.is_some() {
-                    nodes.swap(kept, index);
-                    top_down.swap(kept, index);
-                    bottom_up.swap(kept, index);
+                    self.mdd.nodes[layer].swap(kept, index);
+                    for constraint_index in 0..self.constraints.len() {
+                        compiled!(mut self.constraints, constraint_index, |tables| {
+                            tables.top_down[layer].swap(kept, index);
+                            tables.bottom_up[layer].swap(kept, index);
+                        });
+                    }
                     kept += 1;
                 }
             }
-            nodes.truncate(kept);
-            top_down.truncate(kept);
-            bottom_up.truncate(kept);
+            self.mdd.nodes[layer].truncate(kept);
+            for constraint_index in 0..self.constraints.len() {
+                compiled!(mut self.constraints, constraint_index, |tables| {
+                    tables.top_down[layer].truncate(kept);
+                    tables.bottom_up[layer].truncate(kept);
+                });
+            }
         }
         let mut edge_remap: Vec<Vec<Option<usize>>> = self
             .mdd
@@ -1282,14 +1530,14 @@ impl Compiler {
         }
     }
 
-    /// The top-down properties of `node`, one per compiled constraint.
-    pub(crate) fn top_down_properties(&self, node: NodeIndex) -> &[Box<dyn ConstraintProperty>] {
-        &self.top_down_properties[node.0][node.1]
-    }
-
-    /// The bottom-up properties of `node`, one per compiled constraint.
-    pub(crate) fn bottom_up_properties(&self, node: NodeIndex) -> &[Box<dyn ConstraintProperty>] {
-        &self.bottom_up_properties[node.0][node.1]
+    /// Appends to `out` the coordinates that place the properties of `node` in the state space
+    /// of each compiled constraint: the keys of its top-down properties, then of its bottom-up
+    /// ones, constraint by constraint. Used by `MergeHeuristic::StateSimilarity`.
+    pub(crate) fn push_order_keys(&self, node: NodeIndex, out: &mut Vec<f64>) {
+        for constraint_index in 0..self.constraints.len() {
+            compiled!(self.constraints, constraint_index, |tables| tables
+                .push_order_keys(node.0, node.1, out));
+        }
     }
 }
 
@@ -1953,8 +2201,11 @@ pub mod test_mdd {
         assert!(mdd.nodes.is_empty());
         assert!(mdd.edges.is_empty());
         assert!(mdd.order.is_empty());
-        assert!(compiler.top_down_properties.is_empty());
-        assert!(compiler.bottom_up_properties.is_empty());
+        for constraint_index in 0..compiler.number_constraints() {
+            compiled!(compiler.constraints, constraint_index, |tables| {
+                assert!(tables.top_down.is_empty() && tables.bottom_up.is_empty());
+            });
+        }
         assert_eq!(mdd.number_layers(), 0);
         assert_eq!(mdd.get_solution(), None);
         assert_eq!(format!("{mdd:?}"), "UNSAT");
@@ -2078,64 +2329,93 @@ pub mod test_mdd {
     /// describes less would filter out solutions. With `same`, they must be equal, as when
     /// nothing is left coarse. The stored properties are put back afterwards.
     fn assert_properties_cover_the_paths(compiler: &mut Compiler, same: bool, context: &str) {
-        let stored_top_down = compiler.top_down_properties.clone();
-        let stored_bottom_up = compiler.bottom_up_properties.clone();
-        compiler.update_top_down_properties();
-        for layer in (0..compiler.mdd.nodes.len() - 1).rev() {
-            let variable = compiler.mdd.order[layer];
-            for index in 0..compiler.mdd.nodes[layer].len() {
-                let node = NodeIndex(layer, index);
-                if !compiler.mdd[node].is_active() {
+        let number_constraints = compiler.number_constraints();
+        let mdd = &compiler.mdd;
+        for constraint_index in 0..number_constraints {
+            compiled!(mut compiler.constraints, constraint_index, |tables| {
+                let mut stored = tables.clone();
+                // Recompute the top-down properties of every active node but the root.
+                for layer in 1..mdd.nodes.len() {
+                    let variable = mdd.order[layer - 1];
+                    for index in 0..mdd.nodes[layer].len() {
+                        if !mdd.nodes[layer][index].is_active() {
+                            continue;
+                        }
+                        let target = NodeIndex(layer, index);
+                        tables.fold_parents_into(mdd, target, variable);
+                        std::mem::swap(&mut tables.top_down[layer][index], &mut tables.scratch);
+                    }
+                }
+                // Recompute the bottom-up properties, from the sink upwards.
+                for layer in (0..mdd.nodes.len() - 1).rev() {
+                    let variable = mdd.order[layer];
+                    for index in 0..mdd.nodes[layer].len() {
+                        if !mdd.nodes[layer][index].is_active() {
+                            continue;
+                        }
+                        let node = NodeIndex(layer, index);
+                        tables.fold_children_into(mdd, node, variable);
+                        std::mem::swap(&mut tables.bottom_up[layer][index], &mut tables.scratch);
+                    }
+                }
+                // The root's top-down and the sink's bottom-up properties are fixed, and not
+                // recomputed.
+                let layers = stored.top_down.len();
+                check_tables(
+                    mdd,
+                    &stored.top_down,
+                    &tables.top_down,
+                    1..layers,
+                    same,
+                    context,
+                    "top-down",
+                );
+                check_tables(
+                    mdd,
+                    &stored.bottom_up,
+                    &tables.bottom_up,
+                    0..layers - 1,
+                    same,
+                    context,
+                    "bottom-up",
+                );
+                std::mem::swap(tables, &mut stored);
+            });
+        }
+    }
+
+    /// Checks one table of properties against a freshly recomputed one, active nodes only. Each
+    /// stored property, joined with the fresh one, must give itself back (the stored property
+    /// describes at least the paths of the node); with `same`, it must be the fresh one.
+    fn check_tables<P: Property>(
+        mdd: &Mdd,
+        stored: &[Vec<P>],
+        fresh: &[Vec<P>],
+        layers: std::ops::Range<usize>,
+        same: bool,
+        context: &str,
+        direction: &str,
+    ) {
+        for layer in layers {
+            for index in 0..stored[layer].len() {
+                if !mdd[NodeIndex(layer, index)].is_active() {
                     continue;
                 }
-                for constraint in 0..compiler.constraints.len() {
-                    compiler.bottom_up_properties[layer][index][constraint] =
-                        compiler.fold_property_over_children(node, variable, constraint);
-                }
+                let (stored, fresh) = (&stored[layer][index], &fresh[layer][index]);
+                let mut joined = stored.clone();
+                joined.merge(fresh);
+                assert!(
+                    joined == *stored,
+                    "{context}: a {direction} property of node ({layer}, {index}) \
+                     describes fewer paths than the node holds"
+                );
+                assert!(
+                    !same || stored == fresh,
+                    "{context}: a {direction} property of node ({layer}, {index}) is \
+                     coarser than the node's paths"
+                );
             }
         }
-        let check = |stored: &[Vec<Vec<Box<dyn ConstraintProperty>>>],
-                     fresh: &[Vec<Vec<Box<dyn ConstraintProperty>>>],
-                     layers: std::ops::Range<usize>,
-                     direction: &str| {
-            for layer in layers {
-                for index in 0..stored[layer].len() {
-                    if !compiler.mdd[NodeIndex(layer, index)].is_active() {
-                        continue;
-                    }
-                    for (stored, fresh) in stored[layer][index].iter().zip(&fresh[layer][index]) {
-                        let mut joined = stored.clone();
-                        joined.merge(fresh.as_ref());
-                        assert!(
-                            ConstraintProperty::eq(joined.as_ref(), stored.as_ref()),
-                            "{context}: a {direction} property of node ({layer}, {index}) \
-                             describes fewer paths than the node holds"
-                        );
-                        assert!(
-                            !same || ConstraintProperty::eq(stored.as_ref(), fresh.as_ref()),
-                            "{context}: a {direction} property of node ({layer}, {index}) is \
-                             coarser than the node's paths"
-                        );
-                    }
-                }
-            }
-        };
-        // The root's top-down and the sink's bottom-up properties are fixed, and not recomputed.
-        let layers = stored_top_down.len();
-        check(
-            &stored_top_down,
-            &compiler.top_down_properties,
-            1..layers,
-            "top-down",
-        );
-        check(
-            &stored_bottom_up,
-            &compiler.bottom_up_properties,
-            0..layers - 1,
-            "bottom-up",
-        );
-        compiler.top_down_properties = stored_top_down;
-        compiler.bottom_up_properties = stored_bottom_up;
     }
 
     #[test]

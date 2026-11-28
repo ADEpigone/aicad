@@ -72,7 +72,6 @@
 use super::*;
 use crate::modelling::*;
 use rustc_hash::FxHashSet;
-use std::hash::Hasher;
 
 /// Per-node state of [`Sum`]: the smallest and the largest sum of the scope values along the
 /// paths that reach the node (top-down) or leave it (bottom-up).
@@ -80,8 +79,8 @@ use std::hash::Hasher;
 /// `(isize::MAX, isize::MIN)` means that no path has been folded in yet, which is the identity of
 /// `merge`. `merge` takes the smallest minimum and the largest maximum, so a merged node
 /// over-approximates both parents. See the [module documentation](self).
-#[derive(Clone, deepsize::DeepSizeOf)]
-struct SumProperty {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, deepsize::DeepSizeOf)]
+pub struct SumProperty {
     /// The smallest sum of the paths summarised.
     min: isize,
     /// The largest sum of the paths summarised.
@@ -156,36 +155,6 @@ impl Constraint for Sum {
         self.layer_in_scope[layer / 64] & (1 << (layer % 64)) != 0
     }
 
-    fn is_assignment_invalid(
-        &self,
-        parent: &dyn ConstraintProperty,
-        child: &dyn ConstraintProperty,
-        _layer: usize,
-        assignment: isize,
-    ) -> bool {
-        let parent = parent.as_any().downcast_ref::<SumProperty>().unwrap_or_else(|| {
-                panic!(
-                    "Calling is_assignment_invalid on parent property of type {} instead of SumProperty",
-                    parent.name()
-                );
-        });
-        let child = child.as_any().downcast_ref::<SumProperty>().unwrap_or_else(|| {
-                panic!(
-                    "Calling is_assignment_invalid on child property of type {} instead of SumProperty",
-                    child.name()
-                );
-        });
-        // A node without any path (the sentinels) cannot be crossed by an edge. This also keeps
-        // the additions below away from the sentinels, which would overflow.
-        if parent.min > parent.max || child.min > child.max {
-            return true;
-        }
-
-        let local_min = parent.min + child.min + assignment;
-        let local_max = parent.max + child.max + assignment;
-        local_min > self.target || local_max < self.target
-    }
-
     fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_> {
         Box::new(self.variables.iter().copied())
     }
@@ -207,32 +176,48 @@ impl Constraint for Sum {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
 
-    fn identity_property(&self) -> Box<dyn ConstraintProperty> {
-        Box::new(SumProperty {
+impl Propagator for Sum {
+    type Property = SumProperty;
+
+    fn identity_property(&self) -> SumProperty {
+        SumProperty {
             min: isize::MAX,
             max: isize::MIN,
-        })
+        }
     }
 
-    fn empty_property(&self) -> Box<dyn ConstraintProperty> {
-        Box::new(SumProperty { min: 0, max: 0 })
+    fn set_identity(&self, property: &mut SumProperty) {
+        property.min = isize::MAX;
+        property.max = isize::MIN;
+    }
+
+    fn empty_property(&self) -> SumProperty {
+        SumProperty { min: 0, max: 0 }
+    }
+
+    fn is_assignment_invalid(
+        &self,
+        parent: &SumProperty,
+        child: &SumProperty,
+        _layer: usize,
+        assignment: isize,
+    ) -> bool {
+        // A node without any path (the sentinels) cannot be crossed by an edge. This also keeps
+        // the additions below away from the sentinels, which would overflow.
+        if parent.min > parent.max || child.min > child.max {
+            return true;
+        }
+
+        let local_min = parent.min + child.min + assignment;
+        let local_max = parent.max + child.max + assignment;
+        local_min > self.target || local_max < self.target
     }
 }
 
-impl ConstraintProperty for SumProperty {
-    fn update(&mut self, other: &dyn ConstraintProperty, assignment: isize, in_scope: bool) {
-        let other = other
-            .as_any()
-            .downcast_ref::<SumProperty>()
-            .unwrap_or_else(|| {
-                panic!(
-                    "Calling update on property {} with other property of type {}",
-                    self.name(),
-                    other.name()
-                );
-            });
-
+impl Property for SumProperty {
+    fn update(&mut self, other: &SumProperty, assignment: isize, in_scope: bool) {
         let delta = if in_scope { assignment } else { 0 };
         // The sentinels (no path yet) must stay sentinels: adding to them would overflow.
         let other_min = if other.min == isize::MAX {
@@ -249,55 +234,18 @@ impl ConstraintProperty for SumProperty {
         self.max = self.max.max(other_max);
     }
 
-    fn merge(&mut self, other: &dyn ConstraintProperty) {
-        let other = other
-            .as_any()
-            .downcast_ref::<SumProperty>()
-            .unwrap_or_else(|| {
-                panic!(
-                    "Calling merge on property {} with other property of type {}",
-                    self.name(),
-                    other.name()
-                );
-            });
-
+    fn merge(&mut self, other: &SumProperty) {
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
     }
 
-    fn order_key(&self) -> Vec<f64> {
-        vec![self.min as f64, self.max as f64]
-    }
-
-    fn hash(&self, hasher: &mut dyn Hasher) {
-        hasher.write_isize(self.min);
-        hasher.write_isize(self.max);
-    }
-
-    fn eq(&self, other: &dyn ConstraintProperty) -> bool {
-        let other = other
-            .as_any()
-            .downcast_ref::<SumProperty>()
-            .unwrap_or_else(|| {
-                panic!(
-                    "Calling eq on property {} with other property of type {}",
-                    self.name(),
-                    other.name()
-                );
-            });
-        self.min == other.min && self.max == other.max
+    fn push_order_key(&self, out: &mut Vec<f64>) {
+        out.push(self.min as f64);
+        out.push(self.max as f64);
     }
 
     fn is_single_state(&self) -> bool {
         self.min == self.max
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn name(&self) -> &'static str {
-        "SumProperty"
     }
 }
 
@@ -305,15 +253,13 @@ impl ConstraintProperty for SumProperty {
 mod test_sum {
     use super::SumProperty;
     use crate::constraints::*;
-    use crate::constraints::{
-        AllDifferent, Constraint, ConstraintProperty, ConstraintShapeKey, Sum,
-    };
+    use crate::constraints::{Constraint, ConstraintShapeKey, Sum};
     use crate::mdd::compiler::test_mdd::*;
     use crate::mdd::heuristics::*;
     use crate::mdd::*;
     use crate::modelling::*;
     use rustc_hash::FxHasher;
-    use std::hash::Hasher;
+    use std::hash::{Hash, Hasher};
     use std::sync::Arc;
 
     // ----------------------------------------------------------------------------------------
@@ -432,44 +378,29 @@ mod test_sum {
 
     /// The property of a single path that assigns `values`, built the way the compiler builds
     /// it: one in-scope `update` per edge.
-    fn path_property(sum: &Sum, values: &[isize]) -> Box<dyn ConstraintProperty> {
+    fn path_property(sum: &Sum, values: &[isize]) -> SumProperty {
         let mut property = sum.empty_property();
         for &value in values {
             let mut next = sum.identity_property();
-            next.update(&*property, value, true);
+            next.update(&property, value, true);
             property = next;
         }
         property
     }
 
     /// A property whose interval is exactly `[lo, hi]`.
-    fn interval(sum: &Sum, lo: isize, hi: isize) -> Box<dyn ConstraintProperty> {
+    fn interval(sum: &Sum, lo: isize, hi: isize) -> SumProperty {
         let mut property = path_property(sum, &[lo]);
-        property.merge(&*path_property(sum, &[hi]));
+        property.merge(&path_property(sum, &[hi]));
         property
     }
 
-    fn clone_of(property: &dyn ConstraintProperty) -> Box<dyn ConstraintProperty> {
-        Box::new(
-            property
-                .as_any()
-                .downcast_ref::<SumProperty>()
-                .unwrap()
-                .clone(),
-        )
-    }
-
     /// The `(min, max)` of a property.
-    fn bounds(property: &dyn ConstraintProperty) -> (isize, isize) {
-        let property = property.as_any().downcast_ref::<SumProperty>().unwrap();
+    fn bounds(property: &SumProperty) -> (isize, isize) {
         (property.min, property.max)
     }
 
-    fn same(a: &dyn ConstraintProperty, b: &dyn ConstraintProperty) -> bool {
-        ConstraintProperty::eq(a, b)
-    }
-
-    fn hash_of(property: &dyn ConstraintProperty) -> u64 {
+    fn hash_of(property: &SumProperty) -> u64 {
         let mut hasher = FxHasher::default();
         property.hash(&mut hasher);
         hasher.finish()
@@ -638,23 +569,25 @@ mod test_sum {
     #[test]
     fn empty_property_is_the_zero_interval() {
         let sum = sum_of(&[dom(3), dom(3)], 2);
-        assert_eq!(bounds(&*sum.empty_property()), (0, 0));
-        assert_eq!(sum.empty_property().order_key(), vec![0.0, 0.0]);
+        assert_eq!(bounds(&sum.empty_property()), (0, 0));
+        let mut key = Vec::new();
+        sum.empty_property().push_order_key(&mut key);
+        assert_eq!(key, vec![0.0, 0.0]);
     }
 
     #[test]
     fn identity_property_holds_the_no_path_sentinels() {
         let sum = sum_of(&[dom(3), dom(3)], 2);
-        assert_eq!(bounds(&*sum.identity_property()), (isize::MAX, isize::MIN));
-        assert!(!same(&*sum.identity_property(), &*sum.empty_property()));
+        assert_eq!(bounds(&sum.identity_property()), (isize::MAX, isize::MIN));
+        assert_ne!(sum.identity_property(), sum.empty_property());
     }
 
     #[test]
     fn a_path_adds_up_its_values() {
         let sum = sum_of(&[dom(5), dom(5), dom(5)], 4);
-        assert_eq!(bounds(&*path_property(&sum, &[1])), (1, 1));
-        assert_eq!(bounds(&*path_property(&sum, &[1, 4, 2])), (7, 7));
-        assert_eq!(bounds(&*path_property(&sum, &[-3, 1])), (-2, -2));
+        assert_eq!(bounds(&path_property(&sum, &[1])), (1, 1));
+        assert_eq!(bounds(&path_property(&sum, &[1, 4, 2])), (7, 7));
+        assert_eq!(bounds(&path_property(&sum, &[-3, 1])), (-2, -2));
     }
 
     #[test]
@@ -663,8 +596,8 @@ mod test_sum {
         let parent = interval(&sum, 2, 6);
         let mut child = sum.identity_property();
         // The assignment must not be added when the layer is out of scope.
-        child.update(&*parent, 99, false);
-        assert!(same(&*child, &*parent));
+        child.update(&parent, 99, false);
+        assert_eq!(child, parent);
     }
 
     #[test]
@@ -673,9 +606,9 @@ mod test_sum {
         let left = interval(&sum, 1, 3);
         let right = interval(&sum, 2, 8);
         let mut node = sum.identity_property();
-        node.update(&*left, 10, true);
-        node.update(&*right, 10, true);
-        assert_eq!(bounds(&*node), (11, 18));
+        node.update(&left, 10, true);
+        node.update(&right, 10, true);
+        assert_eq!(bounds(&node), (11, 18));
     }
 
     #[test]
@@ -684,12 +617,12 @@ mod test_sum {
         let left = interval(&sum, 1, 3);
         let right = interval(&sum, -2, 8);
         let mut lr = sum.identity_property();
-        lr.update(&*left, 2, true);
-        lr.update(&*right, 2, true);
+        lr.update(&left, 2, true);
+        lr.update(&right, 2, true);
         let mut rl = sum.identity_property();
-        rl.update(&*right, 2, true);
-        rl.update(&*left, 2, true);
-        assert!(same(&*lr, &*rl));
+        rl.update(&right, 2, true);
+        rl.update(&left, 2, true);
+        assert_eq!(lr, rl);
     }
 
     #[test]
@@ -697,23 +630,25 @@ mod test_sum {
         // Updating from the identity must neither overflow nor invent a path.
         let sum = sum_of(&[dom(5), dom(5)], 4);
         let mut node = sum.identity_property();
-        node.update(&*sum.identity_property(), 3, true);
-        assert!(same(&*node, &*sum.identity_property()));
+        node.update(&sum.identity_property(), 3, true);
+        assert_eq!(node, sum.identity_property());
         // And it does not disturb a real parent folded in afterwards.
-        node.update(&*path_property(&sum, &[1]), 3, true);
-        assert_eq!(bounds(&*node), (4, 4));
+        node.update(&path_property(&sum, &[1]), 3, true);
+        assert_eq!(bounds(&node), (4, 4));
     }
 
     #[test]
     fn merge_takes_the_smallest_min_and_the_largest_max() {
         let sum = sum_of(&[dom(5), dom(5)], 4);
         let mut a = interval(&sum, 1, 3);
-        a.merge(&*interval(&sum, 2, 8));
-        assert_eq!(bounds(&*a), (1, 8));
-        assert_eq!(a.order_key(), vec![1.0, 8.0]);
+        a.merge(&interval(&sum, 2, 8));
+        assert_eq!(bounds(&a), (1, 8));
+        let mut key = Vec::new();
+        a.push_order_key(&mut key);
+        assert_eq!(key, vec![1.0, 8.0]);
         let mut disjoint = interval(&sum, -4, -2);
-        disjoint.merge(&*interval(&sum, 5, 6));
-        assert_eq!(bounds(&*disjoint), (-4, 6));
+        disjoint.merge(&interval(&sum, 5, 6));
+        assert_eq!(bounds(&disjoint), (-4, 6));
     }
 
     #[test]
@@ -722,59 +657,32 @@ mod test_sum {
         let a = interval(&sum, 1, 3);
         let b = interval(&sum, -2, 8);
 
-        let mut twice = clone_of(&*a);
-        twice.merge(&*a);
-        assert!(same(&*twice, &*a));
+        let mut twice = a.clone();
+        twice.merge(&a);
+        assert_eq!(twice, a);
 
-        let mut ab = clone_of(&*a);
-        ab.merge(&*b);
-        let mut ba = clone_of(&*b);
-        ba.merge(&*a);
-        assert!(same(&*ab, &*ba));
+        let mut ab = a.clone();
+        ab.merge(&b);
+        let mut ba = b.clone();
+        ba.merge(&a);
+        assert_eq!(ab, ba);
 
-        let mut with_identity = clone_of(&*a);
-        with_identity.merge(&*sum.identity_property());
-        assert!(same(&*with_identity, &*a));
+        let mut with_identity = a.clone();
+        with_identity.merge(&sum.identity_property());
+        assert_eq!(with_identity, a);
     }
 
     #[test]
     fn eq_and_hash_compare_both_bounds() {
         let sum = sum_of(&[dom(5), dom(5)], 4);
         let a = interval(&sum, 1, 3);
-        assert!(same(&*a, &*interval(&sum, 1, 3)));
-        assert_eq!(hash_of(&*a), hash_of(&*interval(&sum, 1, 3)));
+        assert_eq!(a, interval(&sum, 1, 3));
+        assert_eq!(hash_of(&a), hash_of(&interval(&sum, 1, 3)));
         // Same min, different max; same max, different min.
-        assert!(!same(&*a, &*interval(&sum, 1, 4)));
-        assert!(!same(&*a, &*interval(&sum, 0, 3)));
-        assert_ne!(hash_of(&*a), hash_of(&*interval(&sum, 1, 4)));
-        assert_ne!(hash_of(&*a), hash_of(&*interval(&sum, 0, 3)));
-    }
-
-    #[test]
-    #[should_panic(expected = "Calling update on property")]
-    fn update_with_a_property_of_another_constraint_is_rejected() {
-        let sum = sum_of(&[dom(2), dom(2)], 1);
-        let (problem, vars) = full(&[dom(2), dom(2)], 1);
-        let foreign = AllDifferent::new(vars, &problem).identity_property();
-        sum.identity_property().update(&*foreign, 0, true);
-    }
-
-    #[test]
-    #[should_panic(expected = "Calling merge on property")]
-    fn merge_with_a_property_of_another_constraint_is_rejected() {
-        let sum = sum_of(&[dom(2), dom(2)], 1);
-        let (problem, vars) = full(&[dom(2), dom(2)], 1);
-        let foreign = AllDifferent::new(vars, &problem).identity_property();
-        sum.identity_property().merge(&*foreign);
-    }
-
-    #[test]
-    #[should_panic(expected = "Calling eq on property")]
-    fn eq_with_a_property_of_another_constraint_is_rejected() {
-        let sum = sum_of(&[dom(2), dom(2)], 1);
-        let (problem, vars) = full(&[dom(2), dom(2)], 1);
-        let foreign = AllDifferent::new(vars, &problem).identity_property();
-        same(&*sum.identity_property(), &*foreign);
+        assert_ne!(a, interval(&sum, 1, 4));
+        assert_ne!(a, interval(&sum, 0, 3));
+        assert_ne!(hash_of(&a), hash_of(&interval(&sum, 1, 4)));
+        assert_ne!(hash_of(&a), hash_of(&interval(&sum, 0, 3)));
     }
 
     // ----------------------------------------------------------------------------------------
@@ -787,7 +695,7 @@ mod test_sum {
         let sum = sum_of(&[dom(9), dom(9), dom(9)], 10);
         let parent = interval(&sum, 3, 5);
         let child = interval(&sum, 1, 2);
-        assert!(!sum.is_assignment_invalid(&*parent, &*child, 1, 4));
+        assert!(!sum.is_assignment_invalid(&parent, &child, 1, 4));
     }
 
     #[test]
@@ -807,7 +715,7 @@ mod test_sum {
         for (target, invalid) in [(7, true), (8, false), (11, false), (12, true)] {
             let sum = sum_of(&[dom(9), dom(9), dom(9)], target);
             assert_eq!(
-                sum.is_assignment_invalid(&*parent, &*child, 1, 4),
+                sum.is_assignment_invalid(&parent, &child, 1, 4),
                 invalid,
                 "target {target}"
             );
@@ -821,7 +729,7 @@ mod test_sum {
         let sum = sum_of(&[dom(11), dom(11)], 5);
         let parent = interval(&sum, 0, 10);
         let child = sum.empty_property();
-        assert!(!sum.is_assignment_invalid(&*parent, &*child, 1, 0));
+        assert!(!sum.is_assignment_invalid(&parent, &child, 1, 0));
     }
 
     #[test]
@@ -831,7 +739,7 @@ mod test_sum {
         for assignment in 0..9 {
             let sum = sum_of(&[dom(9), dom(9)], 7);
             assert_eq!(
-                sum.is_assignment_invalid(&*parent, &*child, 1, assignment),
+                sum.is_assignment_invalid(&parent, &child, 1, assignment),
                 2 + assignment != 7,
                 "assignment {assignment}"
             );
@@ -847,7 +755,7 @@ mod test_sum {
         for (target, invalid) in [(-9, true), (-8, false), (-6, false), (-5, true), (0, true)] {
             let sum = sum_of(&[dom(2), dom(2)], target);
             assert_eq!(
-                sum.is_assignment_invalid(&*parent, &*child, 1, -2),
+                sum.is_assignment_invalid(&parent, &child, 1, -2),
                 invalid,
                 "target {target}"
             );
@@ -861,20 +769,10 @@ mod test_sum {
         // Only the parent: [2, 2] + 3 + [0, 0] = 5; only the child: 3 + [7, 7] = 10.
         let parent = path_property(&helper, &[2]);
         let child = path_property(&helper, &[7]);
-        assert!(sum.is_assignment_invalid(&*parent, &*helper.empty_property(), 1, 3));
-        assert!(!sum.is_assignment_invalid(&*helper.empty_property(), &*child, 1, 3));
+        assert!(sum.is_assignment_invalid(&parent, &helper.empty_property(), 1, 3));
+        assert!(!sum.is_assignment_invalid(&helper.empty_property(), &child, 1, 3));
         // Both: 2 + 3 + 7 = 12 > 10.
-        assert!(sum.is_assignment_invalid(&*parent, &*child, 1, 3));
-    }
-
-    #[test]
-    #[should_panic(expected = "instead of SumProperty")]
-    fn a_property_of_another_constraint_is_rejected() {
-        let sum = sum_of(&[dom(2), dom(2)], 1);
-        let (problem, vars) = full(&[dom(2), dom(2)], 1);
-        let foreign = AllDifferent::new(vars, &problem).identity_property();
-        let own = sum.empty_property();
-        sum.is_assignment_invalid(&*foreign, &*own, 0, 0);
+        assert!(sum.is_assignment_invalid(&parent, &child, 1, 3));
     }
 
     #[test]
@@ -883,9 +781,9 @@ mod test_sum {
         let sum = sum_of(&[dom(5), dom(5)], 3);
         let identity = sum.identity_property();
         let real = path_property(&sum, &[1]);
-        assert!(sum.is_assignment_invalid(&*identity, &*identity, 0, 0));
-        assert!(sum.is_assignment_invalid(&*identity, &*real, 0, 2));
-        assert!(sum.is_assignment_invalid(&*real, &*identity, 0, 2));
+        assert!(sum.is_assignment_invalid(&identity, &identity, 0, 0));
+        assert!(sum.is_assignment_invalid(&identity, &real, 0, 2));
+        assert!(sum.is_assignment_invalid(&real, &identity, 0, 2));
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1108,7 +1006,7 @@ mod test_sum {
         assert!(path_property(&sum, &[1, 1]).is_single_state());
         // Different values, same sum.
         let mut same_sum = path_property(&sum, &[0, 2]);
-        same_sum.merge(&*path_property(&sum, &[2, 0]));
+        same_sum.merge(&path_property(&sum, &[2, 0]));
         assert!(same_sum.is_single_state());
         assert!(!interval(&sum, 1, 3).is_single_state());
     }
