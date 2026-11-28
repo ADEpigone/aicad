@@ -25,7 +25,7 @@ impl SelectHeuristic {
             Self::Greedy => {
                 for index in 0..mdd.number_nodes_in_layer(layer) {
                     let node = NodeIndex(layer, index);
-                    if compiler.is_splittable(node) {
+                    if mdd[node].is_active() && compiler.is_splittable(node) {
                         return Some(node);
                     }
                 }

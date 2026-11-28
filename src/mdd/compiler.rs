@@ -56,8 +56,8 @@
 //!         collapse                          (exact merge of identical nodes)
 //!         merge_layer                       (lossy merge down to max_width nodes)
 //!         repair_after_merges               (the nodes around a merge)
-//!         clean
 //!         update the relaxed flags of the layer
+//!     clean                              (once per sweep)
 //! until a whole sweep splits nothing, or the diagram repeats an earlier one
 //! settle                                    (recompute all properties, tighten)
 //! ```
@@ -449,7 +449,14 @@ impl Compiler {
             iterations += 1;
             let mut any_split = false;
             for layer in 1..self.mdd.nodes.len() - 1 {
-                let selected = if self.mdd.number_nodes_in_layer(layer) == max_width {
+                // Inactive nodes of previous splits are dropped once per sweep, so the width
+                // check counts the active ones.
+                let active_nodes = self
+                    .mdd
+                    .nodes_in_layer(layer)
+                    .filter(|&node| self.mdd[node].is_active())
+                    .count();
+                let selected = if active_nodes == max_width {
                     None
                 } else {
                     select_heuristic.select_node(self, layer)
@@ -484,13 +491,15 @@ impl Compiler {
                         self.unsat();
                         return;
                     }
-                    // Reclame space used by inactive data
-                    self.clean();
                 }
                 // The next layers read the flags of this one (and so does the merge heuristic).
                 self.update_exactness(layer);
             }
             self.update_exactness(self.mdd.nodes.len() - 1);
+            // Reclaim the space left inactive by every split of the sweep in one pass, rather
+            // than a full pass per split. Everything after this point (fingerprint, settle, the
+            // next sweep's selection) sees a compacted diagram again.
+            self.clean();
             let cycled = any_split && !seen_fingerprints.insert(self.fingerprint());
             if !any_split || cycled {
                 // Nothing more to split, or going in circles: tighten what the updates left
@@ -845,6 +854,9 @@ impl Compiler {
         for layer in 1..self.mdd.nodes.len() {
             let variable = self.mdd.order[layer - 1];
             for i in 0..self.mdd.nodes[layer].len() {
+                if !self.mdd.nodes[layer][i].is_active() {
+                    continue;
+                }
                 let target = NodeIndex(layer, i);
                 for constraint_index in 0..self.constraints.len() {
                     self.top_down_properties[layer][i][constraint_index] =
@@ -934,6 +946,9 @@ impl Compiler {
         let NodeIndex(layer, node_index) = target;
         for edge_index in (0..self.mdd[target].number_children()).rev() {
             let edge = self.mdd[target].child_edge_at(edge_index);
+            if !self.mdd[edge].is_active() {
+                continue;
+            }
             let child = self.mdd[edge].to();
             let NodeIndex(child_layer, child_index) = child;
             let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
@@ -1182,51 +1197,86 @@ impl Compiler {
     /// Drops the inactive nodes and edges and renumbers the others, keeping their order, in every
     /// vector (nodes, edges, properties), and rewrites the indices stored in the nodes and edges.
     /// The root and the sink are kept even if inactive. See the module documentation.
+    ///
+    /// Renumbering is layer-local and dense (survivors keep their relative order), so the
+    /// old-to-new positions are held as a vector of optional positions per layer rather than a
+    /// hash map: one indexed read per rewritten index instead of a hashed lookup.
     fn clean(&mut self) {
-        let mut map_node_index = FxHashMap::<NodeIndex, NodeIndex>::default();
+        let mut node_remap: Vec<Vec<Option<usize>>> = self
+            .mdd
+            .nodes
+            .iter()
+            .map(|nodes| vec![None; nodes.len()])
+            .collect();
         let (root, sink) = (self.mdd.root(), self.mdd.sink());
-        map_node_index.insert(root, root);
-        map_node_index.insert(sink, sink);
-        for layer in 1..self.mdd.nodes.len() - 1 {
+        node_remap[root.0][root.1] = Some(root.1);
+        node_remap[sink.0][sink.1] = Some(sink.1);
+        let middle_layers = self.mdd.nodes.len().saturating_sub(2);
+        for (((nodes, remap), top_down), bottom_up) in self
+            .mdd
+            .nodes
+            .iter_mut()
+            .skip(1)
+            .take(middle_layers)
+            .zip(node_remap.iter_mut().skip(1))
+            .zip(self.top_down_properties.iter_mut().skip(1))
+            .zip(self.bottom_up_properties.iter_mut().skip(1))
+        {
             let mut new_index = 0;
-            for index in 0..self.mdd.nodes[layer].len() {
-                if self.mdd.nodes[layer][index].is_active() {
-                    map_node_index.insert(NodeIndex(layer, index), NodeIndex(layer, new_index));
-                    self.mdd.nodes[layer].swap(new_index, index);
-                    self.top_down_properties[layer].swap(new_index, index);
-                    self.bottom_up_properties[layer].swap(new_index, index);
+            for (index, node) in nodes.iter().enumerate() {
+                if node.is_active() {
+                    remap[index] = Some(new_index);
                     new_index += 1;
                 }
             }
-            self.mdd.nodes[layer].truncate(new_index);
-            self.top_down_properties[layer].truncate(new_index);
-            self.bottom_up_properties[layer].truncate(new_index);
+            let mut kept = 0;
+            for (index, target) in remap.iter().enumerate() {
+                if target.is_some() {
+                    nodes.swap(kept, index);
+                    top_down.swap(kept, index);
+                    bottom_up.swap(kept, index);
+                    kept += 1;
+                }
+            }
+            nodes.truncate(kept);
+            top_down.truncate(kept);
+            bottom_up.truncate(kept);
         }
-        let mut map_edge_index = FxHashMap::<EdgeIndex, EdgeIndex>::default();
-        for layer in 0..self.mdd.edges.len() {
+        let mut edge_remap: Vec<Vec<Option<usize>>> = self
+            .mdd
+            .edges
+            .iter()
+            .map(|edges| vec![None; edges.len()])
+            .collect();
+        for (edges, remap) in self.mdd.edges.iter_mut().zip(edge_remap.iter_mut()) {
             let mut new_index = 0;
-            for index in 0..self.mdd.edges[layer].len() {
-                let from = self.mdd.edges[layer][index].from();
-                let to = self.mdd.edges[layer][index].to();
-                if self.mdd.edges[layer][index].is_active()
-                    && map_node_index.contains_key(&from)
-                    && map_node_index.contains_key(&to)
+            for (index, edge) in edges.iter().enumerate() {
+                let (from, to) = (edge.from(), edge.to());
+                if edge.is_active()
+                    && node_remap[from.0][from.1].is_some()
+                    && node_remap[to.0][to.1].is_some()
                 {
-                    map_edge_index.insert(EdgeIndex(layer, index), EdgeIndex(layer, new_index));
-                    self.mdd.edges[layer].swap(new_index, index);
+                    remap[index] = Some(new_index);
                     new_index += 1;
                 }
             }
-            self.mdd.edges[layer].truncate(new_index);
+            let mut kept = 0;
+            for (index, target) in remap.iter().enumerate() {
+                if target.is_some() {
+                    edges.swap(kept, index);
+                    kept += 1;
+                }
+            }
+            edges.truncate(kept);
         }
 
         for layer in 0..self.mdd.nodes.len() {
-            for index in 0..self.mdd.nodes[layer].len() {
-                self.mdd.nodes[layer][index].update_edge_indices(&map_edge_index);
+            for node in &mut self.mdd.nodes[layer] {
+                node.update_edge_indices(&edge_remap);
             }
             if layer > 0 {
-                for index in 0..self.mdd.edges[layer - 1].len() {
-                    self.mdd.edges[layer - 1][index].update_node_indices(&map_node_index);
+                for edge in &mut self.mdd.edges[layer - 1] {
+                    edge.update_node_indices(&node_remap);
                 }
             }
         }

@@ -21,7 +21,6 @@
 
 use super::*;
 use crate::modelling::*;
-use rustc_hash::FxHashMap;
 
 /// An edge of the MDD, labelled by the value it assigns to the variable of its layer.
 #[derive(Clone)]
@@ -82,17 +81,24 @@ impl Edge {
         self.active
     }
 
-    /// Renames both endpoints through `map`, the old-to-new node numbering built by `Mdd::clean`.
+    /// Renames both endpoints through `node_remap`, the per-layer old-to-new node numbering
+    /// built by `Mdd::clean`.
     ///
     /// # Panics
     ///
-    /// Panics if an endpoint is missing from `map`. `clean` only renumbers edges whose endpoints
-    /// both survive, so a missing endpoint means an edge was left pointing at a removed node.
-    pub(crate) fn update_node_indices(&mut self, map: &FxHashMap<NodeIndex, NodeIndex>) {
+    /// Panics if an endpoint is missing from `node_remap`. `clean` only renumbers edges whose
+    /// endpoints both survive, so a missing endpoint means an edge was left pointing at a
+    /// removed node.
+    pub(crate) fn update_node_indices(&mut self, node_remap: &[Vec<Option<usize>>]) {
         let rename = |node: NodeIndex| {
-            *map.get(&node).unwrap_or_else(|| {
-                panic!("cannot renumber an edge towards {node:?}: that node was removed")
-            })
+            let new_position = node_remap[node.0]
+                .get(node.1)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| {
+                    panic!("cannot renumber an edge towards {node:?}: that node was removed")
+                });
+            NodeIndex(node.0, new_position)
         };
         self.from = rename(self.from);
         self.to = rename(self.to);
@@ -138,13 +144,9 @@ mod tests {
     #[test]
     fn renumbering_renames_both_endpoints_and_leaves_the_label() {
         let mut e = edge();
-        let map: FxHashMap<_, _> = [
-            (NodeIndex(0, 0), NodeIndex(0, 0)),
-            (NodeIndex(1, 2), NodeIndex(1, 0)),
-        ]
-        .into_iter()
-        .collect();
-        e.update_node_indices(&map);
+        // Node remap per layer: layer 0 keeps its single node, layer 1 keeps only position 2.
+        let node_remap = vec![vec![Some(0)], vec![None, None, Some(0)]];
+        e.update_node_indices(&node_remap);
         assert_eq!((e.from(), e.to()), (NodeIndex(0, 0), NodeIndex(1, 0)));
         assert_eq!(e.assignment(), ValueIndex(3));
     }
@@ -153,7 +155,7 @@ mod tests {
     #[should_panic(expected = "that node was removed")]
     fn renumbering_towards_a_removed_node_panics_with_its_index() {
         let mut e = edge();
-        let map: FxHashMap<_, _> = [(NodeIndex(0, 0), NodeIndex(0, 0))].into_iter().collect();
-        e.update_node_indices(&map);
+        let node_remap = vec![vec![Some(0)], vec![Some(0)]];
+        e.update_node_indices(&node_remap);
     }
 }

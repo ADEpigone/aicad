@@ -21,7 +21,6 @@
 //! are only meaningful until the next removal.
 
 use super::*;
-use rustc_hash::FxHashMap;
 
 /// A decision node of the MDD.
 #[derive(Clone)]
@@ -172,15 +171,26 @@ impl Node {
         self.property_flag = false;
     }
 
-    /// Renames the listed edges through `map`, the old-to-new edge numbering built by
-    /// `Mdd::clean`, and drops the edges that are not in `map` (the removed ones).
-    pub(crate) fn update_edge_indices(&mut self, map: &FxHashMap<EdgeIndex, EdgeIndex>) {
-        for edges in [&mut self.parents_edges, &mut self.children_edges] {
-            for i in (0..edges.len()).rev() {
-                match map.get(&edges[i]) {
-                    Some(&new_index) => edges[i] = new_index,
-                    None => _ = edges.swap_remove(i),
-                }
+    /// Renames the listed edges through `edge_remap`, the per-layer old-to-new edge numbering
+    /// built by `Mdd::clean`, and drops the edges that are not in it (the removed ones).
+    /// The parent edges live in the layer below this node's, the child edges in its own.
+    pub(crate) fn update_edge_indices(&mut self, edge_remap: &[Vec<Option<usize>>]) {
+        if !self.parents_edges.is_empty() {
+            Self::renumber_edges(&mut self.parents_edges, self.layer - 1, edge_remap);
+        }
+        if !self.children_edges.is_empty() {
+            Self::renumber_edges(&mut self.children_edges, self.layer, edge_remap);
+        }
+    }
+
+    /// Rewrites every `EdgeIndex` of `edges` (edges of `layer`) through `edge_remap[layer]`,
+    /// dropping the entries that were not renumbered.
+    fn renumber_edges(edges: &mut Vec<EdgeIndex>, layer: usize, edge_remap: &[Vec<Option<usize>>]) {
+        for i in (0..edges.len()).rev() {
+            let EdgeIndex(_, position) = edges[i];
+            match edge_remap[layer][position] {
+                Some(new_position) => edges[i] = EdgeIndex(layer, new_position),
+                None => _ = edges.swap_remove(i),
             }
         }
     }
@@ -266,10 +276,13 @@ mod tests {
     #[test]
     fn renumbering_edges_renames_survivors_and_drops_the_others() {
         let mut node = node_with(&[e(0, 0), e(0, 3)], &[e(1, 2), e(1, 5), e(1, 7)]);
-        let map: FxHashMap<_, _> = [(e(0, 3), e(0, 0)), (e(1, 5), e(1, 1)), (e(1, 7), e(1, 2))]
-            .into_iter()
-            .collect();
-        node.update_edge_indices(&map);
+        // Edge remap per layer: layer 0 keeps only position 3 (renamed to 0); layer 1 keeps
+        // positions 5 and 7 (renamed to 1 and 2).
+        let edge_remap = vec![
+            vec![None, None, None, Some(0)],
+            vec![None, None, None, None, None, Some(1), None, Some(2)],
+        ];
+        node.update_edge_indices(&edge_remap);
         assert_eq!(node.iter_parents().collect::<Vec<_>>(), vec![e(0, 0)]);
         let mut children = node.child_edges().to_vec();
         children.sort();
