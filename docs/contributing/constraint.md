@@ -65,6 +65,11 @@ lets the compiler discard an edge whose paths cannot reach the target.
 edge of value `v` shifts the interval of its parent by `v` (only in the scope; other layers copy it),
 and several parents are combined by widening; merging two nodes does the same.
 
+The compiler only folds a constraint between the first and last layers of its scope (its *window*):
+elsewhere, every path assigns none of its variables, so `update` with `in_scope = false` leaves the
+property unchanged and the fold would return the same value at every layer. The tables start at that
+value (the identity updated once with the empty path) and the out-of-window folds are skipped.
+
 ```{literalinclude} ../../src/constraints/sum.rs
 :language: rust
 :start-at: fn update(&mut self, other: &SumProperty, assignment: isize, in_scope: bool) {
