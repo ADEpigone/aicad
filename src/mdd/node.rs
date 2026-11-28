@@ -17,8 +17,10 @@
 //! - **Property flag.** Set when the top-down or bottom-up properties of the node are out of date
 //!   and must be recomputed by the next propagation.
 //!
-//! Edge lists are unordered: removing an edge swaps the last entry into its place, so positions
-//! are only meaningful until the next removal.
+//! Edge lists are unordered and may list deactivated edges: unlinking an edge deactivates it and
+//! leaves its entries in place (so unlinking is O(1)); the lists are compacted later by
+//! `Mdd::clean`. `number_parents` and `number_children` count only the active ones, and every
+//! traversal that must see only live edges filters on `is_active` (or runs right after a clean).
 
 use super::*;
 
@@ -35,6 +37,12 @@ pub struct Node {
     children_edges: Vec<EdgeIndex>,
     /// `false` once the node has been removed.
     active: bool,
+    /// How many of the listed parent edges are still active. Deactivating an edge through
+    /// `Mdd::deactivate_edge` decrements it, so the count stays exact while the deactivated
+    /// entries wait in the list for `Mdd::clean` to drop them.
+    active_parents: u32,
+    /// How many of the listed child edges are still active; see `active_parents`.
+    active_children: u32,
     /// `true` if the node is the result of a lossy merge.
     relaxed: bool,
     /// `true` if the node's properties must be recomputed.
@@ -50,6 +58,8 @@ impl Node {
             parents_edges: vec![],
             children_edges: vec![],
             active: true,
+            active_parents: 0,
+            active_children: 0,
             relaxed,
             property_flag: false,
         }
@@ -65,14 +75,21 @@ impl Node {
         self.index_in_layer
     }
 
-    /// Number of listed child edges, deactivated ones included.
+    /// Number of active child edges.
     pub(crate) fn number_children(&self) -> usize {
+        self.active_children as usize
+    }
+
+    /// Number of listed child edges, deactivated ones included. Only `Mdd::clean` and traversals
+    /// that filter on `is_active` may look at these.
+    pub(crate) fn number_listed_children(&self) -> usize {
         self.children_edges.len()
     }
 
     /// Lists `edge` as a child edge.
     pub(crate) fn add_child_edge(&mut self, edge: EdgeIndex) {
         self.children_edges.push(edge);
+        self.active_children += 1;
     }
 
     /// The child edge at position `index` of the list.
@@ -85,27 +102,25 @@ impl Node {
         &self.children_edges
     }
 
-    /// Removes the child edge at position `index`; the last entry takes its place.
-    pub(crate) fn swap_remove_child_edge(&mut self, index: usize) {
-        self.children_edges.swap_remove(index);
+    /// One of the active child edges was deactivated.
+    pub(crate) fn lose_child_edge(&mut self) {
+        self.active_children -= 1;
     }
 
-    /// Removes one listing of `edge` from the child edges (the last one if it is listed twice).
-    /// Does nothing if the edge is not listed.
-    pub(crate) fn remove_child_edge(&mut self, edge: EdgeIndex) {
-        if let Some(i) = self.children_edges.iter().rposition(|&e| e == edge) {
-            self.children_edges.swap_remove(i);
-        }
-    }
-
-    /// Number of listed parent edges.
+    /// Number of active parent edges.
     pub(crate) fn number_parents(&self) -> usize {
+        self.active_parents as usize
+    }
+
+    /// Number of listed parent edges, deactivated ones included; see `number_listed_children`.
+    pub(crate) fn number_listed_parents(&self) -> usize {
         self.parents_edges.len()
     }
 
     /// Lists `edge` as a parent edge.
     pub(crate) fn add_parent_edge(&mut self, edge: EdgeIndex) {
         self.parents_edges.push(edge);
+        self.active_parents += 1;
     }
 
     /// The parent edge at position `index` of the list.
@@ -113,17 +128,23 @@ impl Node {
         self.parents_edges[index]
     }
 
-    /// Removes the parent edge at position `index`; the last entry takes its place.
-    pub(crate) fn swap_remove_parent_edge(&mut self, index: usize) {
-        self.parents_edges.swap_remove(index);
+    /// One of the active parent edges was deactivated.
+    pub(crate) fn lose_parent_edge(&mut self) {
+        self.active_parents -= 1;
     }
 
-    /// Removes one listing of `edge` from the parent edges (the last one if it is listed twice).
-    /// Does nothing if the edge is not listed.
-    pub(crate) fn remove_parent_edge(&mut self, edge: EdgeIndex) {
-        if let Some(i) = self.parents_edges.iter().rposition(|&e| e == edge) {
-            self.parents_edges.swap_remove(i);
-        }
+    /// Rewrites the parent list to list only `edge`, which must be active and listed. Used by
+    /// `split_node`: the node keeps its first active parent edge, and the others have been
+    /// deactivated (so the count is already down to one) but still wait in the list.
+    pub(crate) fn keep_only_parent_edge(&mut self, edge: EdgeIndex) {
+        let position = self
+            .parents_edges
+            .iter()
+            .position(|&e| e == edge)
+            .expect("the kept parent edge is listed");
+        self.parents_edges.swap(0, position);
+        self.parents_edges.truncate(1);
+        debug_assert_eq!(self.active_parents, 1);
     }
 
     /// Marks the node as removed. It stays in its layer until `Mdd::clean`.
@@ -136,7 +157,7 @@ impl Node {
         self.active
     }
 
-    /// Iterates over the listed parent edges.
+    /// Iterates over the listed parent edges, deactivated ones included.
     pub(crate) fn iter_parents(&self) -> impl Iterator<Item = EdgeIndex> {
         self.parents_edges.iter().copied()
     }
@@ -245,32 +266,32 @@ mod tests {
     }
 
     #[test]
-    fn removing_by_position_moves_the_last_edge_into_the_gap() {
-        let mut node = node_with(&[e(0, 0), e(0, 1), e(0, 2)], &[e(1, 0), e(1, 1), e(1, 2)]);
-        node.swap_remove_child_edge(0);
-        node.swap_remove_parent_edge(0);
-        assert_eq!(node.child_edges(), &[e(1, 2), e(1, 1)]);
+    fn listing_edges_counts_them_but_losing_them_does_not_unlist_them() {
+        let mut node = node_with(&[e(0, 1), e(0, 2)], &[e(1, 1), e(1, 2), e(1, 3)]);
+        assert_eq!((node.number_parents(), node.number_children()), (2, 3));
         assert_eq!(
-            node.iter_parents().collect::<Vec<_>>(),
-            vec![e(0, 2), e(0, 1)]
+            (node.number_listed_parents(), node.number_listed_children()),
+            (2, 3)
+        );
+        node.lose_parent_edge();
+        node.lose_child_edge();
+        node.lose_child_edge();
+        assert_eq!((node.number_parents(), node.number_children()), (1, 1));
+        // The deactivated edges stay listed until clean drops them.
+        assert_eq!(
+            (node.number_listed_parents(), node.number_listed_children()),
+            (2, 3)
         );
     }
 
     #[test]
-    fn removing_by_edge_removes_a_single_listing_and_ignores_unknown_edges() {
-        let mut node = node_with(&[e(0, 1), e(0, 2), e(0, 1)], &[e(1, 1), e(1, 2), e(1, 1)]);
-        node.remove_child_edge(e(1, 1));
-        node.remove_parent_edge(e(0, 1));
-        assert_eq!(node.number_children(), 2);
-        assert_eq!(node.number_parents(), 2);
-        assert_eq!(
-            node.child_edges().iter().filter(|&&c| c == e(1, 1)).count(),
-            1
-        );
-        assert_eq!(node.iter_parents().filter(|&p| p == e(0, 1)).count(), 1);
-        node.remove_child_edge(e(1, 9));
-        node.remove_parent_edge(e(0, 9));
-        assert_eq!((node.number_children(), node.number_parents()), (2, 2));
+    fn keeping_one_parent_edge_leaves_only_it_listed() {
+        let mut node = node_with(&[e(0, 1), e(0, 2), e(0, 3)], &[]);
+        node.lose_parent_edge();
+        node.lose_parent_edge();
+        node.keep_only_parent_edge(e(0, 3));
+        assert_eq!(node.number_parents(), 1);
+        assert_eq!(node.iter_parents().collect::<Vec<_>>(), vec![e(0, 3)]);
     }
 
     #[test]

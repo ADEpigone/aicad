@@ -108,6 +108,7 @@ impl MergeHeuristic {
                 let parents = mdd[node].number_parents() as f64;
                 let exact_parents = mdd[node]
                     .iter_parents()
+                    .filter(|&edge| mdd[edge].is_active())
                     .map(|edge| mdd[edge].from())
                     .filter(|&parent| !mdd[parent].is_relaxed())
                     .count() as f64;
@@ -117,6 +118,7 @@ impl MergeHeuristic {
                 let parents = mdd[node].number_parents() as f64;
                 let probability_mass: f64 = mdd[node]
                     .iter_parents()
+                    .filter(|&edge| mdd[edge].is_active())
                     .map(|edge| edge_probability(compiler, probabilities, edge))
                     .sum();
                 (probability_mass / parents, node)

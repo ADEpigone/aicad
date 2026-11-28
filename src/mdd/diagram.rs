@@ -229,6 +229,20 @@ impl Mdd {
     pub fn problem(&self) -> &Problem {
         &self.problem
     }
+
+    /// Deactivates `edge` and updates the active-edge counts of both of its endpoints. The edge
+    /// stays listed by its endpoints until `Compiler::clean` drops it, so unlinking costs O(1);
+    /// traversals that must see only live edges filter on `is_active`. Does nothing if the edge
+    /// is already deactivated.
+    pub(crate) fn deactivate_edge(&mut self, edge: EdgeIndex) {
+        if !self[edge].is_active() {
+            return;
+        }
+        let (from, to) = (self[edge].from(), self[edge].to());
+        self[edge].deactivate();
+        self[from].lose_child_edge();
+        self[to].lose_parent_edge();
+    }
 }
 
 impl std::ops::Index<EdgeIndex> for Mdd {
@@ -267,6 +281,26 @@ mod tests {
     use crate::mdd::{Compiler, Mdd, Node};
     use crate::modelling::Problem;
     use std::sync::Arc;
+
+    #[test]
+    fn deactivating_an_edge_updates_the_counts_of_both_endpoints_and_is_idempotent() {
+        let mut mdd = compiled(false);
+        // The root of the all-different chain has one edge per value; take the first.
+        let root = mdd.root();
+        let edge = mdd[root].iter_children().next().unwrap();
+        let child = mdd[edge].to();
+        let (parents_before, children_before) =
+            (mdd[child].number_parents(), mdd[root].number_children());
+        mdd.deactivate_edge(edge);
+        assert_eq!(mdd[root].number_children(), children_before - 1);
+        assert_eq!(mdd[child].number_parents(), parents_before - 1);
+        // The edge is still listed, but no longer active or counted twice.
+        assert!(!mdd[edge].is_active());
+        assert_eq!(mdd[root].number_listed_children(), children_before);
+        mdd.deactivate_edge(edge);
+        assert_eq!(mdd[root].number_children(), children_before - 1);
+        assert_eq!(mdd[child].number_parents(), parents_before - 1);
+    }
 
     fn compiled(unsat: bool) -> Mdd {
         let mut problem = Problem::default();

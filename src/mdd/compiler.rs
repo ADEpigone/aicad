@@ -32,9 +32,10 @@
 //! starting from the constraint's identity property, `update` absorbs a parent's top-down
 //! property through the edge's value, and `update_backward` a child's bottom-up property. The root
 //! starts from the constraint's `empty_property`, the sink from `empty_property_backward`. An
-//! edge leaving a node `u` into a node `v` is removed as soon as the constraint's
+//! edge leaving a node `u` into a node `v` is deactivated as soon as the constraint's
 //! `is_assignment_invalid` says, from the top-down property of `u` and the bottom-up property of
-//! `v`, that no solution goes through it. A layer outside the scope of a constraint leaves its
+//! `v`, that no solution goes through it; the deactivated edges wait, still listed, for the next
+//! `clean`. A layer outside the scope of a constraint leaves its
 //! properties unchanged.
 //!
 //! Merging two nodes joins their properties (`merge`): the result describes at least the paths of
@@ -161,9 +162,9 @@ use crate::modelling::*;
 
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BinaryHeap;
 use std::collections::HashSet;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -322,8 +323,11 @@ impl<C: Propagator> Tables<C> {
     /// parents. This is what `target`'s top-down property should become.
     fn fold_parents_into(&mut self, mdd: &Mdd, target: NodeIndex, variable: VariableIndex) {
         self.propagator.set_identity(&mut self.scratch);
-        for j in 0..mdd[target].number_parents() {
+        for j in 0..mdd[target].number_listed_parents() {
             let edge = mdd[target].parent_edge_at(j);
+            if !mdd[edge].is_active() {
+                continue;
+            }
             let NodeIndex(source_layer, source_index) = mdd[edge].from();
             let in_scope = self.propagator.is_layer_in_scope(source_layer);
             let assignment = mdd.problem[variable].value(mdd[edge].assignment());
@@ -340,8 +344,11 @@ impl<C: Propagator> Tables<C> {
         let NodeIndex(layer, _) = target;
         let in_scope = self.propagator.is_layer_in_scope(layer);
         self.propagator.set_identity(&mut self.scratch);
-        for edge_index in 0..mdd[target].number_children() {
+        for edge_index in 0..mdd[target].number_listed_children() {
             let edge = mdd[target].child_edge_at(edge_index);
+            if !mdd[edge].is_active() {
+                continue;
+            }
             let NodeIndex(child_layer, child_index) = mdd[edge].to();
             let assignment = mdd.problem[variable].value(mdd[edge].assignment());
             let child_property = &self.bottom_up[child_layer][child_index];
@@ -460,10 +467,10 @@ fn merge_layer_properties<P: Property>(
     into_property.merge(from_property);
 }
 
-/// Removes every child edge of `target` that `propagator` rules out, given `target`'s top-down
-/// property and the child's bottom-up property (both assumed up to date). Removing an edge can
-/// empty a node's remaining parents/children, in which case that node is removed too (cascading
-/// through `remove_node`).
+/// Deactivates every child edge of `target` that `propagator` rules out, given `target`'s top-down
+/// property and the child's bottom-up property (both assumed up to date). Deactivating an edge can
+/// leave a node without active parents or children, in which case that node is removed too
+/// (cascading through `remove_node`). The deactivated edges stay listed until `Mdd::clean`.
 fn filter_invalid_edges<C: Propagator>(
     mdd: &mut Mdd,
     propagator: &C,
@@ -473,7 +480,7 @@ fn filter_invalid_edges<C: Propagator>(
     variable: VariableIndex,
 ) {
     let NodeIndex(layer, node_index) = target;
-    for edge_index in (0..mdd[target].number_children()).rev() {
+    for edge_index in (0..mdd[target].number_listed_children()).rev() {
         let edge = mdd[target].child_edge_at(edge_index);
         if !mdd[edge].is_active() {
             continue;
@@ -488,15 +495,13 @@ fn filter_invalid_edges<C: Propagator>(
         if !invalid {
             continue;
         }
-        mdd[target].swap_remove_child_edge(edge_index);
+        mdd.deactivate_edge(edge);
         if mdd[target].number_children() == 0 {
             remove_node(mdd, target);
         }
-        mdd[child].remove_parent_edge(edge);
         if mdd[child].number_parents() == 0 {
             remove_node(mdd, child);
         }
-        mdd[edge].deactivate();
     }
 }
 
@@ -520,28 +525,26 @@ fn property_through_edge<C: Propagator>(
     scratch.update(parent_property, assignment, in_scope);
 }
 
-/// Deactivates `node` and all its edges, then removes in turn every neighbour left without a
-/// parent or without a child, since such a node is on no root-to-sink path. Does nothing if the
-/// node is already inactive.
+/// Deactivates `node` and all its listed edges, then removes in turn every neighbour left without
+/// an active parent or child, since such a node is on no root-to-sink path. Does nothing if the
+/// node is already inactive. The deactivated edges stay listed until `Mdd::clean`.
 fn remove_node(mdd: &mut Mdd, node: NodeIndex) {
     if !mdd[node].is_active() {
         return;
     }
     mdd[node].deactivate();
-    for i in 0..mdd[node].number_parents() {
+    for i in 0..mdd[node].number_listed_parents() {
         let edge = mdd[node].parent_edge_at(i);
-        mdd[edge].deactivate();
         let parent = mdd[edge].from();
-        mdd[parent].remove_child_edge(edge);
+        mdd.deactivate_edge(edge);
         if mdd[parent].number_children() == 0 {
             remove_node(mdd, parent);
         }
     }
-    for i in 0..mdd[node].number_children() {
+    for i in 0..mdd[node].number_listed_children() {
         let edge = mdd[node].child_edge_at(i);
-        mdd[edge].deactivate();
         let child = mdd[edge].to();
-        mdd[child].remove_parent_edge(edge);
+        mdd.deactivate_edge(edge);
         if mdd[child].number_parents() == 0 {
             remove_node(mdd, child);
         }
@@ -974,6 +977,7 @@ impl Compiler {
             let relaxed = layer != 0
                 && (self.mdd[node]
                     .iter_parents()
+                    .filter(|&edge| self.mdd[edge].is_active())
                     .any(|edge| self.mdd[self.mdd[edge].from()].is_relaxed())
                     || (!is_sink && !single_state));
             self.mdd[node].set_relaxed(relaxed);
@@ -992,7 +996,9 @@ impl Compiler {
         for constraint_index in 0..self.constraints.len() {
             let splittable = compiled!(self.constraints, constraint_index, |tables| {
                 let mut scratch = tables.propagator.identity_property();
-                let mut parents = self.mdd[node].iter_parents();
+                let mut parents = self.mdd[node]
+                    .iter_parents()
+                    .filter(|&edge| self.mdd[edge].is_active());
                 property_through_edge(
                     &tables.propagator,
                     &tables.top_down,
@@ -1021,33 +1027,40 @@ impl Compiler {
         false
     }
 
-    /// Splits `node`, which has `n` parents, into `n` nodes, one per parent edge, and
-    /// returns them (the original first). The original keeps its first parent edge, and each other
-    /// parent edge is deactivated and replaced by a new edge, with the same value, into a new node
-    /// that has a copy of every active child edge of the original. The properties of the new nodes
+    /// Splits `node` into one node per active parent edge, and returns them (the original first).
+    /// The original keeps its first active parent edge, and each other active parent edge is
+    /// deactivated and replaced by a new edge, with the same value, into a new node that has a
+    /// copy of every active child edge of the original. The properties of the new nodes
     /// are not computed here: they start at the identity, and the caller must flag them and
     /// propagate.
     fn split_node(&mut self, node: NodeIndex) -> Vec<NodeIndex> {
         let mut nodes = vec![node];
         let NodeIndex(layer, _) = node;
-        let n = self.mdd[node].number_parents();
+        // Snapshot the active parent edges: the list also holds deactivated ones waiting for
+        // `clean`, and it is rewritten below.
+        let parent_edges = (0..self.mdd[node].number_listed_parents())
+            .map(|i| self.mdd[node].parent_edge_at(i))
+            .filter(|&edge| self.mdd[edge].is_active())
+            .collect::<Vec<EdgeIndex>>();
         let outgoing_assignments = self.mdd[node]
             .iter_children()
-            .filter(|edge| self.mdd[*edge].is_active())
+            .filter(|&edge| self.mdd[edge].is_active())
             .map(|edge| (self.mdd[edge].to(), self.mdd[edge].assignment()))
             .collect::<Vec<(NodeIndex, ValueIndex)>>();
-        for i in (1..n).rev() {
+        // Same order as before: the copies are created from the last parent edge to the second.
+        for &edge in parent_edges.iter().skip(1).rev() {
             let new_node = self.add_node(layer);
             nodes.push(new_node);
-            let edge = self.mdd[node].parent_edge_at(i);
             let from = self.mdd[edge].from();
             let assignment = self.mdd[edge].assignment();
             self.add_edge(layer - 1, from, new_node, assignment);
             for (child, outgoing_assignment) in outgoing_assignments.iter().copied() {
                 self.add_edge(layer, new_node, child, outgoing_assignment);
             }
-            self.mdd[edge].deactivate();
-            self.mdd[node].swap_remove_parent_edge(i);
+            self.mdd.deactivate_edge(edge);
+        }
+        if let Some(&first) = parent_edges.first() {
+            self.mdd[node].keep_only_parent_edge(first);
         }
         nodes
     }
@@ -1101,6 +1114,7 @@ impl Compiler {
                 if layer < self.mdd.nodes.len() - 1 {
                     let children_before: Vec<NodeIndex> = self.mdd[target]
                         .iter_children()
+                        .filter(|&edge| self.mdd[edge].is_active())
                         .map(|edge| self.mdd[edge].to())
                         .collect();
                     let variable = self.mdd.order[layer];
@@ -1164,6 +1178,7 @@ impl Compiler {
                 let parents_before: Vec<NodeIndex> = if layer > 0 {
                     self.mdd[target]
                         .iter_parents()
+                        .filter(|&edge| self.mdd[edge].is_active())
                         .map(|edge| self.mdd[edge].from())
                         .collect()
                 } else {
@@ -1346,14 +1361,17 @@ impl Compiler {
                 continue;
             }
             took_over.push(into);
-            for i in 0..self.mdd[from].number_parents() {
+            for i in 0..self.mdd[from].number_listed_parents() {
                 let edge = self.mdd[from].parent_edge_at(i);
+                if !self.mdd[edge].is_active() {
+                    continue;
+                }
                 self.mdd[edge].set_to(into);
                 self.mdd[into].add_parent_edge(edge);
             }
 
             let mut existing_children = FxHashMap::<ValueIndex, NodeIndex>::default();
-            for i in 0..self.mdd[into].number_children() {
+            for i in 0..self.mdd[into].number_listed_children() {
                 let edge = self.mdd[into].child_edge_at(i);
                 if !self.mdd[edge].is_active() {
                     continue;
@@ -1361,7 +1379,7 @@ impl Compiler {
                 existing_children.insert(self.mdd[edge].assignment(), self.mdd[edge].to());
             }
 
-            for i in 0..self.mdd[from].number_children() {
+            for i in 0..self.mdd[from].number_listed_children() {
                 let edge = self.mdd[from].child_edge_at(i);
                 if !self.mdd[edge].is_active() {
                     continue;
@@ -1375,12 +1393,10 @@ impl Compiler {
                         existing_children.insert(assignment, child);
                     }
                     Some(existing_child) if existing_child == child => {
-                        self.mdd[child].remove_parent_edge(edge);
-                        self.mdd[edge].deactivate();
+                        self.mdd.deactivate_edge(edge);
                     }
                     Some(existing_child) => {
-                        self.mdd[child].remove_parent_edge(edge);
-                        self.mdd[edge].deactivate();
+                        self.mdd.deactivate_edge(edge);
                         worklist.push((child, existing_child));
                     }
                 }
@@ -1525,6 +1541,26 @@ impl Compiler {
             if layer > 0 {
                 for edge in &mut self.mdd.edges[layer - 1] {
                     edge.update_node_indices(&node_remap);
+                }
+            }
+        }
+        // After the compaction, the lists hold exactly the active edges: the deactivated ones
+        // were dropped with them, and every edge of a removed node was deactivated with it.
+        if cfg!(debug_assertions) {
+            for layer in 0..self.mdd.nodes.len() {
+                for node in &self.mdd.nodes[layer] {
+                    if node.is_active() {
+                        debug_assert_eq!(
+                            node.number_parents(),
+                            node.number_listed_parents(),
+                            "a node's active parent count drifted from its list"
+                        );
+                        debug_assert_eq!(
+                            node.number_children(),
+                            node.number_listed_children(),
+                            "a node's active child count drifted from its list"
+                        );
+                    }
                 }
             }
         }
@@ -2121,15 +2157,17 @@ pub mod test_mdd {
 
     #[test]
     fn the_limit_is_chosen_at_each_call() {
-        // A few passes to a small width, then more to a larger one: each call has its own limit.
+        // A few passes to a small width, then the rest without width limit: each call has its
+        // own limit, and the second continues from the diagram the first one left. The limited
+        // call leaves a relaxation (more paths than the 5040 solutions), which the unlimited
+        // call then compiles exactly.
         let mut compiler = all_different_compiler(7);
         compiler.refine(6, 1);
         let after_one = compiler.mdd().count_solutions();
-        compiler.refine(6, usize::MAX);
+        compiler.refine(usize::MAX, usize::MAX);
         let after_all = compiler.mdd().count_solutions();
-        // The second call continues from the diagram the first one left.
-        assert!(after_all < after_one);
-        assert!(after_all >= BigUint::from(5040u32));
+        assert!(after_one > BigUint::from(5040u32));
+        assert_eq!(after_all, BigUint::from(5040u32));
     }
 
     #[test]
@@ -2169,6 +2207,40 @@ pub mod test_mdd {
                         is_solution(assignment.clone(), &solutions),
                         satisfied,
                         "{assignment:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refining_leaves_the_edge_counts_equal_to_the_listed_edges() {
+        // Unlinking only deactivates edges and updates the active counts; `clean` drops the
+        // deactivated entries. After `refine` (which ends on a clean), every node must count
+        // exactly the active edges its lists hold: a drifted count would make the emptiness
+        // cascades and the split heuristic read a diagram that is not there.
+        for (max_width, passes) in [(1, 1), (3, 1), (usize::MAX, 1), (4, 3)] {
+            let mut compiler = all_different_compiler(6);
+            compiler.refine(max_width, passes);
+            let mdd = compiler.mdd();
+            for layer in 0..mdd.number_layers() {
+                for index in 0..mdd.number_nodes_in_layer(layer) {
+                    let node = NodeIndex(layer, index);
+                    assert_eq!(
+                        mdd[node].number_parents(),
+                        mdd[node]
+                            .iter_parents()
+                            .filter(|&edge| mdd[edge].is_active())
+                            .count(),
+                        "parents of {node:?} at width {max_width}"
+                    );
+                    assert_eq!(
+                        mdd[node].number_children(),
+                        mdd[node]
+                            .iter_children()
+                            .filter(|&edge| mdd[edge].is_active())
+                            .count(),
+                        "children of {node:?} at width {max_width}"
                     );
                 }
             }
@@ -2551,12 +2623,10 @@ pub mod test_mdd {
                     .all(|node| !mdd[node].is_relaxed()),
                 "schedule {schedule:?}"
             );
-            assert!(
-                widths(&mdd)
-                    .iter()
-                    .zip(widths(&exact))
-                    .all(|(w, e)| *w >= e)
-            );
+            assert!(widths(&mdd)
+                .iter()
+                .zip(widths(&exact))
+                .all(|(w, e)| *w >= e));
         }
     }
 
@@ -2742,10 +2812,8 @@ pub mod test_mdd {
         let mut compiler = five_different_variables();
         compiler.refine(usize::MAX, usize::MAX);
         let mdd = compiler.mdd();
-        assert!(
-            (0..mdd.number_layers())
-                .flat_map(|layer| mdd.nodes_in_layer(layer))
-                .all(|node| !mdd[node].is_relaxed())
-        );
+        assert!((0..mdd.number_layers())
+            .flat_map(|layer| mdd.nodes_in_layer(layer))
+            .all(|node| !mdd[node].is_relaxed()));
     }
 }
