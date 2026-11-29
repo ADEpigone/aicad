@@ -273,7 +273,8 @@ benchmarks, this cut the peak memory by a factor of 2.6 to 4 against the previou
 The properties are stored by kind of constraint. All the `NotEquals` of a diagram form one
 `Group<NotEquals>`, all its `AllDifferent` form a `Group<AllDifferent>`, and so on. There is at
 most one group per kind, in the order the kinds first appear. `Kind` is an enum with one variant
-per group, matched once per operation by the `group!` macro. Inside a group, the property type is
+per group, matched once per operation by the `group!` macro. Both are generated from the single
+list of kinds in `for_each_kind!`. Inside a group, the property type is
 a concrete type and every call on it is static. There is no trait object and no downcast in the
 loops.
 

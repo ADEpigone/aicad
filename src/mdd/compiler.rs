@@ -1044,60 +1044,113 @@ impl<C: Propagator> Group<C> {
     }
 }
 
-/// The groups of a diagram: one variant per kind of constraint. The list of kinds must stay in
-/// sync with the arms of the `group!` macro and with [`Compiler::new`].
-#[derive(Clone)]
-enum Kind {
-    /// [`AllDifferent`] constraints and their bitsets.
-    AllDifferent(Group<AllDifferent>),
-    /// [`Among`] constraints and their counts.
-    Among(Group<Among>),
-    /// [`AtLeast`] constraints and their counts.
-    AtLeast(Group<AtLeast>),
-    /// [`Disjunctive`] constraints and their scheduling states.
-    Disjunctive(Group<Disjunctive>),
-    /// [`Gcc`] constraints and their per-value counts.
-    Gcc(Group<Gcc>),
-    /// [`NotEquals`] constraints and their value sets.
-    NotEquals(Group<NotEquals>),
-    /// [`Regular`] constraints and their automaton states.
-    Regular(Group<Regular>),
-    /// [`Sum`] constraints and their bounds.
-    Sum(Group<Sum>),
-    /// [`Table`] constraints and their table positions.
-    Table(Group<Table>),
+/// The kinds of constraint the compiler knows, as the names of their types. This is the only
+/// list of them in the compiler: [`Kind`], the `group!` macro, [`kind_number`] and
+/// [`new_group`] are generated from it. Compiling a new kind of constraint means adding its type
+/// here, and implementing [`Propagator`] for it.
+///
+/// `for_each_kind!(callback)` expands to `callback! { AllDifferent, Among, ... }`. Tokens given
+/// after the callback are passed before the list: `group!` needs a `$` that way, since a macro
+/// cannot write one in the macro it defines.
+macro_rules! for_each_kind {
+    ($callback:ident $(, $before:tt)*) => {
+        $callback! {
+            $($before)*
+            AllDifferent,
+            Among,
+            AtLeast,
+            Disjunctive,
+            Gcc,
+            NotEquals,
+            Regular,
+            Sum,
+            Table,
+        }
+    };
 }
 
-/// Runs `$body` with `$group` bound to the typed group of `$kind`, a [`Kind`]. With `mut`, the
-/// group can be changed; without, it is only read. The arms must stay in sync with [`Kind`].
-macro_rules! group {
-    (mut $kind:expr, |$group:ident| $body:expr) => {
-        match $kind {
-            crate::mdd::compiler::Kind::AllDifferent($group) => $body,
-            crate::mdd::compiler::Kind::Among($group) => $body,
-            crate::mdd::compiler::Kind::AtLeast($group) => $body,
-            crate::mdd::compiler::Kind::Disjunctive($group) => $body,
-            crate::mdd::compiler::Kind::Gcc($group) => $body,
-            crate::mdd::compiler::Kind::NotEquals($group) => $body,
-            crate::mdd::compiler::Kind::Regular($group) => $body,
-            crate::mdd::compiler::Kind::Sum($group) => $body,
-            crate::mdd::compiler::Kind::Table($group) => $body,
+/// Defines [`Kind`], [`NUMBER_KINDS`], [`kind_number`] and [`new_group`] from the list of
+/// `for_each_kind!`.
+macro_rules! define_kinds {
+    ($($kind:ident),* $(,)?) => {
+        /// The constraints of one kind compiled into a diagram, with their properties: one
+        /// variant per kind of constraint (see `for_each_kind!`), named after its type.
+        #[derive(Clone)]
+        enum Kind {
+            $(
+                #[doc = concat!("[`", stringify!($kind), "`] constraints and their properties.")]
+                $kind(Group<$kind>),
+            )*
         }
-    };
-    ($kind:expr, |$group:ident| $body:expr) => {
-        match $kind {
-            crate::mdd::compiler::Kind::AllDifferent($group) => $body,
-            crate::mdd::compiler::Kind::Among($group) => $body,
-            crate::mdd::compiler::Kind::AtLeast($group) => $body,
-            crate::mdd::compiler::Kind::Disjunctive($group) => $body,
-            crate::mdd::compiler::Kind::Gcc($group) => $body,
-            crate::mdd::compiler::Kind::NotEquals($group) => $body,
-            crate::mdd::compiler::Kind::Regular($group) => $body,
-            crate::mdd::compiler::Kind::Sum($group) => $body,
-            crate::mdd::compiler::Kind::Table($group) => $body,
+
+        /// The number of kinds of constraint the compiler knows.
+        const NUMBER_KINDS: usize = [$(stringify!($kind)),*].len();
+
+        /// The position of the kind of `constraint` in the list of `for_each_kind!`, or `None`
+        /// if the compiler does not know it.
+        fn kind_number(constraint: &dyn Constraint) -> Option<usize> {
+            let any = constraint.as_any();
+            [$(any.is::<$kind>()),*].iter().position(|&is| is)
+        }
+
+        /// The group of the kind at position `number` of the list of `for_each_kind!`, made of
+        /// `constraints`, which must all be of that kind. The other arguments are those of
+        /// [`Group::new`].
+        fn new_group(
+            number: usize,
+            constraints: &[Box<dyn Constraint>],
+            spans: &[Option<(usize, usize)>],
+            layer_values: &[Vec<isize>],
+            number_layers: usize,
+        ) -> Kind {
+            // Downcasts once, here: from now on every member's kind is static.
+            let mut position = 0;
+            $(
+                if number == position {
+                    let members = constraints
+                        .iter()
+                        .map(|c| {
+                            c.as_any()
+                                .downcast_ref::<$kind>()
+                                .expect("a group holds constraints of a single kind")
+                                .clone()
+                        })
+                        .collect();
+                    return Kind::$kind(Group::new(members, spans, layer_values, number_layers));
+                }
+                position += 1;
+            )*
+            unreachable!("kind number {number} of {position} kinds")
         }
     };
 }
+
+for_each_kind!(define_kinds);
+
+/// Defines `group!` from the list of `for_each_kind!`; `$d` is the `$` of the macro it
+/// defines.
+macro_rules! define_group_macro {
+    ($d:tt $($kind:ident),* $(,)?) => {
+        /// Runs `$body` with `$group` bound to the typed group of `$kind`, a [`Kind`]. With
+        /// `mut`, the group can be changed; without, it is only read. One arm per kind, all with
+        /// the same body: each is compiled for the concrete type of its group, so the body calls
+        /// the concrete [`Propagator`] with no dynamic dispatch.
+        macro_rules! group {
+            (mut $d kind:expr, |$d group:ident| $d body:expr) => {
+                match $d kind {
+                    $(crate::mdd::compiler::Kind::$kind($d group) => $d body,)*
+                }
+            };
+            ($d kind:expr, |$d group:ident| $d body:expr) => {
+                match $d kind {
+                    $(crate::mdd::compiler::Kind::$kind($d group) => $d body,)*
+                }
+            };
+        }
+    };
+}
+
+for_each_kind!(define_group_macro, $);
 
 /// Builds the groups of `constraints` (copies of a problem's constraints, whose variable order has
 /// been set): one per kind, in the order the kinds first appear, each with its members in the
@@ -1116,37 +1169,18 @@ fn build_groups(
     layer_values: &[Vec<isize>],
     number_layers: usize,
 ) -> Groups {
-    // The kind of each constraint, as the position of its variant in `Kind`.
+    // The kind of each constraint, as its position in the list of `for_each_kind!`.
     let kind_of = |constraint: &dyn Constraint| -> usize {
-        let any = constraint.as_any();
-        if any.is::<AllDifferent>() {
-            0
-        } else if any.is::<Among>() {
-            1
-        } else if any.is::<AtLeast>() {
-            2
-        } else if any.is::<Disjunctive>() {
-            3
-        } else if any.is::<Gcc>() {
-            4
-        } else if any.is::<NotEquals>() {
-            5
-        } else if any.is::<Regular>() {
-            6
-        } else if any.is::<Sum>() {
-            7
-        } else if any.is::<Table>() {
-            8
-        } else {
+        kind_number(constraint).unwrap_or_else(|| {
             panic!(
                 "cannot compile a `{}` into an MDD: unknown kind of constraint",
                 constraint.name()
             )
-        }
+        })
     };
     let kinds: Vec<usize> = constraints.iter().map(|c| kind_of(c.as_ref())).collect();
     // Groups in order of first appearance; each constraint's (group, member).
-    let mut group_of_kind = [usize::MAX; 9];
+    let mut group_of_kind = [usize::MAX; NUMBER_KINDS];
     let mut sizes: Vec<usize> = vec![];
     let mut kind_of_group: Vec<usize> = vec![];
     let mut locate = Vec::with_capacity(constraints.len());
@@ -1183,40 +1217,19 @@ fn build_groups(
         members[group].push(constraint);
         member_spans[group].push(spans[index]);
     }
-    let mut groups = Vec::with_capacity(sizes.len());
-    for (group, constraints) in members.into_iter().enumerate() {
-        let spans = &member_spans[group];
-        // Downcasts once, here: from now on every member's kind is static.
-        macro_rules! typed {
-            ($variant:ident, $type:ty) => {
-                Kind::$variant(Group::new(
-                    constraints
-                        .iter()
-                        .map(|c| {
-                            c.as_any()
-                                .downcast_ref::<$type>()
-                                .expect("the group holds a single kind")
-                                .clone()
-                        })
-                        .collect(),
-                    spans,
-                    layer_values,
-                    number_layers,
-                ))
-            };
-        }
-        groups.push(match kind_of_group[group] {
-            0 => typed!(AllDifferent, AllDifferent),
-            1 => typed!(Among, Among),
-            2 => typed!(AtLeast, AtLeast),
-            3 => typed!(Disjunctive, Disjunctive),
-            4 => typed!(Gcc, Gcc),
-            5 => typed!(NotEquals, NotEquals),
-            6 => typed!(Regular, Regular),
-            7 => typed!(Sum, Sum),
-            _ => typed!(Table, Table),
-        });
-    }
+    let groups = members
+        .iter()
+        .enumerate()
+        .map(|(group, constraints)| {
+            new_group(
+                kind_of_group[group],
+                constraints,
+                &member_spans[group],
+                layer_values,
+                number_layers,
+            )
+        })
+        .collect();
     (groups, locate, order_keys)
 }
 
@@ -3860,6 +3873,38 @@ pub mod test_mdd {
                 .flat_map(|layer| mdd.nodes_in_layer(layer))
                 .all(|node| !mdd[node].is_relaxed())
         );
+    }
+
+    #[test]
+    fn every_kind_of_constraint_has_its_own_number() {
+        use crate::constraints::*;
+        // One constraint of each kind; `kind_number` must tell them all apart, and count them.
+        let mut problem = Problem::default();
+        let x = problem.add_variables(3, vec![0, 1, 2]);
+        all_different(&mut problem, x.clone());
+        among(&mut problem, x.clone(), vec![0], 0, 2);
+        at_least(&mut problem, x.clone(), vec![0], 1);
+        disjunctive(
+            &mut problem,
+            x.clone(),
+            vec![0; 3],
+            vec![9; 3],
+            vec![1; 3],
+            None,
+            None,
+            false,
+        );
+        gcc(&mut problem, x.clone(), vec![(0, 0, 1)]);
+        not_equals(&mut problem, x[0], x[1]);
+        regular(&mut problem, x.clone(), vec![vec![Some(0); 3]], 0, vec![0]);
+        sum(&mut problem, x.clone(), 3);
+        table(&mut problem, x.clone(), vec![vec![0, 1, 2]]);
+        let mut numbers: Vec<usize> = problem
+            .iter_constraints()
+            .map(|c| super::kind_number(problem[c].as_ref()).expect("a known kind"))
+            .collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..super::NUMBER_KINDS).collect::<Vec<_>>());
     }
 
     #[test]
