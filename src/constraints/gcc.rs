@@ -113,12 +113,33 @@ use std::sync::Arc;
 /// path has been folded in yet, which is the identity of `merge`; it is recognised by
 /// `min > max`. `merge` takes the smallest minimum and the largest maximum of each slot, so a
 /// merged node over-approximates both parents. See the [module documentation](self).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, deepsize::DeepSizeOf)]
+#[derive(Debug, PartialEq, Eq, Hash, deepsize::DeepSizeOf)]
 pub struct GccProperty {
     /// Smallest count of each value, by slot
     min: Box<[u32]>,
     /// Largest count of each value, by slot
     max: Box<[u32]>,
+}
+
+/// `clone_from` reuses the two slices when they have the right length, which is always the case
+/// between properties of one constraint: the compiler copies properties into rows that already
+/// hold one, and the derived version would free and allocate both slices each time.
+impl Clone for GccProperty {
+    fn clone(&self) -> Self {
+        Self {
+            min: self.min.clone(),
+            max: self.max.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        if self.min.len() == source.min.len() {
+            self.min.copy_from_slice(&source.min);
+            self.max.copy_from_slice(&source.max);
+        } else {
+            *self = source.clone();
+        }
+    }
 }
 
 impl GccProperty {
@@ -384,6 +405,23 @@ mod test_gcc {
     use rustc_hash::FxHasher;
     use std::hash::Hasher;
     use std::sync::Arc;
+
+    #[test]
+    fn clone_from_copies_whatever_the_number_of_slots() {
+        let source = GccProperty {
+            min: vec![1, 2].into_boxed_slice(),
+            max: vec![3, 4].into_boxed_slice(),
+        };
+        // Same number of slots: the slices are reused.
+        let mut same = GccProperty::new(2, 0);
+        same.clone_from(&source);
+        assert_eq!(same, source);
+        // Another number of slots: replaced.
+        let mut other = GccProperty::new(5, 0);
+        other.clone_from(&source);
+        assert_eq!(other, source);
+        assert_eq!(source.clone(), source);
+    }
 
     // ----------------------------------------------------------------------------------------
     // Helpers

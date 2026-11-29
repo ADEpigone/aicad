@@ -275,6 +275,9 @@ pub struct Compiler {
     /// (both directions), or `UNKNOWN_HASH` if the properties changed since it was computed. Kept
     /// in step with `mdd.nodes`: see "Row hashes" in the module documentation.
     row_hashes: Vec<Vec<u64>>,
+    /// The neighbours of the node being propagated, to flag once its edges are filtered. Reused
+    /// from node to node, so that the propagation allocates nothing per node.
+    neighbours: Vec<NodeIndex>,
     /// Per layer, the constraints live there (see "Live properties" in the module
     /// documentation). Kept for the tests.
     #[cfg(test)]
@@ -1406,6 +1409,7 @@ impl Compiler {
             full_pass,
             order_keys,
             row_hashes: vec![Vec::new(); number_layers + 1],
+            neighbours: Vec::new(),
             #[cfg(test)]
             live,
             merge_heuristic,
@@ -1960,21 +1964,25 @@ impl Compiler {
                 any_changed = true;
                 deepest_changed_layer = deepest_changed_layer.max(layer);
                 if layer < self.mdd.nodes.len() - 1 {
-                    let children_before: Vec<NodeIndex> = self.mdd[target]
-                        .iter_children()
-                        .filter(|&edge| self.mdd[edge].is_active())
-                        .map(|edge| self.mdd[edge].to())
-                        .collect();
+                    let mut children_before = std::mem::take(&mut self.neighbours);
+                    children_before.clear();
+                    children_before.extend(
+                        self.mdd[target]
+                            .iter_children()
+                            .filter(|&edge| self.mdd[edge].is_active())
+                            .map(|edge| self.mdd[edge].to()),
+                    );
                     for kind in &self.groups {
                         group!(kind, |group| {
                             group.filter(&mut self.mdd, target, &group.top_down_filters[layer])
                         });
                     }
-                    for child in children_before {
+                    for &child in &children_before {
                         if self.mdd[child].is_active() {
                             self.mdd[child].set_property_flag();
                         }
                     }
+                    self.neighbours = children_before;
                 }
                 self.mdd[target].set_property_flag();
             }
@@ -2009,32 +2017,31 @@ impl Compiler {
                 if changed {
                     self.row_hashes[layer][index] = UNKNOWN_HASH;
                 }
-                let parents_before: Vec<NodeIndex> = if layer > 0 {
-                    self.mdd[target]
-                        .iter_parents()
-                        .filter(|&edge| self.mdd[edge].is_active())
-                        .map(|edge| self.mdd[edge].from())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let mut parents_before = std::mem::take(&mut self.neighbours);
+                parents_before.clear();
+                if layer > 0 {
+                    parents_before.extend(
+                        self.mdd[target]
+                            .iter_parents()
+                            .filter(|&edge| self.mdd[edge].is_active())
+                            .map(|edge| self.mdd[edge].from()),
+                    );
+                }
                 for kind in &self.groups {
                     group!(kind, |group| {
                         group.filter(&mut self.mdd, target, &group.bottom_up_filters[layer])
                     });
                 }
                 let target_removed = !self.mdd[target].is_active();
-                if !changed && !target_removed {
-                    continue;
-                }
-                any_changed = true;
-                {
-                    for parent in parents_before {
+                if changed || target_removed {
+                    any_changed = true;
+                    for &parent in &parents_before {
                         if self.mdd[parent].is_active() {
                             self.mdd[parent].set_property_flag();
                         }
                     }
                 }
+                self.neighbours = parents_before;
             }
             if !any_changed && (layer == 0 || !self.has_flagged_node(layer - 1)) {
                 break;
