@@ -148,6 +148,16 @@
 //! not correctness. The points that hand a diagram to readers that walk the listed nodes and
 //! edges (`Compiler::new`, the end of `refine`) compact unconditionally.
 //!
+//! The layer that `refine` has just split and merged is compacted at once by `compact_around`,
+//! together with the edges on both sides of it. A split pushes one copy of the node per parent
+//! edge (up to the width times the domain size) into the layer and into that layer's vector in
+//! the property table of every constraint, and the merges bring the layer back to the width. The
+//! vectors are then moved into allocations sized for what is left: truncating keeps the capacity,
+//! and shrinking in place leaves holes that the next, larger split cannot reuse, so either way
+//! the memory would grow with the largest split each layer ever saw rather than with the live
+//! diagram. Compaction keeps the order of nodes and edges, so the compiled diagram does not
+//! depend on when it runs.
+//!
 //! ## Unsatisfiability
 //!
 //! If propagation removes the root or the sink, the constraints have no solution. `Compiler::unsat`
@@ -970,14 +980,16 @@ impl Compiler {
                         self.unsat();
                         return;
                     }
+                    // The split pushed one copy per parent into every property table of the
+                    // layer; compact the layer now and give that memory back.
+                    self.compact_around(layer);
                 }
                 // The next layers read the flags of this one (and so does the merge heuristic).
                 self.update_exactness(layer);
             }
             self.update_exactness(self.mdd.nodes.len() - 1);
-            // Reclaim the space left inactive by every split of the sweep in one pass, rather
-            // than a full pass per split. Everything after this point (fingerprint, settle, the
-            // next sweep's selection) sees a compacted diagram again.
+            // The split layers were compacted as they went; what filtering and merging left
+            // elsewhere is collected here once it is a sizeable part of the diagram.
             self.clean();
             let cycled = any_split && !seen_fingerprints.insert(self.fingerprint());
             if !any_split || cycled {
@@ -1062,6 +1074,24 @@ impl Compiler {
     /// are then combined in order. `refine` uses it to notice that it is going in circles, so a
     /// sweep that only moves an edge must change it: that is progress.
     fn fingerprint(&self) -> u64 {
+        // Nodes are named by their rank among the active nodes of their layer, not by their
+        // position: positions depend on when the layer was last compacted, ranks do not.
+        let ranks: Vec<Vec<usize>> = self
+            .mdd
+            .nodes
+            .iter()
+            .map(|nodes| {
+                let mut rank = 0;
+                nodes
+                    .iter()
+                    .map(|node| {
+                        let current = rank;
+                        rank += usize::from(node.is_active());
+                        current
+                    })
+                    .collect()
+            })
+            .collect();
         let mut total: u64 = 0;
         for layer in 0..self.mdd.nodes.len() {
             let mut layer_signature: u64 = 0;
@@ -1076,11 +1106,13 @@ impl Compiler {
                 };
                 let mut hasher = DefaultHasher::new();
                 key.hash(&mut hasher);
-                index.hash(&mut hasher);
+                ranks[layer][index].hash(&mut hasher);
                 for edge in self.mdd.nodes[layer][index].iter_children() {
                     if self.mdd[edge].is_active() {
+                        let NodeIndex(child_layer, child_index) = self.mdd[edge].to();
                         self.mdd[edge].assignment().hash(&mut hasher);
-                        self.mdd[edge].to().hash(&mut hasher);
+                        child_layer.hash(&mut hasher);
+                        ranks[child_layer][child_index].hash(&mut hasher);
                     }
                 }
                 layer_signature ^= hasher.finish();
@@ -1591,6 +1623,128 @@ impl Compiler {
             }
         }
         self.update_bottom_up(deepest_changed);
+    }
+
+    /// Compacts `layer`, a layer between the root and the sink, and the edges on both sides of it:
+    /// drops its inactive nodes and the inactive edges that enter or leave it, renumbers the
+    /// survivors keeping their order, and releases the spare capacity of the vectors involved.
+    ///
+    /// `refine` calls it on the layer it just split and merged. A split pushes one copy of the
+    /// node per parent edge, up to the width times the domain size, into the layer and into the
+    /// layer's vector of every property table; the merges bring the layer back to the width, but
+    /// truncating a vector keeps its capacity. Without this, every per-constraint, per-layer
+    /// vector would keep the capacity of the largest split it ever saw, a multiple of the live
+    /// width. See "Cleaning" in the module documentation.
+    ///
+    /// Only the two edge layers incident to `layer` are touched, so the nodes that list their
+    /// edges are those of `layer` and of the layers just above and below it; the renumbering is
+    /// local to them. The order of nodes and edges is kept, so the compiled diagram does not
+    /// depend on when this runs.
+    fn compact_around(&mut self, layer: usize) {
+        debug_assert!(layer >= 1 && layer + 1 < self.mdd.nodes.len());
+        // The nodes of the layer.
+        let mut node_remap = vec![None; self.mdd.nodes[layer].len()];
+        let mut kept = 0;
+        for (index, node) in self.mdd.nodes[layer].iter().enumerate() {
+            if node.is_active() {
+                node_remap[index] = Some(kept);
+                kept += 1;
+            }
+        }
+        let removed_nodes = node_remap.len() - kept;
+        if removed_nodes > 0 {
+            let mut next = 0;
+            for (index, target) in node_remap.iter().enumerate() {
+                if target.is_some() {
+                    self.mdd.nodes[layer].swap(next, index);
+                    for constraint_index in 0..self.constraints.len() {
+                        compiled!(mut self.constraints, constraint_index, |tables| {
+                            tables.top_down[layer].swap(next, index);
+                            tables.bottom_up[layer].swap(next, index);
+                        });
+                    }
+                    next += 1;
+                }
+            }
+            self.mdd.nodes[layer].truncate(kept);
+            for constraint_index in 0..self.constraints.len() {
+                compiled!(mut self.constraints, constraint_index, |tables| {
+                    tables.top_down[layer].truncate(kept);
+                    tables.bottom_up[layer].truncate(kept);
+                });
+            }
+            self.mdd.stale_nodes -= removed_nodes;
+        }
+        // The edges entering the layer (`edge_layer == layer - 1`) and leaving it (`layer`).
+        let mut removed_edges = 0;
+        let mut edge_remaps: [Vec<Option<usize>>; 2] = [Vec::new(), Vec::new()];
+        for (side, edge_layer) in [layer - 1, layer].into_iter().enumerate() {
+            let edges = &mut self.mdd.edges[edge_layer];
+            let mut remap = vec![None; edges.len()];
+            let mut kept = 0;
+            for (index, edge) in edges.iter().enumerate() {
+                if edge.is_active() {
+                    remap[index] = Some(kept);
+                    kept += 1;
+                }
+            }
+            removed_edges += edges.len() - kept;
+            let mut next = 0;
+            for (index, target) in remap.iter().enumerate() {
+                if target.is_some() {
+                    edges.swap(next, index);
+                    next += 1;
+                }
+            }
+            edges.truncate(kept);
+            // Active edges have active endpoints: the edges entering the layer now point at the
+            // new positions, and so do the edges leaving it.
+            if removed_nodes > 0 {
+                for edge in edges.iter_mut() {
+                    if side == 0 {
+                        edge.renumber_to(&node_remap);
+                    } else {
+                        edge.renumber_from(&node_remap);
+                    }
+                }
+            }
+            edge_remaps[side] = remap;
+        }
+        self.mdd.stale_edges -= removed_edges;
+        if removed_edges > 0 {
+            let [entering, leaving] = &edge_remaps;
+            for node in &mut self.mdd.nodes[layer - 1] {
+                node.renumber_child_edges(entering);
+            }
+            for node in &mut self.mdd.nodes[layer] {
+                node.renumber_parent_edges(entering);
+                node.renumber_child_edges(leaving);
+            }
+            for node in &mut self.mdd.nodes[layer + 1] {
+                node.renumber_parent_edges(leaving);
+            }
+        }
+        // Release what the split reserved: once a vector holds less than a quarter of its
+        // capacity, move it to a fresh allocation of twice its length (so a layer split again
+        // soon does not reallocate at once). Not `shrink_to`: the allocator shrinks in place and
+        // leaves the tail as a hole smaller than what the next split asks for, and the memory
+        // keeps growing anyway (1.4 GB instead of 250 MB on gcol100 at width 10).
+        fn release<T>(vector: &mut Vec<T>) {
+            if vector.capacity() > 4 * vector.len().max(4) {
+                let mut fresh = Vec::with_capacity(2 * vector.len());
+                fresh.append(vector);
+                *vector = fresh;
+            }
+        }
+        release(&mut self.mdd.nodes[layer]);
+        release(&mut self.mdd.edges[layer - 1]);
+        release(&mut self.mdd.edges[layer]);
+        for constraint_index in 0..self.constraints.len() {
+            compiled!(mut self.constraints, constraint_index, |tables| {
+                release(&mut tables.top_down[layer]);
+                release(&mut tables.bottom_up[layer]);
+            });
+        }
     }
 
     /// Drops the inactive nodes and edges and renumbers the others, keeping their order, in every
@@ -3090,6 +3244,40 @@ pub mod test_mdd {
                             sink_layer - 1
                         );
                     }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn splitting_does_not_leave_the_property_tables_oversized() {
+        // A 6-colouring of a 12-cycle with chords: at width 3, nodes with up to 18 parent
+        // edges are split, so every split pushes several copies into each table. Once a layer
+        // is merged back, its vectors must not keep the capacity of the split (see
+        // `compact_around`).
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(12, (0..6).collect());
+        for i in 0..12 {
+            not_equals(&mut problem, vars[i], vars[(i + 1) % 12]);
+            not_equals(&mut problem, vars[i], vars[(i + 5) % 12]);
+        }
+        let constraints: Vec<_> = problem.iter_constraints().collect();
+        let mut compiler = Compiler::new(
+            Arc::new(problem),
+            CompilationHeuristic::default(),
+            &constraints,
+        );
+        compiler.refine(3, usize::MAX);
+        for constraint_index in 0..compiler.constraints.len() {
+            compiled!(compiler.constraints, constraint_index, |tables| {
+                for (layer, vector) in tables.top_down.iter().chain(&tables.bottom_up).enumerate() {
+                    assert!(
+                        vector.capacity() <= 4 * vector.len().max(4),
+                        "a vector of layer {} holds {} properties in a capacity of {}",
+                        layer % tables.top_down.len(),
+                        vector.len(),
+                        vector.capacity()
+                    );
                 }
             });
         }

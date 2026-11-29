@@ -81,6 +81,33 @@ impl Edge {
         self.active
     }
 
+    /// Renames the endpoint `from` through `remap`, the old-to-new numbering of the nodes of its
+    /// layer built by `Compiler::compact_around`.
+    ///
+    /// # Panics
+    ///
+    /// If `from` was removed: only active edges are renumbered, and their endpoints are active.
+    pub(crate) fn renumber_from(&mut self, remap: &[Option<usize>]) {
+        let position = remap[self.from.1].unwrap_or_else(|| {
+            panic!(
+                "cannot renumber an edge from {:?}: that node was removed",
+                self.from
+            )
+        });
+        self.from = NodeIndex(self.from.0, position);
+    }
+
+    /// Renames the endpoint `to` through `remap`; see [`Edge::renumber_from`].
+    pub(crate) fn renumber_to(&mut self, remap: &[Option<usize>]) {
+        let position = remap[self.to.1].unwrap_or_else(|| {
+            panic!(
+                "cannot renumber an edge towards {:?}: that node was removed",
+                self.to
+            )
+        });
+        self.to = NodeIndex(self.to.0, position);
+    }
+
     /// Renames both endpoints through `node_remap`, the per-layer old-to-new node numbering
     /// built by `Mdd::clean`.
     ///

@@ -197,19 +197,31 @@ impl Node {
     /// The parent edges live in the layer below this node's, the child edges in its own.
     pub(crate) fn update_edge_indices(&mut self, edge_remap: &[Vec<Option<usize>>]) {
         if !self.parents_edges.is_empty() {
-            Self::renumber_edges(&mut self.parents_edges, self.layer - 1, edge_remap);
+            self.renumber_parent_edges(&edge_remap[self.layer - 1]);
         }
         if !self.children_edges.is_empty() {
-            Self::renumber_edges(&mut self.children_edges, self.layer, edge_remap);
+            self.renumber_child_edges(&edge_remap[self.layer]);
         }
     }
 
-    /// Rewrites every `EdgeIndex` of `edges` (edges of `layer`) through `edge_remap[layer]`,
-    /// dropping the entries that were not renumbered.
-    fn renumber_edges(edges: &mut Vec<EdgeIndex>, layer: usize, edge_remap: &[Vec<Option<usize>>]) {
+    /// Renames the parent edges through `remap`, the old-to-new numbering of the edges of the
+    /// layer below this node's, and drops those that are not in it.
+    pub(crate) fn renumber_parent_edges(&mut self, remap: &[Option<usize>]) {
+        Self::renumber_edges(&mut self.parents_edges, self.layer - 1, remap);
+    }
+
+    /// Renames the child edges through `remap`, the old-to-new numbering of the edges of this
+    /// node's layer, and drops those that are not in it.
+    pub(crate) fn renumber_child_edges(&mut self, remap: &[Option<usize>]) {
+        Self::renumber_edges(&mut self.children_edges, self.layer, remap);
+    }
+
+    /// Rewrites every `EdgeIndex` of `edges` (edges of `layer`) through `remap`, the numbering
+    /// of that layer's edges, dropping the entries that were not renumbered.
+    fn renumber_edges(edges: &mut Vec<EdgeIndex>, layer: usize, remap: &[Option<usize>]) {
         // Order-preserving, so that the order of the lists (which `split_node` follows) does not
         // depend on when `clean` runs.
-        edges.retain_mut(|edge| match edge_remap[layer][edge.1] {
+        edges.retain_mut(|edge| match remap[edge.1] {
             Some(new_position) => {
                 *edge = EdgeIndex(layer, new_position);
                 true
