@@ -278,10 +278,6 @@ pub struct Compiler {
     /// The neighbours of the node being propagated, to flag once its edges are filtered. Reused
     /// from node to node, so that the propagation allocates nothing per node.
     neighbours: Vec<NodeIndex>,
-    /// Per layer, the constraints live there (see "Live properties" in the module
-    /// documentation). Kept for the tests.
-    #[cfg(test)]
-    live: Vec<Vec<ConstraintIndex>>,
     /// Heuristic used to score nodes during merging operation
     merge_heuristic: MergeHeuristic,
     /// Heuristic to select nodes to split
@@ -516,6 +512,89 @@ fn distinct_neighbours(mdd: &Mdd, node: NodeIndex, direction: Direction, out: &m
     out.dedup();
 }
 
+/// Which members of a group are stored at each layer (`live`) and which have the layer in their
+/// scope (`scope`), from which `Group::new` builds the descriptors of the folds and filters.
+struct Layout<'a> {
+    /// Per layer, the live members, in increasing order: the columns of the rows.
+    live: &'a [Vec<u32>],
+    /// Per layer, the members whose scope contains the layer, in increasing order.
+    scope: &'a [Vec<u32>],
+}
+
+impl Layout<'_> {
+    /// The column of `member` in the rows of `layer`, or `NONE` if it is not stored there.
+    fn column(&self, layer: usize, member: u32) -> u32 {
+        self.live
+            .get(layer)
+            .and_then(|members| members.binary_search(&member).ok())
+            .map_or(NONE, |column| column as u32)
+    }
+
+    /// The position of `member` in the scope of `layer`, or `NONE` if it is out of the scope.
+    fn position(&self, layer: usize, member: u32) -> u32 {
+        self.scope
+            .get(layer)
+            .and_then(|members| members.binary_search(&member).ok())
+            .map_or(NONE, |position| position as u32)
+    }
+
+    /// Per layer, the `Fold`s of the live members in `direction`, split into those that fold the
+    /// edges (in the scope of the edges' layer) and those that absorb the neighbours. Going down,
+    /// the edges are those from the layer above and the neighbours are parents; going up, the
+    /// edges are those of the layer and the neighbours are children.
+    fn folds(&self, direction: Direction) -> (PerLayer<Fold>, PerLayer<Fold>) {
+        let layers = self.live.len();
+        let mut folded = vec![Vec::new(); layers];
+        let mut absorbed = vec![Vec::new(); layers];
+        for layer in 0..layers {
+            for (column, &member) in self.live[layer].iter().enumerate() {
+                // A live member is never at the root or at the sink: there is a layer on each
+                // side.
+                let (edges, neighbours) = match direction {
+                    Down => (layer - 1, layer - 1),
+                    Up => (layer, layer + 1),
+                };
+                let fold = Fold {
+                    column: column as u32,
+                    member,
+                    source: self.column(neighbours, member),
+                    scope: self.position(edges, member),
+                };
+                if fold.scope == NONE {
+                    debug_assert!(
+                        fold.source != NONE,
+                        "an absorbing member is stored next door"
+                    );
+                    absorbed[layer].push(fold);
+                } else {
+                    folded[layer].push(fold);
+                }
+            }
+        }
+        (folded, absorbed)
+    }
+
+    /// Per layer, the `Filter` of each member whose scope contains the layer: where its top-down
+    /// property is at the layer and its bottom-up property at the next one (`NONE` where it is
+    /// not stored, and its `entry` or `exit` stands in).
+    fn filters(&self) -> PerLayer<Filter> {
+        (0..self.scope.len())
+            .map(|layer| {
+                self.scope[layer]
+                    .iter()
+                    .enumerate()
+                    .map(|(position, &member)| Filter {
+                        scope: position as u32,
+                        member,
+                        top_down: self.column(layer, member),
+                        bottom_up: self.column(layer + 1, member),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
 impl<C: Propagator> Group<C> {
     /// An empty group of `propagators` (copies of the problem's constraints, whose variable order
     /// has already been set) for a diagram of `number_layers` layers plus the sink's. `spans`
@@ -533,33 +612,7 @@ impl<C: Propagator> Group<C> {
             "{} constraints of one kind: more than the compiler can index",
             propagators.len()
         );
-        let sink = number_layers;
-        let entry = propagators
-            .iter()
-            .zip(spans)
-            .map(|(propagator, span)| {
-                let empty = propagator.empty_property();
-                if matches!(span, Some((0, _))) {
-                    return empty;
-                }
-                let mut seed = propagator.identity_property();
-                propagator.absorb(&mut seed, &empty);
-                seed
-            })
-            .collect();
-        let exit = propagators
-            .iter()
-            .zip(spans)
-            .map(|(propagator, span)| {
-                let empty = propagator.empty_property_backward();
-                if matches!(span, Some((_, last)) if last + 1 == sink) {
-                    return empty;
-                }
-                let mut seed = propagator.identity_property();
-                propagator.absorb_backward(&mut seed, &empty);
-                seed
-            })
-            .collect();
+        let (entry, exit) = Self::boundary_constants(&propagators, spans, number_layers);
         let live: Vec<Vec<u32>> = (0..=number_layers)
             .map(|layer| {
                 (0..spans.len() as u32)
@@ -577,84 +630,16 @@ impl<C: Propagator> Group<C> {
                     .collect()
             })
             .collect();
-        let symbols = (0..=number_layers)
-            .map(|layer| {
-                let values = layer_values.get(layer).map_or(&[][..], Vec::as_slice);
-                let propagators = &propagators;
-                Symbols {
-                    table: scope[layer]
-                        .iter()
-                        .flat_map(|&member| {
-                            values
-                                .iter()
-                                .map(move |&value| propagators[member as usize].symbol(value))
-                        })
-                        .collect(),
-                    domain: values.len(),
-                }
-            })
-            .collect();
-        // The column of a member at a layer, or NONE; and its position in the scope.
-        let column = |layer: usize, member: u32| -> u32 {
-            live.get(layer)
-                .and_then(|members| members.binary_search(&member).ok())
-                .map_or(NONE, |c| c as u32)
+        let symbols = Self::symbol_tables(&propagators, &scope, layer_values);
+        let layout = Layout {
+            live: &live,
+            scope: &scope,
         };
-        let position = |layer: usize, member: u32| -> u32 {
-            scope[layer]
-                .binary_search(&member)
-                .map_or(NONE, |p| p as u32)
-        };
-        let mut top_down_folded = vec![Vec::new(); number_layers + 1];
-        let mut top_down_absorbed = vec![Vec::new(); number_layers + 1];
-        let mut bottom_up_folded = vec![Vec::new(); number_layers + 1];
-        let mut bottom_up_absorbed = vec![Vec::new(); number_layers + 1];
-        for layer in 0..=number_layers {
-            for (j, &member) in live[layer].iter().enumerate() {
-                // Live members are never at the root or at the sink: there is a layer above and
-                // one below.
-                let above = position(layer - 1, member);
-                let fold = Fold {
-                    column: j as u32,
-                    member,
-                    source: column(layer - 1, member),
-                    scope: above,
-                };
-                if above == NONE {
-                    debug_assert!(fold.source != NONE, "an absorbing member is stored above");
-                    top_down_absorbed[layer].push(fold);
-                } else {
-                    top_down_folded[layer].push(fold);
-                }
-                let here = position(layer, member);
-                let fold = Fold {
-                    column: j as u32,
-                    member,
-                    source: column(layer + 1, member),
-                    scope: here,
-                };
-                if here == NONE {
-                    debug_assert!(fold.source != NONE, "an absorbing member is stored below");
-                    bottom_up_absorbed[layer].push(fold);
-                } else {
-                    bottom_up_folded[layer].push(fold);
-                }
-            }
-        }
-        let bottom_up_filters: Vec<Vec<Filter>> = (0..=number_layers)
-            .map(|layer| {
-                scope[layer]
-                    .iter()
-                    .enumerate()
-                    .map(|(p, &member)| Filter {
-                        scope: p as u32,
-                        member,
-                        top_down: column(layer, member),
-                        bottom_up: column(layer + 1, member),
-                    })
-                    .collect()
-            })
-            .collect();
+        let (top_down_folded, top_down_absorbed) = layout.folds(Down);
+        let (bottom_up_folded, bottom_up_absorbed) = layout.folds(Up);
+        let bottom_up_filters = layout.filters();
+        // `update_top_down` filters with the property it has just refolded: only the members
+        // whose top-down property is stored at the layer.
         let top_down_filters = bottom_up_filters
             .iter()
             .map(|filters| {
@@ -691,6 +676,72 @@ impl<C: Propagator> Group<C> {
             scratch,
             propagators,
         }
+    }
+
+    /// The `entry` and the `exit` of each member (see "Live properties" in the module
+    /// documentation): its top-down property at the first layer of its scope, and its bottom-up
+    /// property just below the last one. At the root, the first is the empty property itself; at
+    /// the sink, the second is the backward empty property; elsewhere, the identity that absorbed
+    /// them.
+    fn boundary_constants(
+        propagators: &[C],
+        spans: &[Span],
+        number_layers: usize,
+    ) -> (Vec<C::Property>, Vec<C::Property>) {
+        let entry = propagators
+            .iter()
+            .zip(spans)
+            .map(|(propagator, span)| {
+                let empty = propagator.empty_property();
+                if matches!(span, Some((0, _))) {
+                    return empty;
+                }
+                let mut seed = propagator.identity_property();
+                propagator.absorb(&mut seed, &empty);
+                seed
+            })
+            .collect();
+        let exit = propagators
+            .iter()
+            .zip(spans)
+            .map(|(propagator, span)| {
+                let empty = propagator.empty_property_backward();
+                if matches!(span, Some((_, last)) if last + 1 == number_layers) {
+                    return empty;
+                }
+                let mut seed = propagator.identity_property();
+                propagator.absorb_backward(&mut seed, &empty);
+                seed
+            })
+            .collect();
+        (entry, exit)
+    }
+
+    /// Per layer, the symbols of the values of the layer's variable (`layer_values`) for the
+    /// members of `scope` there.
+    fn symbol_tables(
+        propagators: &[C],
+        scope: &[Vec<u32>],
+        layer_values: &[Vec<isize>],
+    ) -> Vec<Symbols<C::Symbol>> {
+        scope
+            .iter()
+            .enumerate()
+            .map(|(layer, members)| {
+                let values = layer_values.get(layer).map_or(&[][..], Vec::as_slice);
+                Symbols {
+                    table: members
+                        .iter()
+                        .flat_map(|&member| {
+                            values
+                                .iter()
+                                .map(move |&value| propagators[member as usize].symbol(value))
+                        })
+                        .collect(),
+                    domain: values.len(),
+                }
+            })
+            .collect()
     }
 
     /// The number of live members of `layer`, which is the length of its rows.
@@ -1283,6 +1334,25 @@ fn build_groups(
 /// A list per layer of the diagram.
 type PerLayer<T> = Vec<Vec<T>>;
 
+/// What one sweep of `refine` did: whether it split a node, and whether it had to merge nodes
+/// that were not equivalent.
+struct Sweep {
+    /// A node was split in some layer.
+    split: bool,
+    /// A layer had to be merged down to the width with a loss.
+    merged_lossily: bool,
+}
+
+/// What `refine` does after a sweep (see `Compiler::after_sweep`).
+enum AfterSweep {
+    /// Another sweep.
+    Continue,
+    /// Nothing more to do: hand the diagram over.
+    Stop,
+    /// The constraints have no solution: the diagram has been cleared.
+    Unsat,
+}
+
 /// The first and the last layer of the scope of a constraint, or `None` for an empty scope.
 type Span = Option<(usize, usize)>;
 
@@ -1458,49 +1528,21 @@ impl Compiler {
             selection: select_heuristic,
         } = heuristic;
         merge_heuristic.check(&problem);
-        let mut in_scope = vec![false; problem.number_variables()];
-        // Scope is the union of the constraints' scope.
-        let mut scope = vec![];
-        for constraint in constraints.iter().copied() {
-            for variable in problem[constraint].iter_scope() {
-                if !in_scope[*variable] {
-                    scope.push(variable);
-                    in_scope[*variable] = true;
-                }
-            }
-        }
-        let number_layers = scope.len();
         let mut constraints = constraints
             .iter()
             .map(|&constraint| problem[constraint].clone() as Box<dyn Constraint>)
             .collect::<Vec<Box<dyn Constraint>>>();
-
-        // Set the variable order in the MDD given the heuristics
-        // We get for each layer its decision variable
-        let var_order = ordering.get_order(&problem, &scope);
-        // Repair the heuristic's order to take into account order-sensitive constraints (e.g.,
-        // Regular)
-        let var_order = enforce_precedence_order(var_order, &constraints);
+        let order = Self::branching_order(&problem, &constraints, &ordering);
+        let number_layers = order.len();
         // The constraints learn the order before the first property is created: the properties
         // of some of them (e.g., Table) are built from it.
         for constraint in constraints.iter_mut() {
-            constraint.update_variable_ordering(&var_order);
+            constraint.update_variable_ordering(&order);
         }
-        // The span of each constraint's scope in the order just given: where its properties are
-        // live (see "Live properties").
-        let (spans, full_pass) = Self::spans(&constraints, &var_order, number_layers);
-        #[cfg(test)]
-        let live: Vec<Vec<ConstraintIndex>> = (0..=number_layers)
-            .map(|layer| {
-                (0..spans.len())
-                    .filter(|&c| is_live(spans[c], layer))
-                    .map(ConstraintIndex)
-                    .collect()
-            })
-            .collect();
-        // Group the constraints by kind, with their property tables: the kind is known from here
-        // on, and the compiler never downcasts again.
-        let layer_values: Vec<Vec<isize>> = var_order
+        // Where each constraint's properties are live, then its group: the kind is known from
+        // here on, and the compiler never downcasts again.
+        let (spans, full_pass) = Self::spans(&constraints, &order, number_layers);
+        let layer_values: Vec<Vec<isize>> = order
             .iter()
             .map(|&variable| problem[variable].iter_domain().collect())
             .collect();
@@ -1514,29 +1556,11 @@ impl Compiler {
             order_keys,
             row_hashes: vec![Vec::new(); number_layers + 1],
             neighbours: Vec::new(),
-            #[cfg(test)]
-            live,
             merge_heuristic,
             select_heuristic,
         };
-
-        // First, we create each layer. There is n + 1 layers, with n the number of variables. The
-        // last layer is the sink node. Each layer has one node at creation.
-        for layer in 0..compiler.mdd.number_layers() {
-            compiler.add_node(layer);
-        }
-        compiler.mdd.order = var_order;
-
-        // Next, we add the edges between the layers. There is edges only from one layer to the
-        // next.
-        for layer in 0..compiler.mdd.number_layers() - 1 {
-            let source = NodeIndex(layer, 0);
-            let target = NodeIndex(layer + 1, 0);
-            let variable = compiler.mdd.order[layer];
-            for value in (0..compiler.mdd.problem[variable].domain_size()).map(ValueIndex) {
-                compiler.add_edge(layer, source, target, value);
-            }
-        }
+        compiler.mdd.order = order;
+        compiler.build_width_one_diagram();
         compiler.propagate_constraints();
         if compiler.lost_root_or_sink() {
             compiler.unsat();
@@ -1549,6 +1573,60 @@ impl Compiler {
         #[cfg(debug_assertions)]
         compiler.check_invariants();
         compiler
+    }
+
+    /// The variables of the diagram in branching order: those in the scope of some of
+    /// `constraints`, ordered by `ordering`, then repaired so that the constraints that need
+    /// their variables in a given sequence (`Regular`, `Disjunctive`) get it.
+    fn branching_order(
+        problem: &Problem,
+        constraints: &[Box<dyn Constraint>],
+        ordering: &OrderingHeuristic,
+    ) -> Vec<VariableIndex> {
+        // The union of the scopes, in the order the variables are first met.
+        let mut in_scope = vec![false; problem.number_variables()];
+        let mut scope = vec![];
+        for constraint in constraints {
+            for variable in constraint.iter_scope() {
+                if !in_scope[*variable] {
+                    scope.push(variable);
+                    in_scope[*variable] = true;
+                }
+            }
+        }
+        let order = ordering.get_order(problem, &scope);
+        enforce_precedence_order(order, constraints)
+    }
+
+    /// Fills the empty layers of the diagram with the diagram of width 1: one node per layer, and
+    /// an edge for every value of each layer's variable between consecutive nodes. It holds every
+    /// assignment, and the first propagation removes what the constraints rule out.
+    fn build_width_one_diagram(&mut self) {
+        for layer in 0..self.mdd.number_layers() {
+            self.add_node(layer);
+        }
+        for layer in 0..self.mdd.number_layers() - 1 {
+            let (source, target) = (NodeIndex(layer, 0), NodeIndex(layer + 1, 0));
+            let variable = self.mdd.order[layer];
+            for value in (0..self.mdd.problem[variable].domain_size()).map(ValueIndex) {
+                self.add_edge(layer, source, target, value);
+            }
+        }
+    }
+
+    /// The constraints whose properties are stored at `layer`, in their order: the live ones
+    /// (see "Live properties" in the module documentation).
+    #[cfg(test)]
+    fn live_constraints(&self, layer: usize) -> Vec<ConstraintIndex> {
+        (0..self.locate.len())
+            .filter(|&c| {
+                let (group, member) = self.locate[c];
+                group!(&self.groups[group], |group| group.live[layer]
+                    .binary_search(&(member as u32))
+                    .is_ok())
+            })
+            .map(ConstraintIndex)
+            .collect()
     }
 
     /// Panics, with what is wrong, unless the diagram and the compiler's tables are consistent.
@@ -1821,84 +1899,117 @@ impl Compiler {
         if self.mdd.is_unsat() {
             return;
         }
-        let select_heuristic = self.select_heuristic;
         let mut merged_lossily = false;
         let mut seen_fingerprints: HashSet<u64> = HashSet::default();
         seen_fingerprints.insert(self.fingerprint());
-        let mut iterations = 0;
-        loop {
-            if iterations == max_iterations {
-                break;
-            }
-            iterations += 1;
-            let mut any_split = false;
-            for layer in 1..self.mdd.nodes.len() - 1 {
-                // Inactive nodes of previous splits are dropped once per sweep, so the width
-                // check counts the active ones.
-                let active_nodes = self.mdd.number_active_nodes_in_layer(layer);
-                let selected = if active_nodes == max_width {
-                    None
-                } else {
-                    select_heuristic.select_node(self, layer)
-                };
-                if let Some(node) = selected {
-                    any_split = true;
-                    let new_nodes = self.split_node(node);
-                    for &new_node in &new_nodes {
-                        self.mdd[new_node].set_property_flag();
-                    }
-                    let deepest_touched = self.update_top_down(layer);
-                    for &new_node in &new_nodes {
-                        self.mdd[new_node].set_property_flag();
-                    }
-                    self.update_bottom_up(deepest_touched);
-                    if self.lost_root_or_sink() {
-                        self.unsat();
-                        return;
-                    }
-                    // Merge equivalent nodes
-                    let merged = self.collapse(layer);
-                    self.repair_after_merges(&merged);
-                    // Reduce the size to the max_width, if needed
-                    let merged = self.merge_layer(layer, max_width);
-                    merged_lossily |= !merged.is_empty();
-                    self.repair_after_merges(&merged);
-                    if self.lost_root_or_sink() {
-                        self.unsat();
-                        return;
-                    }
-                    // The split pushed one copy per parent into every property table of the
-                    // layer; compact the layer now and give that memory back.
-                    self.compact_around(layer);
-                }
-                // The next layers read the flags of this one (and so does the merge heuristic).
-                self.update_exactness(layer);
-            }
-            self.update_exactness(self.mdd.nodes.len() - 1);
-            // The split layers were compacted as they went; what filtering and merging left
-            // elsewhere is collected here once it is a sizeable part of the diagram.
-            self.clean();
-            let cycled = any_split && !seen_fingerprints.insert(self.fingerprint());
-            if !any_split || cycled {
-                // Nothing more to split, or going in circles: tighten what the updates left
-                // coarse. Finer properties can allow more splits, so go on if that changed the
-                // diagram or only its properties (the fingerprint hashes both: settling can make a
-                // node splittable without removing anything). Not after a lossy merge, which keeps
-                // the diagram moving without settling, nor if it was going in circles or the
-                // result was seen before.
-                self.settle();
-                if self.mdd.nodes.is_empty() {
-                    return;
-                }
-                if cycled || merged_lossily || !seen_fingerprints.insert(self.fingerprint()) {
-                    break;
-                }
+        for _ in 0..max_iterations {
+            let Some(sweep) = self.sweep(max_width) else {
+                return; // Unsatisfiable: the diagram has been cleared.
+            };
+            merged_lossily |= sweep.merged_lossily;
+            match self.after_sweep(sweep.split, merged_lossily, &mut seen_fingerprints) {
+                AfterSweep::Continue => {}
+                AfterSweep::Stop => break,
+                AfterSweep::Unsat => return,
             }
         }
         // Handover: the readers of a finished diagram walk its listed nodes and edges.
         self.force_clean();
         #[cfg(debug_assertions)]
         self.check_invariants();
+    }
+
+    /// One pass of `refine` over the layers between the root and the sink, from the top: in each
+    /// layer that is not full, splits one node, propagates, merges back to `max_width` and
+    /// compacts (see [`Compiler::refine_layer`]); then updates the relaxed flags of the layer,
+    /// which the next layers read. Returns what the pass did, or `None` if the diagram turned out
+    /// to be unsatisfiable (it is then cleared).
+    fn sweep(&mut self, max_width: usize) -> Option<Sweep> {
+        let mut sweep = Sweep {
+            split: false,
+            merged_lossily: false,
+        };
+        let select_heuristic = self.select_heuristic;
+        for layer in 1..self.mdd.nodes.len() - 1 {
+            // Inactive nodes of previous splits are dropped once per sweep, so the width check
+            // counts the active ones.
+            if self.mdd.number_active_nodes_in_layer(layer) != max_width
+                && let Some(node) = select_heuristic.select_node(self, layer)
+            {
+                sweep.split = true;
+                sweep.merged_lossily |= self.refine_layer(node, max_width)?;
+            }
+            self.update_exactness(layer);
+        }
+        self.update_exactness(self.mdd.nodes.len() - 1);
+        // The split layers were compacted as they went; what filtering and merging left
+        // elsewhere is collected here once it is a sizeable part of the diagram.
+        self.clean();
+        Some(sweep)
+    }
+
+    /// Splits `node`, propagates the change, collapses its layer and merges it back to at most
+    /// `max_width` nodes, then compacts the layer. Returns whether a lossy merge was needed, or
+    /// `None` if the diagram turned out to be unsatisfiable (it is then cleared).
+    fn refine_layer(&mut self, node: NodeIndex, max_width: usize) -> Option<bool> {
+        let layer = node.0;
+        let new_nodes = self.split_node(node);
+        for &new_node in &new_nodes {
+            self.mdd[new_node].set_property_flag();
+        }
+        let deepest_touched = self.update_top_down(layer);
+        for &new_node in &new_nodes {
+            self.mdd[new_node].set_property_flag();
+        }
+        self.update_bottom_up(deepest_touched);
+        if self.lost_root_or_sink() {
+            self.unsat();
+            return None;
+        }
+        // Merge the equivalent nodes, then the others down to the width.
+        let merged = self.collapse(layer);
+        self.repair_after_merges(&merged);
+        let merged = self.merge_layer(layer, max_width);
+        let merged_lossily = !merged.is_empty();
+        self.repair_after_merges(&merged);
+        if self.lost_root_or_sink() {
+            self.unsat();
+            return None;
+        }
+        // The split pushed one row per new node into every property table of the layer: compact
+        // the layer now and give that memory back.
+        self.compact_around(layer);
+        Some(merged_lossily)
+    }
+
+    /// Decides whether `refine` goes on after a sweep that split something (`split`), given
+    /// whether a lossy merge happened during this call and the fingerprints seen so far.
+    ///
+    /// While nodes are split and the diagram is new, it goes on. When nothing more is split, or
+    /// the diagram comes back to one seen before (going in circles), it settles: settling tightens
+    /// what the incremental updates left coarse, and finer properties can allow more splits. So
+    /// it goes on if settling gave a new diagram, which the fingerprint detects even when only
+    /// properties changed, unless it was going in circles or a lossy merge happened (the diagram
+    /// then keeps moving without settling).
+    fn after_sweep(
+        &mut self,
+        split: bool,
+        merged_lossily: bool,
+        seen_fingerprints: &mut HashSet<u64>,
+    ) -> AfterSweep {
+        let cycled = split && !seen_fingerprints.insert(self.fingerprint());
+        if split && !cycled {
+            return AfterSweep::Continue;
+        }
+        self.settle();
+        if self.mdd.is_unsat() {
+            return AfterSweep::Unsat;
+        }
+        if cycled || merged_lossily || !seen_fingerprints.insert(self.fingerprint()) {
+            AfterSweep::Stop
+        } else {
+            AfterSweep::Continue
+        }
     }
 
     /// Recomputes every property from the paths the diagram holds now, removes the edges they
@@ -4143,7 +4254,10 @@ pub mod test_mdd {
             &[constraint],
         );
         let position = ConstraintIndex(0);
-        assert_eq!(compiler.live, vec![vec![], vec![position], vec![]]);
+        let live: Vec<_> = (0..3)
+            .map(|layer| compiler.live_constraints(layer))
+            .collect();
+        assert_eq!(live, vec![vec![], vec![position], vec![]]);
         assert_eq!(
             compiler.full_pass,
             vec![vec![position], vec![position], vec![]]
