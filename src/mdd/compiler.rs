@@ -376,6 +376,32 @@ struct Group<C: Propagator> {
     scratch: Vec<C::Property>,
     /// A second spare row, for comparing the properties two parent edges bring.
     split_scratch: Vec<C::Property>,
+    /// The distinct parents (or children) of the node being folded, by position: the absorbing
+    /// members read each one once (see `Group::fold_parents`). Reused from fold to fold.
+    neighbours: Vec<u32>,
+}
+
+/// Writes into `out`, sorted and without repetition, the positions of the nodes at the other
+/// end of the active parent edges of `node` (`parents`), or of its active child edges.
+fn distinct_neighbours(mdd: &Mdd, node: NodeIndex, parents: bool, out: &mut Vec<u32>) {
+    out.clear();
+    if parents {
+        for i in 0..mdd[node].number_listed_parents() {
+            let edge = mdd[node].parent_edge_at(i);
+            if mdd[edge].is_active() {
+                out.push(mdd[edge].from().1 as u32);
+            }
+        }
+    } else {
+        for i in 0..mdd[node].number_listed_children() {
+            let edge = mdd[node].child_edge_at(i);
+            if mdd[edge].is_active() {
+                out.push(mdd[edge].to().1 as u32);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
 }
 
 impl<C: Propagator> Group<C> {
@@ -543,6 +569,7 @@ impl<C: Propagator> Group<C> {
             top_down_filters,
             bottom_up_filters,
             split_scratch: scratch.clone(),
+            neighbours: Vec::new(),
             scratch,
             propagators,
         }
@@ -578,8 +605,11 @@ impl<C: Propagator> Group<C> {
 
     /// Recomputes the top-down properties of the live members of `target`'s layer from its active
     /// parent edges, and returns whether any of them changed. The members in the scope of the
-    /// parents' layer fold each edge with [`Propagator::update`], the others absorb the parents'
-    /// properties; with a single parent, these are copied.
+    /// parents' layer fold each edge with [`Propagator::update`]. The others absorb the
+    /// properties of the parents, once per distinct parent: they do not read the edge's value,
+    /// and absorbing is a join (law 7 of [`constraints`](crate::constraints)), so the edges that
+    /// come from the same parent add nothing after the first. With a single parent edge, these
+    /// are copied.
     fn fold_parents(&mut self, mdd: &Mdd, target: NodeIndex) -> bool {
         let NodeIndex(layer, index) = target;
         let width = self.width(layer);
@@ -597,6 +627,7 @@ impl<C: Propagator> Group<C> {
             domain_size,
             top_down_folded,
             top_down_absorbed,
+            neighbours,
             ..
         } = self;
         let folded = &top_down_folded[layer];
@@ -650,7 +681,12 @@ impl<C: Propagator> Group<C> {
                 let symbol = symbols[fold.scope as usize * domain + value];
                 propagators[member].update(&mut scratch[fold.column as usize], from, symbol);
             }
-            if !copy {
+        }
+        if !copy && !absorbed.is_empty() {
+            distinct_neighbours(mdd, target, true, neighbours);
+            for &source in neighbours.iter() {
+                let source = source as usize;
+                let parent = &parents[source * parent_width..(source + 1) * parent_width];
                 for fold in absorbed {
                     propagators[fold.member as usize].absorb(
                         &mut scratch[fold.column as usize],
@@ -676,8 +712,8 @@ impl<C: Propagator> Group<C> {
 
     /// Recomputes the bottom-up properties of the live members of `target`'s layer from its active
     /// child edges, and returns whether any of them changed. The members in the scope of the layer
-    /// fold each edge with [`Propagator::update_backward`], the others absorb the children's
-    /// properties.
+    /// fold each edge with [`Propagator::update_backward`], the others absorb the properties of
+    /// the children, once per distinct child (see [`Group::fold_parents`]).
     fn fold_children(&mut self, mdd: &Mdd, target: NodeIndex) -> bool {
         let NodeIndex(layer, index) = target;
         let width = self.width(layer);
@@ -694,6 +730,7 @@ impl<C: Propagator> Group<C> {
             domain_size,
             bottom_up_folded,
             bottom_up_absorbed,
+            neighbours,
             ..
         } = self;
         let folded = &bottom_up_folded[layer];
@@ -728,11 +765,18 @@ impl<C: Propagator> Group<C> {
                     symbol,
                 );
             }
-            for fold in absorbed {
-                propagators[fold.member as usize].absorb_backward(
-                    &mut scratch[fold.column as usize],
-                    &child[fold.source as usize],
-                );
+        }
+        if !absorbed.is_empty() {
+            distinct_neighbours(mdd, target, false, neighbours);
+            for &child in neighbours.iter() {
+                let child = child as usize;
+                let child = &children[child * child_width..(child + 1) * child_width];
+                for fold in absorbed {
+                    propagators[fold.member as usize].absorb_backward(
+                        &mut scratch[fold.column as usize],
+                        &child[fold.source as usize],
+                    );
+                }
             }
         }
         let mut changed = false;

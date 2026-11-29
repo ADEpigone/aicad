@@ -106,6 +106,11 @@
 //!    the root, answer true to [`is_single_state`](Propagator::is_single_state). Merging
 //!    two paths in different states gives a property that answers false, unless the constraint
 //!    has nothing left to decide (see each module).
+//! 7. **Absorbing is a join.** [`absorb`](Propagator::absorb) and
+//!    [`absorb_backward`](Propagator::absorb_backward) are idempotent and commutative in the
+//!    property absorbed: absorbing the same neighbour twice, or two neighbours in either order,
+//!    gives the same property. The compiler relies on it to absorb each neighbour of a node once,
+//!    however many edges lead to it.
 //!
 //! A merged node can remove an edge that one of the nodes it replaces keeps, when that node holds
 //! no solution at all: soundness is about solutions, not about every path. The tests also check
@@ -1287,6 +1292,47 @@ mod test_contract {
                         *a,
                         "{name}: the identity is not neutral on the left"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn absorbing_is_a_join() {
+        let mut rng = Lcg(7);
+        for instance in instances() {
+            let c = instance.constraint.as_ref();
+            let name = instance.name;
+            for (pools, backward) in [
+                (top_down_pool(&instance, &mut rng), false),
+                (bottom_up_pool(&instance, &mut rng), true),
+            ] {
+                for pool in pools {
+                    for _ in 0..200 {
+                        let a = &pool[rng.below(pool.len())];
+                        let b = &pool[rng.below(pool.len())];
+                        let d = &pool[rng.below(pool.len())];
+                        // Absorbing is the fold of an edge out of the scope: the value is unused.
+                        let absorb = |x: &AnyProperty, y: &AnyProperty| {
+                            let mut x = x.clone();
+                            if backward {
+                                x.update_backward(c, y, 0, false);
+                            } else {
+                                x.update(c, y, 0, false);
+                            }
+                            x
+                        };
+                        assert_eq!(
+                            absorb(&absorb(a, b), b),
+                            absorb(a, b),
+                            "{name}: not idempotent"
+                        );
+                        assert_eq!(
+                            absorb(&absorb(a, b), d),
+                            absorb(&absorb(a, d), b),
+                            "{name}: not commutative"
+                        );
+                    }
                 }
             }
         }

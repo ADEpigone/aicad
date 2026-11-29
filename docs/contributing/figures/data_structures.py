@@ -680,7 +680,7 @@ def figure_fold():
            fill="focus")
     # Arrows.
     s.line(ne[3] + 55, 98, 658, 98, stroke="td", width=1.3, arrow=True)
-    s.text(450, 88, "absorb × 3 (Fold of NotEquals)", size=10, fill="td")
+    s.text(450, 88, "absorb × 1: one distinct parent (Fold of NotEquals)", size=10, fill="td")
     s.curve(91, 190, 658, 162, bend=-30, stroke="const", width=1.3)
     s.text(450, 158, "update × 3 (Fold of AllDifferent)", size=10, fill="const")
     s.curve(695, 86, ne2[1] + 30, 85, bend=-26, stroke="focus", width=1.2, dash=True)
@@ -712,7 +712,7 @@ def figure_fold():
         "2. For each active parent edge, with parent = its row in top_down[l - 1]:",
         "   folded:   update(scratch[column], source == NONE ? entry[member] : "
         "parent[source], symbols[l - 1][scope · domain + value])",
-        "   absorbed: absorb(scratch[column], parent[source])",
+        "   then for each distinct parent:  absorbed: absorb(scratch[column], parent[source])",
         "3. changed |= scratch[column] != row[column]; then swap them. The caller filters the "
         "node's edges and flags its children only if something changed.",
         "With a single active parent and ABSORB_COPIES, the absorbed columns are copied from "

@@ -151,7 +151,9 @@ pub trait Propagator: Constraint + sealed::Sealed {
     /// Absorbs into `property` one edge outside the scope above the node, whose parent holds the
     /// top-down property `parent`: the edge adds nothing, so the parent's paths are absorbed as
     /// they are. Defaults to [`merge`](Propagator::merge); a property with parts that only the
-    /// bottom-up direction folds leaves them alone here.
+    /// bottom-up direction folds leaves them alone here. Must be idempotent and commutative in
+    /// `parent` (law 7 of [`constraints`](crate::constraints)): the compiler absorbs each parent
+    /// once, however many edges come from it.
     fn absorb(&self, property: &mut Self::Property, parent: &Self::Property) {
         self.merge(property, parent);
     }

@@ -320,6 +320,7 @@ moves rows with the same remap as the nodes.
 | `bottom_up_folded`, `bottom_up_absorbed: Vec<Vec<Fold>>` | layer | how to fold the children |
 | `top_down_filters`, `bottom_up_filters: Vec<Vec<Filter>>` | layer | how to filter the edges, see [](#ds-filtering) |
 | `scratch`, `split_scratch: Vec<C::Property>` | group | spare rows, as wide as the widest layer |
+| `neighbours: Vec<u32>` | group | the distinct parents or children of the node being folded, see [](#ds-folding) |
 
 Some state lives on the `Compiler`, outside the groups:
 
@@ -389,6 +390,14 @@ then filters the node's edges and flags its children. If nothing changed, propag
 there. When the node has a single active parent edge and `C::ABSORB_COPIES` holds, the absorbed
 columns are copied from the parent instead of folded. That is the case for every kind except
 `Disjunctive`, whose absorb is not its merge.
+
+The folded members need every edge, since each brings its own symbol. The absorbed members do
+not read the edge: they absorb each distinct parent once, whatever the number of edges from it.
+The positions of the parents are collected, sorted and deduplicated in a buffer the group
+reuses. This is exact because absorbing is a join (law 7 in `constraints`): absorbing the same
+property twice changes nothing, and the order does not matter. On gcol a node has about five
+edges per distinct neighbour, and the absorbed members are most of the live ones, so this
+divides most of the folding work by five.
 
 (ds-filtering)=
 ## Filtering
