@@ -28,10 +28,9 @@ use super::*;
 /// A decision node of the MDD.
 #[derive(Clone)]
 pub struct Node {
-    /// Layer containing the node.
+    /// Layer containing the node. Its position in the layer is not stored: compactions move
+    /// nodes, and the `NodeIndex` that names a node is the only record of where it is.
     layer: usize,
-    /// Position of the node in its layer.
-    index_in_layer: usize,
     /// Edges entering the node.
     parents_edges: Vec<EdgeIndex>,
     /// Edges leaving the node.
@@ -52,11 +51,10 @@ pub struct Node {
 }
 
 impl Node {
-    /// Creates an active node without edges at position `index_in_layer` of `layer`.
-    pub fn new(layer: usize, index_in_layer: usize, relaxed: bool) -> Self {
+    /// Creates an active node of `layer` without edges.
+    pub(crate) fn new(layer: usize, relaxed: bool) -> Self {
         Self {
             layer,
-            index_in_layer,
             parents_edges: vec![],
             children_edges: vec![],
             active: true,
@@ -65,16 +63,6 @@ impl Node {
             relaxed,
             property_flag: false,
         }
-    }
-
-    /// Layer containing the node.
-    pub fn layer(&self) -> usize {
-        self.layer
-    }
-
-    /// Position of the node in its layer.
-    pub fn index_in_layer(&self) -> usize {
-        self.index_in_layer
     }
 
     /// Number of active child edges.
@@ -238,7 +226,7 @@ mod tests {
     }
 
     fn node_with(parents: &[EdgeIndex], children: &[EdgeIndex]) -> Node {
-        let mut node = Node::new(1, 0, false);
+        let mut node = Node::new(1, false);
         parents.iter().for_each(|&p| node.add_parent_edge(p));
         children.iter().for_each(|&c| node.add_child_edge(c));
         node
@@ -246,16 +234,23 @@ mod tests {
 
     #[test]
     fn a_new_node_is_active_exact_unflagged_and_has_no_edges() {
-        let node = Node::new(3, 7, false);
-        assert_eq!((node.layer(), node.index_in_layer()), (3, 7));
+        let node = Node::new(3, false);
+        assert_eq!(node.layer, 3);
         assert!(node.is_active() && !node.is_relaxed() && !node.is_property_flag());
         assert_eq!((node.number_parents(), node.number_children()), (0, 0));
-        assert!(Node::new(0, 0, true).is_relaxed());
+        assert!(Node::new(0, true).is_relaxed());
+    }
+
+    #[test]
+    fn a_node_is_72_bytes() {
+        // Stored once per node, sometimes millions of times: the documentation of the data
+        // structures states this size.
+        assert_eq!(std::mem::size_of::<Node>(), 72);
     }
 
     #[test]
     fn flags_toggle_independently() {
-        let mut node = Node::new(1, 0, false);
+        let mut node = Node::new(1, false);
         node.set_property_flag();
         assert!(node.is_property_flag() && node.is_active() && !node.is_relaxed());
         node.unset_property_flag();

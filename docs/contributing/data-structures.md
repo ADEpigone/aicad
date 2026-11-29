@@ -112,9 +112,9 @@ Walking down the diagram therefore alternates between the two vectors:
 node → children_edges[i] → edge → to → node → ...
 ```
 
-| `Node` (80 bytes) | |
+| `Node` (72 bytes) | |
 |---|---|
-| `layer`, `index_in_layer` | where the node is |
+| `layer` | the layer of the node; its position is not stored, since compactions move nodes |
 | `parents_edges: Vec<EdgeIndex>` | edges entering the node, unordered, may list inactive ones |
 | `children_edges: Vec<EdgeIndex>` | edges leaving the node, same |
 | `active_parents`, `active_children: u32` | how many listed edges are active |
@@ -136,6 +136,10 @@ The code that reads a finished diagram relies on these invariants:
 - An unsatisfiable diagram has no layer at all, so `is_unsat()` is `number_layers() == 0`.
 - Once the compiler hands a diagram over (end of `Compiler::new` and of `refine`), every listed
   node and edge is active.
+
+In debug builds, `Compiler::check_invariants` verifies these properties, and the consistency of
+the lists, counts, property rows and row hashes, each time `Compiler::new` or `refine` returns. It
+reads the whole diagram, so release builds skip it.
 
 The layout has a cost: Figure 3 shows that the edges of one node are not contiguous. Node (1,0)
 owns `edges[1][0]` and `edges[1][4]`. Splits and merges append and redirect edges, and keeping
@@ -508,7 +512,7 @@ readers walk the lists without checking `is_active`. The readers are:
 
 `MddArena` keeps one `Arc<Mdd>` per constraint shape, compiled on synthetic variables. A
 `CompiledConstraint` pairs it with the real order. None of them needs the properties. A diagram
-handed out by `into_mdd` costs only its nodes and edges (80 and 48 bytes, plus the edge lists).
+handed out by `into_mdd` costs only its nodes and edges (72 and 48 bytes, plus the edge lists).
 
 (ds-the-choices-in-one-table)=
 ## The choices, in one table

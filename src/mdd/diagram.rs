@@ -413,8 +413,8 @@ mod tests {
 
     /// A diagram of one variable with two values, with `roots` nodes in the first layer.
     fn structure_with_roots(roots: usize) -> Mdd {
-        let mut nodes: Vec<Vec<Node>> = vec![(0..roots).map(|i| Node::new(0, i, false)).collect()];
-        nodes.push(vec![Node::new(1, 0, true)]);
+        let mut nodes: Vec<Vec<Node>> = vec![(0..roots).map(|_| Node::new(0, false)).collect()];
+        nodes.push(vec![Node::new(1, true)]);
         Mdd::from_parts(nodes, vec![vec![]])
     }
 
@@ -435,7 +435,7 @@ mod tests {
     #[should_panic(expected = "the sink layer must have exactly one node")]
     fn two_sinks_fail_the_check() {
         let mut structure = structure_with_roots(1);
-        structure.nodes[1].push(Node::new(1, 1, true));
+        structure.nodes[1].push(Node::new(1, true));
         structure.debug_assert_root_and_sink();
     }
 
@@ -445,7 +445,7 @@ mod tests {
     /// where `Z`, `W` are the nodes of layer 1 and `C`, `E` those of layer 2. The sink lists `C`
     /// first.
     fn fork(relaxed: [[bool; 2]; 2]) -> Mdd {
-        let node = |layer: usize, index: usize, relaxed: bool| Node::new(layer, index, relaxed);
+        let node = |layer: usize, _index: usize, relaxed: bool| Node::new(layer, relaxed);
         let mut nodes = vec![
             vec![node(0, 0, false)],
             vec![node(1, 0, relaxed[0][0]), node(1, 1, relaxed[0][1])],
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn a_diagram_without_variables_has_the_empty_path() {
-        let structure = Mdd::from_parts(vec![vec![Node::new(0, 0, false)]], vec![]);
+        let structure = Mdd::from_parts(vec![vec![Node::new(0, false)]], vec![]);
         assert_eq!(structure.exact_path(), Some(vec![]));
     }
 }

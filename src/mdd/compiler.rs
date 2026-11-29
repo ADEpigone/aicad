@@ -418,6 +418,12 @@ impl<C: Propagator> Group<C> {
         layer_values: &[Vec<isize>],
         number_layers: usize,
     ) -> Self {
+        // Members, columns and positions are stored as `u32`, with `NONE` for "not stored".
+        assert!(
+            propagators.len() < NONE as usize,
+            "{} constraints of one kind: more than the compiler can index",
+            propagators.len()
+        );
         let sink = number_layers;
         let entry = propagators
             .iter()
@@ -1035,6 +1041,18 @@ impl<C: Propagator> Group<C> {
         }
     }
 
+    /// Panics unless both vectors of `layer` hold one row per node of the layer, `nodes` of them.
+    /// See [`Compiler::check_invariants`].
+    fn check_rows(&self, layer: usize, nodes: usize) {
+        let expected = nodes * self.width(layer);
+        assert_eq!(
+            (self.top_down[layer].len(), self.bottom_up[layer].len()),
+            (expected, expected),
+            "layer {layer}: the property rows are not one per node ({nodes} nodes of width {})",
+            self.width(layer)
+        );
+    }
+
     /// Releases the spare capacity of the two vectors of `layer`, with `release` (whose second
     /// argument is the size of a row).
     fn release_layer(&mut self, layer: usize, release: fn(&mut Vec<C::Property>, usize)) {
@@ -1356,6 +1374,16 @@ pub(crate) fn enforce_precedence_order(
 
 impl Compiler {
     /// Creates the diagram of `constraints` (indices into `problem`) and propagates them once.
+    ///
+    /// # Panics
+    ///
+    /// - If a constraint is of a kind the compiler does not know (see `for_each_kind!`), which
+    ///   cannot happen for the constraints of this crate.
+    /// - If two constraints ask for contradictory sequences of their variables (two `Regular`
+    ///   over the same variables in different orders, say): no branching order satisfies both.
+    /// - If the heuristic is invalid for `problem`: a `Custom` order that is not a permutation of
+    ///   the variables in the scope of `constraints`, or `MostLikely` probabilities that are not a
+    ///   distribution over each domain.
     pub fn new(
         problem: Arc<Problem>,
         heuristic: CompilationHeuristic,
@@ -1457,8 +1485,149 @@ impl Compiler {
         for layer in 0..compiler.mdd.number_layers() {
             compiler.update_exactness(layer);
         }
-        compiler.mdd.debug_assert_root_and_sink();
+        #[cfg(debug_assertions)]
+        compiler.check_invariants();
         compiler
+    }
+
+    /// Panics, with what is wrong, unless the diagram and the compiler's tables are consistent.
+    /// It reads everything, so it runs only in debug builds, where `Compiler::new` and
+    /// [`Compiler::refine`] call it before they return. Decision-diagram packages ship such a
+    /// checker for the same reason (CUDD's `Cudd_DebugCheck`): an inconsistency caught where it
+    /// appears is much cheaper to fix than the wrong diagram it leads to later.
+    ///
+    /// It checks a diagram as it is handed over, compacted: every node and edge listed is active,
+    /// so the checks below are exact.
+    ///
+    /// - The root and the sink are alone in their layers, and every other node has a parent and
+    ///   a child: every node is on a path from the root to the sink.
+    /// - Each edge goes from a node of its layer to a node of the next one, and is listed once by
+    ///   each of its endpoints; each listed edge names its node as an endpoint.
+    /// - The active counts of the nodes and of the diagram match what is listed.
+    /// - Each group holds one row of properties per node, and `row_hashes` one hash per node,
+    ///   right if it is known.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn check_invariants(&self) {
+        let mdd = &self.mdd;
+        if mdd.is_unsat() {
+            assert!(
+                mdd.edges.is_empty() && self.row_hashes.is_empty(),
+                "unsat but not cleared"
+            );
+            return;
+        }
+        let last = mdd.nodes.len() - 1;
+        assert_eq!(
+            mdd.edges.len(),
+            last,
+            "one layer of edges between two layers of nodes"
+        );
+        assert_eq!(
+            (mdd.nodes[0].len(), mdd.nodes[last].len()),
+            (1, 1),
+            "root or sink not alone"
+        );
+        let mut nodes = 0;
+        for layer in 0..=last {
+            for position in 0..mdd.nodes[layer].len() {
+                let id = NodeIndex(layer, position);
+                let node = &mdd[id];
+                assert!(node.is_active(), "{id:?} is listed but inactive");
+                assert_eq!(
+                    node.number_parents(),
+                    node.number_listed_parents(),
+                    "{id:?}: parent count"
+                );
+                assert_eq!(
+                    node.number_children(),
+                    node.number_listed_children(),
+                    "{id:?}: child count"
+                );
+                assert!(
+                    layer == 0 || node.number_parents() > 0,
+                    "{id:?} has no parent"
+                );
+                assert!(
+                    layer == last || node.number_children() > 0,
+                    "{id:?} has no child"
+                );
+                for edge in node.iter_parents() {
+                    assert_eq!(
+                        mdd[edge].to(),
+                        id,
+                        "{id:?} lists the parent edge {edge:?}, which does not enter it"
+                    );
+                }
+                for edge in node.iter_children() {
+                    assert_eq!(
+                        mdd[edge].from(),
+                        id,
+                        "{id:?} lists the child edge {edge:?}, which does not leave it"
+                    );
+                }
+                nodes += 1;
+            }
+        }
+        let mut edges = 0;
+        for layer in 0..last {
+            for position in 0..mdd.edges[layer].len() {
+                let id = EdgeIndex(layer, position);
+                let edge = &mdd[id];
+                assert!(edge.is_active(), "{id:?} is listed but inactive");
+                let (from, to) = (edge.from(), edge.to());
+                assert_eq!(
+                    (from.0, to.0),
+                    (layer, layer + 1),
+                    "{id:?} does not join layer {layer} to the next"
+                );
+                let listed =
+                    |list: &mut dyn Iterator<Item = EdgeIndex>| list.filter(|&e| e == id).count();
+                assert_eq!(
+                    listed(&mut mdd[from].iter_children()),
+                    1,
+                    "{id:?} is not listed once by its source"
+                );
+                assert_eq!(
+                    listed(&mut mdd[to].iter_parents()),
+                    1,
+                    "{id:?} is not listed once by its target"
+                );
+                edges += 1;
+            }
+        }
+        assert_eq!(
+            (mdd.active_nodes, mdd.stale_nodes),
+            (nodes, 0),
+            "node counters"
+        );
+        assert_eq!(
+            (mdd.active_edges, mdd.stale_edges),
+            (edges, 0),
+            "edge counters"
+        );
+        assert_eq!(
+            self.row_hashes.len(),
+            mdd.nodes.len(),
+            "row hashes: one vector per layer"
+        );
+        for layer in 0..=last {
+            let width = mdd.nodes[layer].len();
+            for kind in &self.groups {
+                group!(kind, |group| group.check_rows(layer, width));
+            }
+            assert_eq!(
+                self.row_hashes[layer].len(),
+                width,
+                "layer {layer}: one row hash per node"
+            );
+            for position in 0..width {
+                let hash = self.row_hashes[layer][position];
+                assert!(
+                    hash == UNKNOWN_HASH || hash == self.row_hash(layer, position),
+                    "stale row hash at node ({layer}, {position})"
+                );
+            }
+        }
     }
 
     /// The first and last layer of the scope of each constraint (`None` for an empty scope, which
@@ -1529,9 +1698,8 @@ impl Compiler {
     /// constraints, except those of the root (top-down) and of the sink (bottom-up), which start
     /// at the empty property: the empty path.
     fn add_node(&mut self, layer: usize) -> NodeIndex {
-        let index_in_layer = self.mdd.nodes[layer].len();
-        let node = Node::new(layer, index_in_layer, false);
-        let index = NodeIndex(layer, index_in_layer);
+        let index = NodeIndex(layer, self.mdd.nodes[layer].len());
+        let node = Node::new(layer, false);
         self.mdd.nodes[layer].push(node);
         self.row_hashes[layer].push(UNKNOWN_HASH);
         self.mdd.active_nodes += 1;
@@ -1572,11 +1740,16 @@ impl Compiler {
     ///
     /// # Panics
     ///
-    /// If `max_iterations` is 0, which would make the call do nothing: do not call it instead.
+    /// - If `max_iterations` is 0, which would make the call do nothing: do not call it instead.
+    /// - If `max_width` is 0: a layer cannot be merged down to no node.
     pub fn refine(&mut self, max_width: usize, max_iterations: usize) {
         assert!(
             max_iterations >= 1,
             "max_iterations must be at least 1: with 0 passes `refine` would do nothing"
+        );
+        assert!(
+            max_width >= 1,
+            "max_width must be at least 1: a layer cannot have no node"
         );
         if self.mdd.is_unsat() {
             return;
@@ -1665,15 +1838,19 @@ impl Compiler {
         }
         // Handover: the readers of a finished diagram walk its listed nodes and edges.
         self.force_clean();
+        #[cfg(debug_assertions)]
+        self.check_invariants();
     }
 
-    /// Recompute every properties based on the actual paths encoded in the MDD and tightens it.
-    /// Much of the updates are doing the refine, but some operations don't lead to incremental
-    /// property update (e.g., edge removal) because then it would be too costly and the fix-point
-    /// handle many of these cases by iterating over the diagram anyway.
-    /// Hence, some properties may be more relaxed than possible, leading to sub-optimal
-    /// propagation and the MDD could still be tighten.
-    /// If the MDD becomes UNSAT, clears it.
+    /// Recomputes every property from the paths the diagram holds now, removes the edges they
+    /// invalidate, until no more is removed, and collapses the nodes that became alike. If the
+    /// diagram turns out to be unsatisfiable, clears it.
+    ///
+    /// The incremental updates of `refine` do not follow every change: an edge removed above a
+    /// node, for instance, does not make the properties below it recomputed, so they can stay
+    /// coarser than the paths they summarise (never finer, which would lose solutions). The
+    /// diagram is then still a valid relaxation, but a looser one than its properties allow:
+    /// settling makes them exact again.
     ///
     /// It may tighten properties without removing a node or an edge, and tighter properties can
     /// make a node splittable again; so `refine` does not judge by the size of the diagram whether
@@ -3873,6 +4050,50 @@ pub mod test_mdd {
                 .flat_map(|layer| mdd.nodes_in_layer(layer))
                 .all(|node| !mdd[node].is_relaxed())
         );
+    }
+
+    /// A diagram of two `NotEquals`, refined: several nodes per layer.
+    fn small_compiler() -> Compiler {
+        use crate::constraints::not_equals;
+        let mut problem = Problem::default();
+        let x = problem.add_variables(3, vec![0, 1, 2]);
+        not_equals(&mut problem, x[0], x[1]);
+        not_equals(&mut problem, x[1], x[2]);
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        let mut compiler = Compiler::new(
+            Arc::new(problem),
+            CompilationHeuristic::default(),
+            &constraints,
+        );
+        compiler.refine(usize::MAX, usize::MAX);
+        compiler
+    }
+
+    #[test]
+    fn the_invariants_hold_after_refining() {
+        small_compiler().check_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "node counters")]
+    fn the_invariant_check_notices_a_wrong_count() {
+        let mut compiler = small_compiler();
+        compiler.mdd.active_nodes += 1;
+        compiler.check_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "stale row hash")]
+    fn the_invariant_check_notices_a_stale_row_hash() {
+        let mut compiler = small_compiler();
+        compiler.row_hashes[1][0] = 12345;
+        compiler.check_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "max_width must be at least 1")]
+    fn refining_to_a_width_of_zero_is_refused() {
+        small_compiler().refine(0, 1);
     }
 
     #[test]

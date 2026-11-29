@@ -467,7 +467,7 @@ mod tests {
     /// diagrams that the compiler never produces.
     fn chain(layers: usize, values: usize) -> Mdd {
         let nodes = (0..=layers)
-            .map(|layer| vec![Node::new(layer, 0, false)])
+            .map(|layer| vec![Node::new(layer, false)])
             .collect();
         let mut diagram = Mdd::from_parts(nodes, vec![Vec::new(); layers]);
         for layer in 0..layers {
@@ -493,8 +493,7 @@ mod tests {
 
     /// A second node in `layer`.
     fn add_node(diagram: &mut Mdd, layer: usize) {
-        let index = diagram.nodes[layer].len();
-        diagram.nodes[layer].push(Node::new(layer, index, false));
+        diagram.nodes[layer].push(Node::new(layer, false));
     }
 
     #[test]

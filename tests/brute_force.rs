@@ -40,7 +40,9 @@
 //!
 //! The number of problems per family is 30 by default; set `AICAD_BRUTE_SEEDS` for more, e.g.
 //! `AICAD_BRUTE_SEEDS=500 cargo test --release --test brute_force`. A failure prints the family,
-//! seed and setting, which rebuild the same problem.
+//! seed and setting, which rebuild the same problem. The first failure of a problem is also
+//! shrunk, in the spirit of delta debugging: constraints are removed one at a time as long as the
+//! failure stays, and the report lists those that remain, each needed for the bug to show.
 
 use std::sync::Arc;
 
@@ -51,7 +53,7 @@ use aicad::mdd::Compiler;
 use aicad::mdd::heuristics::{
     CompilationHeuristic, MergeHeuristic, OrderingHeuristic, SelectHeuristic,
 };
-use aicad::modelling::{Problem, VariableIndex};
+use aicad::modelling::{ConstraintIndex, Problem, VariableIndex};
 
 /// Problems per family unless `AICAD_BRUTE_SEEDS` says otherwise.
 const DEFAULT_SEEDS: u64 = 30;
@@ -388,19 +390,14 @@ fn mixed_shapes(rng: Rng) -> Problem {
     b.problem
 }
 
-/// Every solution of `problem`, as full assignments (variables in no scope at their first value).
-fn brute_force(problem: &Problem) -> Vec<Vec<isize>> {
+/// Every solution of the constraints `constraints` of `problem`, as full assignments (the
+/// variables in the scope of none of them stay at their first value).
+fn brute_force(problem: &Problem, constraints: &[ConstraintIndex]) -> Vec<Vec<isize>> {
     let domains: Vec<Vec<isize>> = problem
         .iter_variables()
         .map(|v| problem[v].iter_domain().collect())
         .collect();
-    let mut in_scope = vec![false; domains.len()];
-    for c in problem.iter_constraints() {
-        for v in problem[c].iter_scope() {
-            in_scope[v.0] = true;
-        }
-    }
-    let free: Vec<usize> = (0..domains.len()).filter(|&v| in_scope[v]).collect();
+    let free = scope_of(problem, constraints);
     let mut assignment: Vec<isize> = domains.iter().map(|d| d[0]).collect();
     let mut index = vec![0; free.len()];
     let mut solutions = vec![];
@@ -408,7 +405,10 @@ fn brute_force(problem: &Problem) -> Vec<Vec<isize>> {
         for (k, &v) in free.iter().enumerate() {
             assignment[v] = domains[v][index[k]];
         }
-        if problem.is_solution(&assignment) {
+        if constraints
+            .iter()
+            .all(|&c| problem[c].is_satisfied(&assignment))
+        {
             solutions.push(assignment.clone());
         }
         // Next assignment, as a counter in mixed radix.
@@ -427,111 +427,209 @@ fn brute_force(problem: &Problem) -> Vec<Vec<isize>> {
     }
 }
 
+/// The variables in the scope of some of `constraints`, sorted.
+fn scope_of(problem: &Problem, constraints: &[ConstraintIndex]) -> Vec<usize> {
+    let mut scope: Vec<usize> = constraints
+        .iter()
+        .flat_map(|&c| problem[c].iter_scope().map(|v| v.0))
+        .collect();
+    scope.sort_unstable();
+    scope.dedup();
+    scope
+}
+
+/// One way to compile a problem.
+#[derive(Clone)]
+struct Setting {
+    /// Its name in the reports, e.g. `(custom, similarity, width 2, passes inf)`.
+    name: String,
+    /// `None` for `MinDomMaxLinked`, otherwise a random order of all the variables, of which a
+    /// compilation keeps those in its scope.
+    order: Option<Vec<usize>>,
+    merge: MergeHeuristic,
+    width: usize,
+    passes: usize,
+}
+
+/// What goes wrong when `constraints` of `problem` are compiled with `setting`, checked against
+/// their `solutions` (from [`brute_force`]); empty if nothing does.
+fn failures(
+    problem: &Arc<Problem>,
+    constraints: &[ConstraintIndex],
+    solutions: &[Vec<isize>],
+    setting: &Setting,
+) -> Vec<String> {
+    let scope = scope_of(problem, constraints);
+    let ordering = match &setting.order {
+        None => OrderingHeuristic::MinDomMaxLinked,
+        Some(order) => OrderingHeuristic::Custom(
+            order
+                .iter()
+                .copied()
+                .filter(|v| scope.contains(v))
+                .collect(),
+        ),
+    };
+    let heuristic = CompilationHeuristic {
+        ordering,
+        merge: setting.merge.clone(),
+        selection: SelectHeuristic::Greedy,
+    };
+    let mut compiler = Compiler::new(problem.clone(), heuristic, constraints);
+    compiler.refine(setting.width, setting.passes);
+    let mdd = compiler.mdd();
+    let mut found = vec![];
+    if let Some(missing) = solutions.iter().find(|s| !mdd.accepts(s)) {
+        found.push(format!("loses the solution {missing:?}"));
+    }
+    if setting.width != usize::MAX {
+        let widest = (0..mdd.number_layers())
+            .map(|l| mdd.number_nodes_in_layer(l))
+            .max()
+            .unwrap_or(0);
+        if widest > setting.width {
+            found.push(format!("a layer has {widest} nodes"));
+        }
+    }
+    if setting.width == usize::MAX && setting.passes == usize::MAX {
+        let paths = mdd.count_solutions();
+        if paths != solutions.len().into() {
+            found.push(format!(
+                "exact diagram with {paths} paths for {} solutions",
+                solutions.len()
+            ));
+        }
+        if mdd.is_unsat() != solutions.is_empty() {
+            found.push(format!(
+                "is_unsat() is {} with {} solutions",
+                mdd.is_unsat(),
+                solutions.len()
+            ));
+        }
+    }
+    found
+}
+
+/// The smallest subset of `constraints` that still fails with `setting`, found by removing one
+/// constraint at a time and keeping the removal while the failure stays (the greedy step of
+/// delta debugging). The constraints that remain all take part in the bug.
+fn shrink(
+    problem: &Arc<Problem>,
+    constraints: &[ConstraintIndex],
+    setting: &Setting,
+) -> Vec<ConstraintIndex> {
+    let mut kept = constraints.to_vec();
+    let mut i = 0;
+    while i < kept.len() {
+        let mut without = kept.clone();
+        without.remove(i);
+        if !without.is_empty()
+            && !failures(problem, &without, &brute_force(problem, &without), setting).is_empty()
+        {
+            kept = without;
+        } else {
+            i += 1;
+        }
+    }
+    kept
+}
+
+/// A constraint as the reports show it: its kind and its scope.
+fn describe(problem: &Problem, constraint: ConstraintIndex) -> String {
+    let scope: Vec<usize> = problem[constraint].iter_scope().map(|v| v.0).collect();
+    format!("{} on {scope:?}", problem[constraint].name())
+}
+
+/// The settings of one problem: 2 orderings × 3 merge heuristics × the widths × the passes. The
+/// random parts (the custom order, the probabilities) come from `rng`.
+fn settings(problem: &Problem, rng: &mut Rng) -> Vec<Setting> {
+    let variables: Vec<usize> = (0..problem.number_variables()).collect();
+    let custom = rng.pick(&variables, variables.len());
+    let probabilities: Vec<Vec<f64>> = problem
+        .iter_variables()
+        .map(|v| {
+            // Random weights, normalised: the heuristic wants a distribution per variable.
+            let weights: Vec<f64> = (0..problem[v].domain_size())
+                .map(|_| 1.0 + rng.below(1000) as f64)
+                .collect();
+            let total: f64 = weights.iter().sum();
+            weights.iter().map(|w| w / total).collect()
+        })
+        .collect();
+    let orderings = [("min-dom", None), ("custom", Some(custom))];
+    let merges = [
+        ("similarity", MergeHeuristic::StateSimilarity),
+        ("less-relaxed", MergeHeuristic::LessRelaxed),
+        ("most-likely", MergeHeuristic::MostLikely(probabilities)),
+    ];
+    let show = |n: usize| {
+        if n == usize::MAX {
+            "inf".to_string()
+        } else {
+            n.to_string()
+        }
+    };
+    let mut all = vec![];
+    for (ordering_name, order) in &orderings {
+        for (merge_name, merge) in &merges {
+            for width in WIDTHS {
+                for passes in PASSES {
+                    all.push(Setting {
+                        name: format!(
+                            "({ordering_name}, {merge_name}, width {}, passes {})",
+                            show(width),
+                            show(passes)
+                        ),
+                        order: order.clone(),
+                        merge: merge.clone(),
+                        width,
+                        passes,
+                    });
+                }
+            }
+        }
+    }
+    all
+}
+
 /// Compiles the problems of one family with every setting and panics with the failures, if any.
+/// The first failure of each problem is shrunk to the constraints that take part in it.
 fn check(family: u64, name: &str, build: fn(Rng) -> Problem) {
     let seeds = std::env::var("AICAD_BRUTE_SEEDS")
         .ok()
         .map(|s| s.parse().expect("AICAD_BRUTE_SEEDS must be a number"))
         .unwrap_or(DEFAULT_SEEDS);
-    let mut failures = vec![];
+    let mut reports = vec![];
     let mut configurations = 0;
     for seed in 0..seeds {
         let problem = build(Rng::new(family, seed));
-        let solutions = brute_force(&problem);
         let constraints: Vec<_> = problem.iter_constraints().collect();
         // Settings drawn from their own generator, so that they do not change the problem.
-        let mut rng = Rng::new(family, seed ^ 0xdead_beef);
-        let mut scope: Vec<usize> = constraints
-            .iter()
-            .flat_map(|&c| problem[c].iter_scope().map(|v| v.0))
-            .collect();
-        scope.sort_unstable();
-        scope.dedup();
-        let custom = rng.pick(&scope, scope.len());
-        let probabilities: Vec<Vec<f64>> = problem
-            .iter_variables()
-            .map(|v| {
-                // Random weights, normalised: the heuristic wants a distribution per variable.
-                let weights: Vec<f64> = (0..problem[v].domain_size())
-                    .map(|_| 1.0 + rng.below(1000) as f64)
-                    .collect();
-                let total: f64 = weights.iter().sum();
-                weights.iter().map(|w| w / total).collect()
-            })
-            .collect();
+        let settings = settings(&problem, &mut Rng::new(family, seed ^ 0xdead_beef));
         let problem = Arc::new(problem);
-        let orderings = [
-            ("min-dom", OrderingHeuristic::MinDomMaxLinked),
-            ("custom", OrderingHeuristic::Custom(custom)),
-        ];
-        let merges = [
-            ("similarity", MergeHeuristic::StateSimilarity),
-            ("less-relaxed", MergeHeuristic::LessRelaxed),
-            ("most-likely", MergeHeuristic::MostLikely(probabilities)),
-        ];
-        for (ordering_name, ordering) in &orderings {
-            for (merge_name, merge) in &merges {
-                for width in WIDTHS {
-                    for passes in PASSES {
-                        configurations += 1;
-                        let heuristic = CompilationHeuristic {
-                            ordering: ordering.clone(),
-                            merge: merge.clone(),
-                            selection: SelectHeuristic::Greedy,
-                        };
-                        let mut compiler = Compiler::new(problem.clone(), heuristic, &constraints);
-                        compiler.refine(width, passes);
-                        let mdd = compiler.mdd();
-                        let show = |n: usize| {
-                            if n == usize::MAX {
-                                "inf".to_string()
-                            } else {
-                                n.to_string()
-                            }
-                        };
-                        let setting = format!(
-                            "{name} seed {seed} ({ordering_name}, {merge_name}, width {}, passes {})",
-                            show(width),
-                            show(passes)
-                        );
-                        if let Some(missing) = solutions.iter().find(|s| !mdd.accepts(s)) {
-                            failures.push(format!("{setting}: loses the solution {missing:?}"));
-                        }
-                        if width != usize::MAX {
-                            let widest = (0..mdd.number_layers())
-                                .map(|l| mdd.number_nodes_in_layer(l))
-                                .max()
-                                .unwrap_or(0);
-                            if widest > width {
-                                failures.push(format!("{setting}: a layer has {widest} nodes"));
-                            }
-                        }
-                        if width == usize::MAX && passes == usize::MAX {
-                            let paths = mdd.count_solutions();
-                            if paths != solutions.len().into() {
-                                failures.push(format!(
-                                    "{setting}: exact diagram with {paths} paths for {} solutions",
-                                    solutions.len()
-                                ));
-                            }
-                            if mdd.is_unsat() != solutions.is_empty() {
-                                failures.push(format!(
-                                    "{setting}: is_unsat() is {} with {} solutions",
-                                    mdd.is_unsat(),
-                                    solutions.len()
-                                ));
-                            }
-                        }
-                    }
-                }
+        let solutions = brute_force(&problem, &constraints);
+        let mut shrunk = false;
+        for setting in &settings {
+            configurations += 1;
+            let found = failures(&problem, &constraints, &solutions, setting);
+            if found.is_empty() {
+                continue;
             }
+            let mut report = format!("{name} seed {seed} {}: {}", setting.name, found.join("; "));
+            if !shrunk {
+                shrunk = true;
+                let kept = shrink(&problem, &constraints, setting);
+                let kept: Vec<String> = kept.iter().map(|&c| describe(&problem, c)).collect();
+                report.push_str(&format!("\n    fails with only: {}", kept.join(", ")));
+            }
+            reports.push(report);
         }
     }
     assert!(
-        failures.is_empty(),
+        reports.is_empty(),
         "{} failures in {configurations} configurations of {name}:\n{}",
-        failures.len(),
-        failures[..failures.len().min(SHOWN_FAILURES)].join("\n")
+        reports.len(),
+        reports[..reports.len().min(SHOWN_FAILURES)].join("\n")
     );
 }
 
