@@ -9,15 +9,17 @@
 //! # How it works
 //!
 //! An edge is never removed from its layer while the diagram is being modified: it is only
-//! deactivated, so that no `EdgeIndex` changes under the compiler's feet. `Mdd::clean` finally
+//! deactivated, so that no `EdgeIndex` changes under the compiler's feet. The next compaction (`Compiler::clean`, `Compiler::force_clean`
+//! or `Compiler::compact_around`) finally
 //! drops the inactive edges and renumbers the survivors (see [`Edge::update_node_indices`]).
 //!
 //! # Design notes
 //!
-//! - **A dead edge can still be listed by its parent.** The compiler removes a deactivated edge from
-//!   the child's parent list, but the parent's child list keeps it until `clean`. Code that walks a
-//!   node's children must therefore test [`Edge::is_active`] (reading dead entries made merging
-//!   lose solutions; see `merging_does_not_read_removed_edges` in `mdd.rs`).
+//! - **A dead edge stays listed by both of its endpoints.** Deactivating an edge leaves its entry in
+//!   the parent's child list and in the child's parent list until the next compaction; only the
+//!   endpoints' active counts drop. Code that walks a node's edges must therefore test
+//!   [`Edge::is_active`] (reading dead entries made merging lose solutions; see
+//!   `merging_does_not_read_removed_edges` in `compiler.rs`).
 
 use super::*;
 use crate::modelling::*;
@@ -71,7 +73,7 @@ impl Edge {
         self.assignment
     }
 
-    /// Marks the edge as removed. It stays in its layer until `Mdd::clean`.
+    /// Marks the edge as removed. It stays in its layer until the next compaction.
     pub(crate) fn deactivate(&mut self) {
         self.active = false;
     }
@@ -109,7 +111,7 @@ impl Edge {
     }
 
     /// Renames both endpoints through `node_remap`, the per-layer old-to-new node numbering
-    /// built by `Mdd::clean`.
+    /// built by `Compiler::force_clean`.
     ///
     /// # Panics
     ///

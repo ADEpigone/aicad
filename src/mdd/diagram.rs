@@ -254,11 +254,10 @@ impl Mdd {
         &self.problem
     }
 
-    /// Deactivates `edge` and updates the active-edge counts of both of its endpoints. The edge
-    /// stays listed by its endpoints until `Compiler::clean` drops it, so unlinking costs O(1);
-    /// traversals that must see only live edges filter on `is_active`. Does nothing if the edge
-    /// is already deactivated.
-    /// Deactivates `edge`, moving one edge from the active to the stale counter.
+    /// Deactivates `edge`: updates the active-edge counts of both of its endpoints and moves one
+    /// edge from the active to the stale counter. The edge stays listed by its endpoints until the
+    /// next compaction drops it, so unlinking costs O(1); traversals that must see only live edges
+    /// filter on `is_active`. Does nothing if the edge is already deactivated.
     pub(crate) fn deactivate_edge(&mut self, edge: EdgeIndex) {
         if !self[edge].is_active() {
             return;

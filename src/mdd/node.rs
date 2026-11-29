@@ -9,7 +9,8 @@
 //!
 //! # How it works
 //!
-//! - **Active.** A removed node is only deactivated; `Mdd::clean` drops it later.
+//! - **Active.** A removed node is only deactivated; the next compaction (`Compiler::clean`,
+//!   `Compiler::force_clean` or `Compiler::compact_around`) drops it.
 //! - **Relaxed.** A node is relaxed if the paths that reach it do not all lead to the same state
 //!   of the constraints, or if one of its parents is relaxed: it may accept paths that no
 //!   constraint-consistent node would. The compiler derives it (see `Compiler::update_exactness`)
@@ -19,7 +20,7 @@
 //!
 //! Edge lists are unordered and may list deactivated edges: unlinking an edge deactivates it and
 //! leaves its entries in place (so unlinking is O(1)); the lists are compacted later by
-//! `Mdd::clean`. `number_parents` and `number_children` count only the active ones, and every
+//! the next compaction. `number_parents` and `number_children` count only the active ones, and every
 //! traversal that must see only live edges filters on `is_active` (or runs right after a clean).
 
 use super::*;
@@ -39,11 +40,12 @@ pub struct Node {
     active: bool,
     /// How many of the listed parent edges are still active. Deactivating an edge through
     /// `Mdd::deactivate_edge` decrements it, so the count stays exact while the deactivated
-    /// entries wait in the list for `Mdd::clean` to drop them.
+    /// entries wait in the list for the next compaction to drop them.
     active_parents: u32,
     /// How many of the listed child edges are still active; see `active_parents`.
     active_children: u32,
-    /// `true` if the node is the result of a lossy merge.
+    /// `true` if the node is not exact: the paths that reach it lead to different states of the
+    /// constraints, or one of its parents is relaxed. Set by `Compiler::update_exactness`.
     relaxed: bool,
     /// `true` if the node's properties must be recomputed.
     property_flag: bool,
@@ -80,7 +82,7 @@ impl Node {
         self.active_children as usize
     }
 
-    /// Number of listed child edges, deactivated ones included. Only `Mdd::clean` and traversals
+    /// Number of listed child edges, deactivated ones included. Only the compactions and traversals
     /// that filter on `is_active` may look at these.
     pub(crate) fn number_listed_children(&self) -> usize {
         self.children_edges.len()
@@ -143,7 +145,7 @@ impl Node {
         self.parents_edges.extend_from_slice(edges);
     }
 
-    /// Marks the node as removed. It stays in its layer until `Mdd::clean`.
+    /// Marks the node as removed. It stays in its layer until the next compaction.
     pub(crate) fn deactivate(&mut self) {
         self.active = false;
     }
@@ -163,12 +165,12 @@ impl Node {
         self.children_edges.iter().copied()
     }
 
-    /// `true` if the node is the result of a lossy merge.
+    /// `true` if the node is not exact; see the `relaxed` field.
     pub(crate) fn is_relaxed(&self) -> bool {
         self.relaxed
     }
 
-    /// Sets whether the node is the result of a lossy merge.
+    /// Sets whether the node is exact. Only `Compiler::update_exactness` decides it.
     pub(crate) fn set_relaxed(&mut self, relaxed: bool) {
         self.relaxed = relaxed
     }
@@ -189,8 +191,8 @@ impl Node {
     }
 
     /// Renames the listed edges through `edge_remap`, the per-layer old-to-new edge numbering
-    /// built by `Mdd::clean`, and drops the edges that are not in it (the removed ones).
-    /// The parent edges live in the layer below this node's, the child edges in its own.
+    /// built by `Compiler::force_clean`, and drops the edges that are not in it (the removed
+    /// ones). The parent edges are in `edges[layer - 1]`, the child edges in `edges[layer]`.
     pub(crate) fn update_edge_indices(&mut self, edge_remap: &[Vec<Option<usize>>]) {
         if !self.parents_edges.is_empty() {
             self.renumber_parent_edges(&edge_remap[self.layer - 1]);

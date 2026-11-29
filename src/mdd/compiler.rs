@@ -784,7 +784,7 @@ impl<C: Propagator> Group<C> {
     /// top-down property and the child's bottom-up property (both assumed up to date).
     /// Deactivating an edge can leave a node without active parents or children, in which case
     /// that node is removed too (cascading through `remove_node`). The deactivated edges stay
-    /// listed until `Mdd::clean`.
+    /// listed until the next compaction.
     fn filter(&self, mdd: &mut Mdd, target: NodeIndex, filters: &[Filter]) {
         let NodeIndex(layer, node_index) = target;
         let width = self.width(layer);
@@ -1207,7 +1207,7 @@ impl Eq for MergeKey<'_> {}
 
 /// Deactivates `node` and all its listed edges, then removes in turn every neighbour left without
 /// an active parent or child, since such a node is on no root-to-sink path. Does nothing if the
-/// node is already inactive. The deactivated edges stay listed until `Mdd::clean`.
+/// node is already inactive. The deactivated edges stay listed until the next compaction.
 fn remove_node(mdd: &mut Mdd, node: NodeIndex) {
     if !mdd[node].is_active() {
         return;
