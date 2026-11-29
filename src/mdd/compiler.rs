@@ -161,13 +161,27 @@
 //! ## Merging
 //!
 //! `collapse` merges, in each layer, the nodes whose top-down and bottom-up properties are all
-//! equal (their `MergeKey`). They are interchangeable for every constraint, so the merge loses
-//! nothing. `merge_layer` is the lossy merge: if the layer has more than `max_width` nodes it
+//! equal. They are interchangeable for every constraint, so the merge loses nothing. Each node
+//! is merged into the first node of the layer with the same properties; candidates are found
+//! through the row hashes (below) and confirmed by comparing the rows. `merge_layer` is the lossy merge: if the layer has more than `max_width` nodes it
 //! asks the merge heuristic for `max_width` groups of nodes and merges each group into its first
 //! node. Whether the result is relaxed depends on the states it joins, see below. A merge joins
 //! the properties of the nodes it merges, but the nodes below them now hold more paths than their
 //! properties say, and the nodes above have a child that holds more: `repair_after_merges`
 //! recomputes them, downwards then upwards, before anything is filtered against them.
+//!
+//! ## Row hashes
+//!
+//! `collapse` and `fingerprint` need a hash of each node's properties, and a node's properties
+//! change far less often than they are hashed. `row_hashes` keeps one per node, next to
+//! `mdd.nodes`: the Fx hash of the node's rows in every group, both directions, or
+//! `UNKNOWN_HASH` once they may have changed. Every place that writes a row resets it: a fold that
+//! reports a change, `merge_nodes`, `add_node`, and the full passes of `propagate_constraints`
+//! (which reset them all). The compactions move it with the node. `refresh_row_hashes` computes
+//! the unknown ones before they are read, and in debug builds checks the known ones against a
+//! fresh computation, so a write that forgets to reset one fails the tests. The hash only picks
+//! candidates: `collapse` still compares the rows, so a collision costs a comparison, not a
+//! wrong merge.
 //!
 //! ## Cleaning
 //!
@@ -226,7 +240,7 @@ use super::heuristics::*;
 use super::*;
 use crate::modelling::*;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::HashSet;
@@ -257,6 +271,10 @@ pub struct Compiler {
     /// Per layer, the group and the column of each constraint live there, in the order of the
     /// constraints: the order of the keys of the merge heuristic.
     order_keys: Vec<Vec<(usize, usize)>>,
+    /// Per layer and per node position, the hash of the node's live properties in every group
+    /// (both directions), or `UNKNOWN_HASH` if the properties changed since it was computed. Kept
+    /// in step with `mdd.nodes`: see "Row hashes" in the module documentation.
+    row_hashes: Vec<Vec<u64>>,
     /// Per layer, the constraints live there (see "Live properties" in the module
     /// documentation). Kept for the tests.
     #[cfg(test)]
@@ -1168,42 +1186,20 @@ type Groups = (Vec<Kind>, Vec<(usize, usize)>, PerLayer<(usize, usize)>);
 /// pay for the stale entries. Tuned on the gcol instances: 1/2 beat 1/4 and 1/8 there.
 const CLEAN_FRACTION: usize = 2;
 
-/// What makes two nodes of a layer interchangeable: all their top-down and bottom-up properties
-/// are equal. `Compiler::collapse` merges the nodes that share a key, which does not relax the
-/// diagram. The key does not own the properties: it names a node of a layer of the compiler it
-/// borrows, and hashing and equality read the properties through the compiler's typed tables.
-struct MergeKey<'a> {
-    /// The compiler whose properties the key reads.
-    compiler: &'a Compiler,
-    /// The layer of the node.
-    layer: usize,
-    /// The position of the node in its layer.
-    index: usize,
-}
+/// The value of an entry of `Compiler::row_hashes` that has to be recomputed. A computed hash
+/// that happens to be this value is stored as 1 instead (see `Compiler::row_hash`).
+const UNKNOWN_HASH: u64 = 0;
 
-impl Hash for MergeKey<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        // The live properties only: the others are not stored (see "Live properties").
-        for kind in &self.compiler.groups {
-            group!(kind, |group| group.hash_node(self.layer, self.index, state));
+/// Moves the row hashes of a layer as `compact_layer` moves its rows: the hash of the node at
+/// `index` to `remap[index]` (which keeps the order), dropping the others; `kept` remain.
+fn compact_hashes(hashes: &mut Vec<u64>, remap: &[Option<usize>], kept: usize) {
+    for (index, target) in remap.iter().enumerate() {
+        if let Some(new_index) = *target {
+            hashes[new_index] = hashes[index];
         }
     }
+    hashes.truncate(kept);
 }
-
-impl PartialEq for MergeKey<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        debug_assert_eq!(self.layer, other.layer);
-        self.compiler.groups.iter().all(|kind| {
-            group!(kind, |group| group.same_nodes(
-                self.layer,
-                self.index,
-                other.index
-            ))
-        })
-    }
-}
-
-impl Eq for MergeKey<'_> {}
 
 /// Deactivates `node` and all its listed edges, then removes in turn every neighbour left without
 /// an active parent or child, since such a node is on no root-to-sink path. Does nothing if the
@@ -1365,6 +1361,7 @@ impl Compiler {
             locate,
             full_pass,
             order_keys,
+            row_hashes: vec![Vec::new(); number_layers + 1],
             #[cfg(test)]
             live,
             merge_heuristic,
@@ -1461,6 +1458,7 @@ impl Compiler {
     /// found to have no solution.
     fn unsat(&mut self) {
         self.mdd.clear();
+        self.row_hashes.clear();
         for kind in &mut self.groups {
             group!(mut kind, |group| group.clear());
         }
@@ -1474,6 +1472,7 @@ impl Compiler {
         let node = Node::new(layer, index_in_layer, false);
         let index = NodeIndex(layer, index_in_layer);
         self.mdd.nodes[layer].push(node);
+        self.row_hashes[layer].push(UNKNOWN_HASH);
         self.mdd.active_nodes += 1;
 
         for kind in &mut self.groups {
@@ -1654,11 +1653,14 @@ impl Compiler {
         }
     }
 
-    /// A hash of the diagram: for each layer, the hashes of the `MergeKey` of its active nodes,
-    /// with where its active child edges lead, combined without regard to their order; the layers
-    /// are then combined in order. `refine` uses it to notice that it is going in circles, so a
-    /// sweep that only moves an edge must change it: that is progress.
-    fn fingerprint(&self) -> u64 {
+    /// A hash of the diagram: for each layer, the row hashes of its active nodes, with where their
+    /// active child edges lead, combined without regard to their order; the layers are then
+    /// combined in order. `refine` uses it to notice that it is going in circles, so a sweep that
+    /// only moves an edge must change it: that is progress.
+    fn fingerprint(&mut self) -> u64 {
+        for layer in 0..self.mdd.nodes.len() {
+            self.refresh_row_hashes(layer);
+        }
         // Nodes are named by their rank among the active nodes of their layer, not by their
         // position: positions depend on when the layer was last compacted, ranks do not.
         let ranks: Vec<Vec<usize>> = self
@@ -1684,13 +1686,8 @@ impl Compiler {
                 if !self.mdd.nodes[layer][index].is_active() {
                     continue;
                 }
-                let key = MergeKey {
-                    compiler: self,
-                    layer,
-                    index,
-                };
                 let mut hasher = DefaultHasher::new();
-                key.hash(&mut hasher);
+                self.row_hashes[layer][index].hash(&mut hasher);
                 ranks[layer][index].hash(&mut hasher);
                 for edge in self.mdd.nodes[layer][index].iter_children() {
                     if self.mdd[edge].is_active() {
@@ -1851,7 +1848,8 @@ impl Compiler {
     /// property that the parent edge `edge` (into `layer`) brings to its child, and returns a hash
     /// of them all. Two edges that bring equal properties have equal hashes.
     fn through_edge_hash(&mut self, edge: EdgeIndex, layer: usize) -> u64 {
-        let mut hasher = DefaultHasher::new();
+        // Only a bucket: the class is confirmed by `same_through_edge`, so a fast hash is enough.
+        let mut hasher = FxHasher::default();
         for kind in &mut self.groups {
             group!(mut kind, |group| {
                 group.through_edge(&self.mdd, edge, layer, false);
@@ -1883,6 +1881,10 @@ impl Compiler {
     pub(crate) fn propagate_constraints(&mut self) {
         self.update_top_down_properties();
         self.update_bottom_up_properties_and_filter_edges();
+        // Every row may have changed: the full passes do not report which.
+        for hashes in &mut self.row_hashes {
+            hashes.fill(UNKNOWN_HASH);
+        }
     }
 
     /// Recomputes the top-down properties of the flagged nodes, layer by layer from `start_layer`
@@ -1910,6 +1912,7 @@ impl Compiler {
                 if !changed {
                     continue;
                 }
+                self.row_hashes[layer][index] = UNKNOWN_HASH;
                 any_changed = true;
                 deepest_changed_layer = deepest_changed_layer.max(layer);
                 if layer < self.mdd.nodes.len() - 1 {
@@ -1958,6 +1961,9 @@ impl Compiler {
                 let mut changed = false;
                 for kind in &mut self.groups {
                     changed |= group!(mut kind, |group| group.fold_children(&self.mdd, target));
+                }
+                if changed {
+                    self.row_hashes[layer][index] = UNKNOWN_HASH;
                 }
                 let parents_before: Vec<NodeIndex> = if layer > 0 {
                     self.mdd[target]
@@ -2043,22 +2049,55 @@ impl Compiler {
     /// merge loses nothing: the nodes are interchangeable for every constraint. Returns the nodes
     /// that took over others, see [`Compiler::merge_nodes`].
     fn collapse(&mut self, layer: usize) -> Vec<NodeIndex> {
-        let mut map: FxHashMap<MergeKey<'_>, NodeIndex> = FxHashMap::default();
+        self.refresh_row_hashes(layer);
+        let active = self.mdd.nodes[layer]
+            .iter()
+            .filter(|n| n.is_active())
+            .count();
+        // The primaries found so far, chained by hash in position order: `first[hash]` is the
+        // earliest, `next[k]` the one after `primaries[k]` with the same hash.
+        let mut first =
+            FxHashMap::<u64, usize>::with_capacity_and_hasher(active, Default::default());
+        let mut last: Vec<usize> = Vec::with_capacity(active);
+        let mut primaries: Vec<usize> = Vec::with_capacity(active);
+        let mut next: Vec<usize> = Vec::with_capacity(active);
         let mut merges: Vec<(NodeIndex, NodeIndex)> = vec![];
         for index in 0..self.mdd.nodes[layer].len() {
-            let node = NodeIndex(layer, index);
-            if !self.mdd[node].is_active() {
+            if !self.mdd.nodes[layer][index].is_active() {
                 continue;
             }
-            let key = MergeKey {
-                compiler: self,
-                layer,
-                index,
-            };
-            if let Some(&primary_node) = map.get(&key) {
-                merges.push((node, primary_node));
-            } else {
-                map.insert(key, node);
+            let hash = self.row_hashes[layer][index];
+            let head = first.get(&hash).copied();
+            // The first primary with equal properties, as the first node seen with them.
+            let mut candidate = head;
+            let mut found = None;
+            while let Some(k) = candidate {
+                if self.same_nodes(layer, primaries[k], index) {
+                    found = Some(primaries[k]);
+                    break;
+                }
+                candidate = (next[k] != usize::MAX).then_some(next[k]);
+            }
+            match found {
+                Some(primary) => merges.push((NodeIndex(layer, index), NodeIndex(layer, primary))),
+                None => {
+                    let k = primaries.len();
+                    primaries.push(index);
+                    next.push(usize::MAX);
+                    match head {
+                        // Append at the end of the chain, so that it stays in position order.
+                        Some(h) => {
+                            let tail = last[h];
+                            next[tail] = k;
+                            last[h] = k;
+                            last.push(k);
+                        }
+                        None => {
+                            first.insert(hash, k);
+                            last.push(k);
+                        }
+                    }
+                }
             }
         }
         let mut merged = vec![];
@@ -2066,6 +2105,49 @@ impl Compiler {
             merged.extend(self.merge_nodes(node, primary_node));
         }
         merged
+    }
+
+    /// True if the nodes at positions `a` and `b` of `layer` have equal live properties in every
+    /// group, both directions: they are interchangeable for every constraint.
+    fn same_nodes(&self, layer: usize, a: usize, b: usize) -> bool {
+        self.groups
+            .iter()
+            .all(|kind| group!(kind, |group| group.same_nodes(layer, a, b)))
+    }
+
+    /// The hash of the live properties of the node at `position` of `layer`, computed afresh.
+    /// Never `UNKNOWN_HASH`.
+    fn row_hash(&self, layer: usize, position: usize) -> u64 {
+        let mut hasher = FxHasher::default();
+        for kind in &self.groups {
+            group!(kind, |group| group.hash_node(layer, position, &mut hasher));
+        }
+        match hasher.finish() {
+            UNKNOWN_HASH => 1,
+            hash => hash,
+        }
+    }
+
+    /// Computes the row hashes of the active nodes of `layer` that are not known. In debug
+    /// builds, also checks that the known ones are still right: a stale hash would hide equal
+    /// nodes from `collapse` and changes from `fingerprint`.
+    fn refresh_row_hashes(&mut self, layer: usize) {
+        for index in 0..self.mdd.nodes[layer].len() {
+            if !self.mdd.nodes[layer][index].is_active() {
+                continue;
+            }
+            let cached = self.row_hashes[layer][index];
+            if cached == UNKNOWN_HASH {
+                self.row_hashes[layer][index] = self.row_hash(layer, index);
+            } else {
+                debug_assert_eq!(
+                    cached,
+                    self.row_hash(layer, index),
+                    "stale row hash at node ({layer}, {index}): a change of its properties did not \
+                     reset it"
+                );
+            }
+        }
     }
 
     /// Merges the nodes of `layer` that the merge heuristic picks until at most `max_width` remain.
@@ -2163,6 +2245,7 @@ impl Compiler {
             for kind in &mut self.groups {
                 group!(mut kind, |group| group.merge_nodes(from.0, from.1, into.1));
             }
+            self.row_hashes[into.0][into.1] = UNKNOWN_HASH;
             self.mdd.deactivate_node(from);
             absorbed.insert(from, into);
         }
@@ -2246,6 +2329,7 @@ impl Compiler {
                 }
             }
             self.mdd.nodes[layer].truncate(kept);
+            compact_hashes(&mut self.row_hashes[layer], &node_remap, kept);
             for kind in &mut self.groups {
                 group!(mut kind, |group| group.compact_layer(
                     layer,
@@ -2383,6 +2467,7 @@ impl Compiler {
                 }
             }
             self.mdd.nodes[layer].truncate(kept);
+            compact_hashes(&mut self.row_hashes[layer], remap, kept);
             for kind in &mut self.groups {
                 group!(mut kind, |group| group.compact_layer(layer, remap, kept));
             }

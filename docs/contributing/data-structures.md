@@ -62,8 +62,9 @@ A `Compiler` owns two kinds of state:
 - **The diagram itself (`Mdd`).** Its nodes and edges, the branching order, and an `Arc` to the
   problem that gives the variables and values their meaning.
 - **What only compiling needs.** The constraints, grouped by kind with their properties
-  (`groups`), and a few tables computed once from the branching order (`locate`, `full_pass`,
-  `order_keys`). The heuristics are also stored here.
+  (`groups`), a few tables computed once from the branching order (`locate`, `full_pass`,
+  `order_keys`), and a cache of one hash per node (`row_hashes`). The heuristics are also
+  stored here.
 
 The `Mdd` is a separate struct so that it can leave the compiler. `Compiler::into_mdd` moves it
 out, and the groups, properties and tables are freed with the compiler. Counting, sampling,
@@ -300,7 +301,7 @@ only), while `AllDifferent` has width 0 at layer 1.
 This layout serves the three things the compiler does to nodes:
 
 - **Folding the parents of a node** reads the row of each parent, in memory order.
-- **Comparing two nodes** (`collapse`, `MergeKey`) compares or hashes two slices.
+- **Comparing two nodes** (`collapse`) compares or hashes two slices.
 - **Merging two nodes** joins two rows column by column.
 
 A split appends one row per new node (`push_node` pushes identity properties), and a compaction
@@ -330,6 +331,20 @@ Some state lives on the `Compiler`, outside the groups:
 
 Both lists keep the constraint order, so grouping by kind does not change the results that depend
 on that order (see "Property layout" in `compiler.rs`).
+
+`row_hashes[l][p]` caches a hash of all the rows of node `(l, p)`, in every group and both
+directions. `collapse` uses it to find candidate nodes with equal properties, and `fingerprint`
+uses it to summarise the diagram. Every write to a row resets the entry: a fold that reports a
+change, `merge_nodes`, `add_node`, and the full passes of `propagate_constraints`. Compactions
+move it with its node, and `refresh_row_hashes` recomputes the reset entries before they are
+read. In debug builds, `refresh_row_hashes` also checks every cached entry against a fresh hash,
+so a write that forgets to reset one fails the tests. The hash only picks candidates: `collapse`
+still compares the rows, so a collision costs one comparison and never causes a wrong merge.
+
+`MergeHeuristic::StateSimilarity` builds the keys of a layer into one flat vector, with each
+`f64` mapped to a `u64` in `total_cmp` order. It drops the columns that are equal on every node
+of the layer, which never decide a lexicographic comparison, and sorts the node positions. Ties
+keep the order of the layer.
 
 (ds-folding)=
 ## Folding

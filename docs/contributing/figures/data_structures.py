@@ -127,10 +127,10 @@ def figure_example():
 # Figure 2: who owns what ---------------------------------------------------------------------
 
 def figure_ownership():
-    s = Svg(860, 520)
+    s = Svg(860, 552)
     s.title(20, 22, "Ownership: a Compiler owns the diagram and the constraint groups")
     # Compiler
-    s.rect(20, 44, 560, 456, fill="panel", stroke="panel_line")
+    s.rect(20, 44, 560, 488, fill="panel", stroke="panel_line")
     s.text(34, 62, "Compiler", size=13, anchor="start", weight="bold")
     # Mdd
     s.rect(36, 80, 250, 236, fill="cell", stroke="ink")
@@ -173,6 +173,7 @@ def figure_ownership():
         ("locate", "Vec<(group, member)>", "constraint → where it is"),
         ("full_pass", "PerLayer<ConstraintIndex>", "who the full bottom-up pass visits"),
         ("order_keys", "PerLayer<(group, column)>", "keys of the merge heuristic"),
+        ("row_hashes", "PerLayer<u64>", "cached hash of each node's rows"),
         ("merge_heuristic", "MergeHeuristic", ""),
         ("select_heuristic", "SelectHeuristic", ""),
     ]

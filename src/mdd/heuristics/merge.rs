@@ -130,23 +130,12 @@ impl MergeHeuristic {
                 // keeps one constraint's scale (a Gcc key in the hundreds) from drowning
                 // another's (a Regular popcount in the single digits): nodes that agree on more
                 // constraints end up adjacent.
-                let mut keyed: Vec<(Vec<f64>, NodeIndex)> = active_nodes()
-                    .map(|node| {
-                        let mut key = Vec::new();
-                        compiler.push_order_keys(node, &mut key);
-                        (key, node)
-                    })
-                    .collect();
-                keyed.sort_unstable_by(|a, b| {
-                    for (x, y) in a.0.iter().zip(b.0.iter()) {
-                        match x.total_cmp(y) {
-                            std::cmp::Ordering::Equal => continue,
-                            other => return other,
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-                keyed.into_iter().map(|(_, node)| node).collect()
+                let nodes: Vec<NodeIndex> = active_nodes().collect();
+                let keys = StateKeys::new(compiler, &nodes);
+                let mut order: Vec<usize> = (0..nodes.len()).collect();
+                // Equal keys keep the order of the layer.
+                order.sort_unstable_by(|&a, &b| keys.key(a).cmp(keys.key(b)).then(a.cmp(&b)));
+                order.into_iter().map(|i| nodes[i]).collect()
             }
         }
     }
@@ -181,6 +170,77 @@ impl MergeHeuristic {
              there is nothing to merge"
         );
         consecutive_runs(&self.rank_nodes(compiler, layer), max_width)
+    }
+}
+
+/// The keys of `StateSimilarity` for the nodes of a layer, stored flat: the key of the `i`-th
+/// node is `keys[i * width..(i + 1) * width]`.
+///
+/// Two transformations make the sort cheaper and leave the order it computes unchanged:
+///
+/// - **Integers.** Each `f64` is mapped to a `u64` in the same order as `f64::total_cmp`, so two
+///   keys compare as two slices of integers.
+/// - **No constant column.** A column that holds the same value for every node is dropped. A
+///   lexicographic comparison is decided by the first column where the two keys differ, and a
+///   constant column is never that column: every comparison gives the same result without it.
+///   On wide layers most columns are constant (the constraints that every node agrees on).
+struct StateKeys {
+    /// The keys, one after the other, without the constant columns.
+    keys: Vec<u64>,
+    /// The length of one key.
+    width: usize,
+}
+
+impl StateKeys {
+    /// The keys of `nodes`, the active nodes of one layer, in their order.
+    fn new(compiler: &Compiler, nodes: &[NodeIndex]) -> Self {
+        let mut raw: Vec<f64> = Vec::new();
+        let mut full_width = 0;
+        for (i, &node) in nodes.iter().enumerate() {
+            compiler.push_order_keys(node, &mut raw);
+            if i == 0 {
+                // Every node of the layer has a key of the same length: the same live
+                // constraints, each with a key of fixed length.
+                full_width = raw.len();
+                raw.reserve_exact(full_width * nodes.len().saturating_sub(1));
+            }
+            debug_assert_eq!(
+                raw.len(),
+                full_width * (i + 1),
+                "order keys of unequal lengths"
+            );
+        }
+        let varying: Vec<usize> = (0..full_width)
+            .filter(|&column| (1..nodes.len()).any(|i| raw[i * full_width + column] != raw[column]))
+            .collect();
+        let width = varying.len();
+        // In place: the integers reuse the allocation of the floats (same size), and the kept
+        // columns move to the front, each key at or before where it was read.
+        let mut keys: Vec<u64> = raw.into_iter().map(ordered_bits).collect();
+        for i in 0..nodes.len() {
+            for (k, &column) in varying.iter().enumerate() {
+                keys[i * width + k] = keys[i * full_width + column];
+            }
+        }
+        keys.truncate(width * nodes.len());
+        Self { keys, width }
+    }
+
+    /// The key of the `i`-th node.
+    fn key(&self, i: usize) -> &[u64] {
+        &self.keys[i * self.width..(i + 1) * self.width]
+    }
+}
+
+/// The bits of `x`, as an integer in the order of `f64::total_cmp`: negative numbers have their
+/// bits flipped (a larger magnitude is smaller), non-negative ones get the sign bit set (above
+/// every negative).
+fn ordered_bits(x: f64) -> u64 {
+    let bits = x.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | 1 << 63
     }
 }
 
@@ -240,6 +300,71 @@ mod tests {
             .filter(|&n| mdd[n].is_active())
             .count();
         MergeHeuristic::LessRelaxed.group_nodes(&compiler, 2, active);
+    }
+
+    #[test]
+    fn ordered_bits_follow_total_cmp() {
+        let values = [
+            f64::NEG_INFINITY,
+            -1e300,
+            -2.5,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1.0,
+            2.5,
+            1e300,
+            f64::INFINITY,
+        ];
+        for a in values {
+            for b in values {
+                assert_eq!(
+                    ordered_bits(a).cmp(&ordered_bits(b)),
+                    a.total_cmp(&b),
+                    "{a} {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_the_constant_columns_keeps_the_ranking() {
+        // The ranking of StateSimilarity, by sorting the raw keys, against the one from the
+        // compacted keys: on every layer of a diagram with several nodes per layer.
+        let compiler = exact_mdd(MergeHeuristic::StateSimilarity);
+        let mdd = compiler.mdd();
+        for layer in 0..mdd.number_layers() {
+            let nodes: Vec<NodeIndex> = mdd
+                .nodes_in_layer(layer)
+                .filter(|&n| mdd[n].is_active())
+                .collect();
+            let raw: Vec<Vec<f64>> = nodes
+                .iter()
+                .map(|&node| {
+                    let mut key = vec![];
+                    compiler.push_order_keys(node, &mut key);
+                    key
+                })
+                .collect();
+            let mut expected: Vec<usize> = (0..nodes.len()).collect();
+            expected.sort_by(|&a, &b| {
+                raw[a]
+                    .iter()
+                    .zip(&raw[b])
+                    .map(|(x, y)| x.total_cmp(y))
+                    .find(|o| o.is_ne())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            let expected: Vec<NodeIndex> = expected.into_iter().map(|i| nodes[i]).collect();
+            assert_eq!(
+                MergeHeuristic::StateSimilarity.rank_nodes(&compiler, layer),
+                expected,
+                "layer {layer}"
+            );
+        }
     }
 
     #[test]
