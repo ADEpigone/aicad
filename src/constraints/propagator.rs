@@ -105,8 +105,9 @@ pub trait Propagator: Constraint + sealed::Sealed {
     fn identity_property(&self) -> Self::Property;
 
     /// Resets `property` to [`identity_property`](Propagator::identity_property) in place,
-    /// keeping any allocated buffer it holds. Called before every fold, on the scratch property
-    /// of the constraint.
+    /// keeping any allocated buffer it holds when it fits. Called before every fold, on a scratch
+    /// property that may come from another constraint of the same kind (with, say, another number
+    /// of values): the result must be this constraint's identity all the same.
     fn set_identity(&self, property: &mut Self::Property);
 
     /// The summary of the empty path, which is the top-down property of the root. Defaults to the

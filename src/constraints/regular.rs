@@ -325,7 +325,7 @@ impl Propagator for Regular {
     }
 
     fn set_identity(&self, property: &mut RegularProperty) {
-        property.states.reset(0);
+        property.states.reset_for(self.num_states, 0);
     }
 
     fn empty_property(&self) -> RegularProperty {

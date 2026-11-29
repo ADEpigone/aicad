@@ -208,7 +208,7 @@ impl Propagator for NotEquals {
     }
 
     fn set_identity(&self, property: &mut NotEqualsProperty) {
-        property.set.reset(0);
+        property.set.reset_for(self.val_to_bit.len(), 0);
     }
 
     fn update(&self, property: &mut NotEqualsProperty, parent: &NotEqualsProperty, bit: u32) {

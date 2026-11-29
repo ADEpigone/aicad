@@ -173,6 +173,15 @@ impl Bitset {
         }
     }
 
+    /// Makes the set able to hold the elements `0..n`, as [`Bitset::new`] would, then sets every
+    /// word to `value`. Keeps the allocation when the number of words is already right.
+    pub(crate) fn reset_for(&mut self, n: usize, value: u64) {
+        if self.words().len() != n.div_ceil(64).max(1) {
+            *self = Self::new(n);
+        }
+        self.reset(value);
+    }
+
     /// Sets every word to `value`: 0 empties the set, `u64::MAX` fills every bit of its words.
     pub(crate) fn reset(&mut self, value: u64) {
         for word in self.words_mut().iter_mut() {

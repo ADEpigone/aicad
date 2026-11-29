@@ -70,10 +70,11 @@ edge of value `v` in the scope shifts the interval of its parent by `v` (the sym
 value itself); an edge out of the scope adds nothing, and its parent's interval is merged as it is.
 Several parents are combined by widening; merging two nodes does the same.
 
-The compiler only folds a constraint between the first and last layers of its scope (its *window*):
-elsewhere, every path assigns none of its variables, and the fold would return the same value at
-every layer. The tables start at that value (the identity that absorbed the empty path) and the
-out-of-window folds are skipped.
+The compiler only stores a constraint's properties between the first and the last layer of its
+scope: above, no path has assigned any of its variables and the top-down property is the same on
+every node; below, its edges have all been filtered and only the bottom-up property, the same on
+every node, would still be read. Those two constants stand in where the properties are not stored,
+and nodes are never told apart by a constraint outside its scope.
 
 ```{literalinclude} ../../src/constraints/sum.rs
 :language: rust

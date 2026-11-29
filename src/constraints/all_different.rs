@@ -240,7 +240,7 @@ impl AllDifferent {
         self.val_to_bit.get(&value).copied()
     }
 
-    /// The test of [`Constraint::is_assignment_invalid`], on concrete properties, plus one more
+    /// The test of [`Propagator::is_assignment_invalid`], on concrete properties, plus one more
     /// rule for constraints that embed an `AllDifferent` and know that every one of `must_cover`
     /// values has to be taken: the edge is also invalid if fewer than `must_cover` values are on
     /// some path through it, that is if $|S_{parent} \cup S_{child} \cup \{v\}| < $ `must_cover`.
@@ -373,8 +373,8 @@ impl Propagator for AllDifferent {
     }
 
     fn set_identity(&self, property: &mut AllDifferentProperty) {
-        property.value_all_path.reset(!0);
-        property.value_some_path.reset(0);
+        property.value_all_path.reset_for(self.domain.len(), !0);
+        property.value_some_path.reset_for(self.domain.len(), 0);
     }
 
     fn empty_property(&self) -> AllDifferentProperty {

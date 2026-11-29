@@ -280,6 +280,10 @@ impl Propagator for Gcc {
     }
 
     fn set_identity(&self, property: &mut GccProperty) {
+        if property.min.len() != self.bounds.len() {
+            *property = self.identity_property();
+            return;
+        }
         property.min.fill(u32::MAX);
         property.max.fill(0);
     }
