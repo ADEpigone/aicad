@@ -16,7 +16,10 @@ therefore has to be added to this crate; it cannot be plugged in from another on
    existing ones: meaning, how it compiles (property update, node merging, edge filtering), design
    notes, example. Say what an empty scope, a repeated variable and a changed domain do.
 2. **Implement `Constraint` and `Propagator`**, and a property type implementing `Property` (the
-   `Propagator::Property` associated type). The
+   `Propagator::Property` associated type). The property is plain data: every operation on it
+   (folding an edge, merging, filtering) is a method of `Propagator`, and the value of an edge reaches
+   them as a `Propagator::Symbol`, computed once per value by `Propagator::symbol`. Keep the
+   property small, since the compiler stores millions of them. The
    constructor should panic, with a clear message, on input that cannot mean anything.
    `is_satisfied` is the specification: everything else is an implementation of it that can be wrong.
 3. **Declare it** in `src/constraints/mod.rs` (module, re-exports, and the `sealed::Sealed` impls
@@ -31,8 +34,8 @@ therefore has to be added to this crate; it cannot be plugged in from another on
 6. **Wire it into the compiler**: add a variant to the `Kind` enum in `src/mdd/compiler.rs`, a
    branch in each of the two matches of `build_groups` and an arm in each of the two matches of the
    `group!` macro.
-   The property type must be `Clone + PartialEq + Eq + Hash + Debug`; equality and hashing must
-   compare the state only, never the data shared with the constraint.
+   The property type must be `Clone + PartialEq + Eq + Hash + Debug`; equality and hashing compare
+   the state, and the property holds nothing else.
 7. **Expose it to Python**:
    - a method on `PyProblem` in `src/pyaicad/problem.rs` that checks its arguments and calls the
      builder (errors are `PyValueError`s with a message that names the argument);
@@ -63,17 +66,18 @@ lets the compiler discard an edge whose paths cannot reach the target.
 ```
 
 **Folding and merging** are the two operations the compiler uses to build and shrink properties. An
-edge of value `v` shifts the interval of its parent by `v` (only in the scope; other layers copy it),
-and several parents are combined by widening; merging two nodes does the same.
+edge of value `v` in the scope shifts the interval of its parent by `v` (the symbol of a value is the
+value itself); an edge out of the scope adds nothing, and its parent's interval is merged as it is.
+Several parents are combined by widening; merging two nodes does the same.
 
 The compiler only folds a constraint between the first and last layers of its scope (its *window*):
-elsewhere, every path assigns none of its variables, so `update` with `in_scope = false` leaves the
-property unchanged and the fold would return the same value at every layer. The tables start at that
-value (the identity updated once with the empty path) and the out-of-window folds are skipped.
+elsewhere, every path assigns none of its variables, and the fold would return the same value at
+every layer. The tables start at that value (the identity that absorbed the empty path) and the
+out-of-window folds are skipped.
 
 ```{literalinclude} ../../src/constraints/sum.rs
 :language: rust
-:start-at: fn update(&mut self, other: &SumProperty, assignment: isize, in_scope: bool) {
+:start-at: fn update(&self, property: &mut SumProperty, parent: &SumProperty, delta: isize) {
 :end-before: fn push_order_key
 :dedent: 4
 ```

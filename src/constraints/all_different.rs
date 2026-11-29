@@ -52,16 +52,16 @@
 //!
 //! ## Single state
 //!
-//! A node is a single state, in the sense of [`Property::is_single_state`], when
+//! A node is a single state, in the sense of [`Propagator::is_single_state`], when
 //! $A = S$. Every path $P_i$ to the node has $A \subseteq P_i \subseteq S$, so if the two sets are
 //! equal all the paths take the same set of values, and the future of the node does not depend on
 //! which path was followed. If two paths differ, a value is in $S$ and not in $A$.
 //!
 //! # Design notes
 //!
-//! - **One bit per value of the union of the domains of the scope**, shared by every property of
-//!   the constraint through an [`Arc`]. Bit numbers are arbitrary and only meaningful inside one
-//!   constraint.
+//! - **One bit per value of the union of the domains of the scope**, numbered by the constraint,
+//!   which also gives the bit of an edge as its symbol. Bit numbers are arbitrary and only
+//!   meaningful inside one constraint. The property holds the two bitsets alone.
 //! - **Domains are read once, in [`AllDifferent::new`].** Shrinking a domain afterwards is fine;
 //!   adding a value that was not there at construction time makes compilation panic, because
 //!   that value has no bit.
@@ -102,25 +102,13 @@ use std::sync::Arc;
 /// Bit `b` is set when `map` sends a value to `b` that satisfies the condition. `merge` is
 /// $A \cap A'$ and $S \cup S'$, so a merged node over-approximates both parents. See the
 /// [module documentation](self).
-#[derive(Clone, Debug, deepsize::DeepSizeOf)]
+#[derive(Clone, Debug, PartialEq, Eq, deepsize::DeepSizeOf)]
 pub struct AllDifferentProperty {
-    /// The bit of each value, shared with the constraint.
-    map: Arc<FxHashMap<isize, usize>>,
     /// $A$: values taken on all paths.
     value_all_path: Bitset,
     /// $S$: values taken on some path.
     value_some_path: Bitset,
 }
-
-/// Two properties of the same `AllDifferent` are equal when their two sets are, whatever the
-/// `map`: it is the same for every property of a constraint, and it is not part of the state.
-impl PartialEq for AllDifferentProperty {
-    fn eq(&self, other: &Self) -> bool {
-        self.value_all_path == other.value_all_path && self.value_some_path == other.value_some_path
-    }
-}
-
-impl Eq for AllDifferentProperty {}
 
 impl std::hash::Hash for AllDifferentProperty {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -138,12 +126,11 @@ impl AllDifferentProperty {
     /// word of `value_all_path`: `!0` (all ones, the identity of the intersection) for the seed of
     /// a fold, `0` (empty) for the property of an empty path. See
     /// `Propagator::identity_property` and `Propagator::empty_property`.
-    fn new(n: usize, map: Arc<FxHashMap<isize, usize>>, all_path_reset: u64) -> Self {
+    fn new(n: usize, all_path_reset: u64) -> Self {
         let mut value_all_path = Bitset::new(n);
         value_all_path.reset(all_path_reset);
         let value_some_path = Bitset::new(n);
         Self {
-            map,
             value_all_path,
             value_some_path,
         }
@@ -266,13 +253,13 @@ impl AllDifferent {
         parent: &AllDifferentProperty,
         child: &AllDifferentProperty,
         layer: usize,
-        assignment: isize,
+        bit: u32,
         must_cover: usize,
     ) -> bool {
         if self.has_duplicate {
             return true;
         }
-        let bit = *self.val_to_bit.get(&assignment).unwrap();
+        let bit = bit as usize;
         if parent.value_all_path.contains(bit) || child.value_all_path.contains(bit) {
             return true;
         }
@@ -288,12 +275,12 @@ impl AllDifferent {
 
     /// The seed of a fold, as a concrete property (see `identity_property`).
     pub(super) fn identity(&self) -> AllDifferentProperty {
-        AllDifferentProperty::new(self.domain.len(), self.val_to_bit.clone(), !0)
+        AllDifferentProperty::new(self.domain.len(), !0)
     }
 
     /// The property of the empty path, as a concrete property (see `empty_property`).
     pub(super) fn empty(&self) -> AllDifferentProperty {
-        AllDifferentProperty::new(self.domain.len(), self.val_to_bit.clone(), 0)
+        AllDifferentProperty::new(self.domain.len(), 0)
     }
 }
 
@@ -371,6 +358,15 @@ impl Constraint for AllDifferent {
 
 impl Propagator for AllDifferent {
     type Property = AllDifferentProperty;
+    /// The bit of the value.
+    type Symbol = u32;
+
+    fn symbol(&self, value: isize) -> u32 {
+        *self
+            .val_to_bit
+            .get(&value)
+            .unwrap_or_else(|| panic!("{value} is in no domain of the AllDifferent")) as u32
+    }
 
     fn identity_property(&self) -> AllDifferentProperty {
         self.identity()
@@ -390,14 +386,14 @@ impl Propagator for AllDifferent {
         parent: &AllDifferentProperty,
         child: &AllDifferentProperty,
         layer: usize,
-        assignment: isize,
+        bit: u32,
     ) -> bool {
         // A repeated variable has no solution: every edge of its layer is invalid. The sets
         // cannot see this, since they only record values.
         if self.has_duplicate {
             return true;
         }
-        let bit = *self.val_to_bit.get(&assignment).unwrap();
+        let bit = bit as usize;
 
         // The value is already forced on every path up to the parent, or forced on every path
         // from the child down to the sink; can not use this value for the variable
@@ -413,56 +409,32 @@ impl Propagator for AllDifferent {
         combined_size == combined_capacity
             && (parent.value_some_path.contains(bit) || child.value_some_path.contains(bit))
     }
-}
 
-impl Property for AllDifferentProperty {
-    fn update(&mut self, other: &AllDifferentProperty, assignment: isize, in_scope: bool) {
-        if in_scope {
-            let bit = *self.map.get(&assignment).unwrap();
-            self.value_some_path
-                .union_with_and_bit(&other.value_some_path, bit);
-            self.value_all_path
-                .intersect_with_and_bit(&other.value_all_path, bit);
-        } else {
-            self.value_some_path.union(&other.value_some_path);
-            self.value_all_path.intersect(&other.value_all_path);
-        }
+    fn update(&self, property: &mut AllDifferentProperty, parent: &AllDifferentProperty, bit: u32) {
+        property
+            .value_some_path
+            .union_with_and_bit(&parent.value_some_path, bit as usize);
+        property
+            .value_all_path
+            .intersect_with_and_bit(&parent.value_all_path, bit as usize);
     }
 
-    fn merge(&mut self, other: &AllDifferentProperty) {
-        self.value_some_path.union(&other.value_some_path);
-        self.value_all_path.intersect(&other.value_all_path);
+    fn merge(&self, property: &mut AllDifferentProperty, other: &AllDifferentProperty) {
+        property.value_some_path.union(&other.value_some_path);
+        property.value_all_path.intersect(&other.value_all_path);
     }
 
-    fn push_order_key(&self, out: &mut Vec<f64>) {
-        out.extend(self.order_key_parts());
+    fn push_order_key(&self, property: &AllDifferentProperty, out: &mut Vec<f64>) {
+        out.extend(property.order_key_parts());
     }
 
     /// `A == S`: every path takes the same set of values (see the module documentation).
-    fn is_single_state(&self) -> bool {
-        self.value_all_path == self.value_some_path
+    fn is_single_state(&self, property: &AllDifferentProperty, _layer: usize) -> bool {
+        property.value_all_path == property.value_some_path
     }
 }
 
-impl std::fmt::Display for AllDifferentProperty {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let all_path = self
-            .map
-            .iter()
-            .filter(|&(_, bit)| self.value_all_path.contains(*bit))
-            .map(|(value, _)| format!("{}", value))
-            .collect::<Vec<String>>()
-            .join(", ");
-        let some_path = self
-            .map
-            .iter()
-            .filter(|&(_, bit)| self.value_some_path.contains(*bit))
-            .map(|(value, _)| format!("{}", value))
-            .collect::<Vec<String>>()
-            .join(", ");
-        write!(f, "all {} - some {}", all_path, some_path,)
-    }
-}
+impl Property for AllDifferentProperty {}
 
 #[cfg(test)]
 mod test_all_diff {
@@ -488,15 +460,22 @@ mod test_all_diff {
         let domains = vec![vec![0, 1, 2]; 3];
         let constraint = ad(&domains);
         let mut parent = constraint.identity();
-        parent.update(&constraint.empty(), 1, true);
+        constraint.fold(&mut parent, &constraint.empty(), 1, true);
         let mut child = constraint.identity();
-        child.update_backward(&constraint.empty(), 2, true);
+        constraint.fold_backward(&mut child, &constraint.empty(), 2, true);
         let invalid = |value: isize, must_cover: usize| {
-            constraint.is_assignment_invalid_covering(&parent, &child, 1, value, must_cover)
+            constraint.is_assignment_invalid_covering(
+                &parent,
+                &child,
+                1,
+                constraint.symbol(value),
+                must_cover,
+            )
         };
         // Without a coverage requirement, it is the test of the constraint itself.
         for value in 0..3 {
-            let plain = constraint.is_assignment_invalid(&parent, &child, 1, value);
+            let plain =
+                constraint.is_assignment_invalid(&parent, &child, 1, constraint.symbol(value));
             assert_eq!(invalid(value, 0), plain, "value {value}");
         }
         // Value 0 is new: the values on some path are 1, 0 and 2, so three are covered.
@@ -608,26 +587,32 @@ mod test_all_diff {
         let mut property = ad.empty_property();
         for &value in values {
             let mut next = ad.identity_property();
-            next.update(&property, value, true);
+            ad.fold(&mut next, &property, value, true);
             property = next;
         }
         property
     }
 
     /// Merge of several properties, starting from the first.
-    fn merged(properties: &[AllDifferentProperty]) -> AllDifferentProperty {
+    fn merged(
+        constraint: &AllDifferent,
+        properties: &[AllDifferentProperty],
+    ) -> AllDifferentProperty {
         let mut result = properties[0].clone();
         for other in &properties[1..] {
-            result.merge(other);
+            constraint.merge(&mut result, other);
         }
         result
     }
 
     /// The values (not the bits) of $A$ and of $S$, sorted.
-    fn sets_of(property: &AllDifferentProperty) -> (Vec<isize>, Vec<isize>) {
+    fn sets_of(
+        constraint: &AllDifferent,
+        property: &AllDifferentProperty,
+    ) -> (Vec<isize>, Vec<isize>) {
         let mut all: Vec<isize> = vec![];
         let mut some: Vec<isize> = vec![];
-        for (&value, &bit) in property.map.iter() {
+        for (&value, &bit) in constraint.val_to_bit.iter() {
             if property.value_all_path.contains(bit) {
                 all.push(value);
             }
@@ -648,9 +633,9 @@ mod test_all_diff {
     }
 
     /// The order key of a property, collected into a vector so the tests can compare it.
-    fn order_key(property: &AllDifferentProperty) -> Vec<f64> {
+    fn order_key(constraint: &AllDifferent, property: &AllDifferentProperty) -> Vec<f64> {
         let mut key = Vec::new();
-        property.push_order_key(&mut key);
+        constraint.push_order_key(property, &mut key);
         key
     }
 
@@ -822,8 +807,8 @@ mod test_all_diff {
     fn empty_property_has_both_sets_empty() {
         let ad = ad(&[dom(3), dom(3)]);
         let empty = ad.empty_property();
-        assert_eq!(sets_of(&empty), (vec![], vec![]));
-        assert_eq!(order_key(&empty), vec![0.0, 0.0]);
+        assert_eq!(sets_of(&ad, &empty), (vec![], vec![]));
+        assert_eq!(order_key(&ad, &empty), vec![0.0, 0.0]);
         assert_eq!(empty, ad.empty_property());
     }
 
@@ -832,23 +817,23 @@ mod test_all_diff {
         // A is full in the identity, so that the first intersection keeps the other operand.
         let ad = ad(&[dom(3), dom(3)]);
         assert_ne!(ad.identity_property(), ad.empty_property());
-        assert_eq!(sets_of(&ad.identity_property()).1, Vec::<isize>::new());
-        assert_eq!(sets_of(&ad.identity_property()).0, vec![0, 1, 2]);
+        assert_eq!(sets_of(&ad, &ad.identity_property()).1, Vec::<isize>::new());
+        assert_eq!(sets_of(&ad, &ad.identity_property()).0, vec![0, 1, 2]);
     }
 
     #[test]
     fn update_in_scope_from_the_empty_property_gives_the_value() {
         let ad = ad(&[dom(3), dom(3)]);
         let property = path_property(&ad, &[1]);
-        assert_eq!(sets_of(&property), (vec![1], vec![1]));
+        assert_eq!(sets_of(&ad, &property), (vec![1], vec![1]));
     }
 
     #[test]
     fn a_path_accumulates_its_values() {
         let ad = ad(&[dom(4), dom(4), dom(4)]);
         let property = path_property(&ad, &[2, 0, 3]);
-        assert_eq!(sets_of(&property), (vec![0, 2, 3], vec![0, 2, 3]));
-        assert_eq!(order_key(&property), vec![3.0, 3.0]);
+        assert_eq!(sets_of(&ad, &property), (vec![0, 2, 3], vec![0, 2, 3]));
+        assert_eq!(order_key(&ad, &property), vec![3.0, 3.0]);
     }
 
     #[test]
@@ -857,7 +842,7 @@ mod test_all_diff {
         let parent = path_property(&ad, &[1, 3]);
         let mut child = ad.identity_property();
         // The value 99 is not in any domain: it must not even be looked up.
-        child.update(&parent, 99, false);
+        ad.fold(&mut child, &parent, 99, false);
         assert_eq!(child, parent);
     }
 
@@ -867,10 +852,10 @@ mod test_all_diff {
         let left = path_property(&ad, &[0, 1]);
         let right = path_property(&ad, &[0, 2]);
         let mut node = ad.identity_property();
-        node.update(&left, 3, true);
-        node.update(&right, 3, true);
+        ad.fold(&mut node, &left, 3, true);
+        ad.fold(&mut node, &right, 3, true);
         // 0 and 3 are on both paths; 1 and 2 on one of them each.
-        assert_eq!(sets_of(&node), (vec![0, 3], vec![0, 1, 2, 3]));
+        assert_eq!(sets_of(&ad, &node), (vec![0, 3], vec![0, 1, 2, 3]));
     }
 
     #[test]
@@ -879,11 +864,11 @@ mod test_all_diff {
         let left = path_property(&ad, &[0, 1]);
         let right = path_property(&ad, &[2]);
         let mut ab = ad.identity_property();
-        ab.update(&left, 3, true);
-        ab.update(&right, 3, true);
+        ad.fold(&mut ab, &left, 3, true);
+        ad.fold(&mut ab, &right, 3, true);
         let mut ba = ad.identity_property();
-        ba.update(&right, 3, true);
-        ba.update(&left, 3, true);
+        ad.fold(&mut ba, &right, 3, true);
+        ad.fold(&mut ba, &left, 3, true);
         assert_eq!(ab, ba);
     }
 
@@ -892,9 +877,9 @@ mod test_all_diff {
         let ad = ad(&[dom(5), dom(5)]);
         let a = path_property(&ad, &[0, 1]);
         let b = path_property(&ad, &[1, 4]);
-        let m = merged(&[a, b]);
-        assert_eq!(sets_of(&m), (vec![1], vec![0, 1, 4]));
-        assert_eq!(order_key(&m), vec![1.0, 3.0]);
+        let m = merged(&ad, &[a, b]);
+        assert_eq!(sets_of(&ad, &m), (vec![1], vec![0, 1, 4]));
+        assert_eq!(order_key(&ad, &m), vec![1.0, 3.0]);
     }
 
     #[test]
@@ -904,17 +889,17 @@ mod test_all_diff {
         let b = path_property(&ad, &[1, 4]);
 
         let mut twice = a.clone();
-        twice.merge(&a);
+        ad.merge(&mut twice, &a);
         assert_eq!(twice, a);
 
         let mut ab = a.clone();
-        ab.merge(&b);
+        ad.merge(&mut ab, &b);
         let mut ba = b.clone();
-        ba.merge(&a);
+        ad.merge(&mut ba, &a);
         assert_eq!(ab, ba);
 
         let mut with_identity = a.clone();
-        with_identity.merge(&ad.identity_property());
+        ad.merge(&mut with_identity, &ad.identity_property());
         assert_eq!(with_identity, a);
     }
 
@@ -928,16 +913,22 @@ mod test_all_diff {
         assert_eq!(hash_of(&p01), hash_of(&p10));
 
         // Same S = {0, 1}, different A.
-        let a0 = merged(&[path_property(&ad, &[0]), path_property(&ad, &[0, 1])]);
-        let a1 = merged(&[path_property(&ad, &[1]), path_property(&ad, &[0, 1])]);
-        assert_eq!(sets_of(&a0).1, sets_of(&a1).1);
+        let a0 = merged(
+            &ad,
+            &[path_property(&ad, &[0]), path_property(&ad, &[0, 1])],
+        );
+        let a1 = merged(
+            &ad,
+            &[path_property(&ad, &[1]), path_property(&ad, &[0, 1])],
+        );
+        assert_eq!(sets_of(&ad, &a0).1, sets_of(&ad, &a1).1);
         assert_ne!(a0, a1);
         assert_ne!(hash_of(&a0), hash_of(&a1));
 
         // Same A = {}, different S.
-        let s01 = merged(&[path_property(&ad, &[0]), path_property(&ad, &[1])]);
-        let s02 = merged(&[path_property(&ad, &[0]), path_property(&ad, &[2])]);
-        assert_eq!(sets_of(&s01).0, sets_of(&s02).0);
+        let s01 = merged(&ad, &[path_property(&ad, &[0]), path_property(&ad, &[1])]);
+        let s02 = merged(&ad, &[path_property(&ad, &[0]), path_property(&ad, &[2])]);
+        assert_eq!(sets_of(&ad, &s01).0, sets_of(&ad, &s02).0);
         assert_ne!(s01, s02);
         assert_ne!(hash_of(&s01), hash_of(&s02));
     }
@@ -947,11 +938,11 @@ mod test_all_diff {
         // 70 values need more than the 64 bits of the inline bitset.
         let ad = ad(&[dom(70), dom(70)]);
         let low_high = path_property(&ad, &[3, 69]);
-        assert_eq!(sets_of(&low_high), (vec![3, 69], vec![3, 69]));
+        assert_eq!(sets_of(&ad, &low_high), (vec![3, 69], vec![3, 69]));
         let other = path_property(&ad, &[3, 64]);
-        let m = merged(&[low_high, other]);
-        assert_eq!(sets_of(&m), (vec![3], vec![3, 64, 69]));
-        assert_eq!(order_key(&m), vec![1.0, 3.0]);
+        let m = merged(&ad, &[low_high, other]);
+        assert_eq!(sets_of(&ad, &m), (vec![3], vec![3, 64, 69]));
+        assert_eq!(order_key(&ad, &m), vec![1.0, 3.0]);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -969,9 +960,9 @@ mod test_all_diff {
         let ad = probe();
         let parent = path_property(&ad, &[2]);
         let child = ad.empty_property();
-        assert!(ad.is_assignment_invalid(&parent, &child, 1, 2));
+        assert!(ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(2)));
         // |S| = 1 is below the capacity 2: nothing else is filtered.
-        assert!(!ad.is_assignment_invalid(&parent, &child, 1, 3));
+        assert!(!ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(3)));
     }
 
     #[test]
@@ -979,18 +970,18 @@ mod test_all_diff {
         let ad = probe();
         let parent = ad.empty_property();
         let child = path_property(&ad, &[1]);
-        assert!(ad.is_assignment_invalid(&parent, &child, 1, 1));
-        assert!(!ad.is_assignment_invalid(&parent, &child, 1, 0));
+        assert!(ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(1)));
+        assert!(!ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(0)));
     }
 
     #[test]
     fn a_value_on_some_paths_only_is_valid_below_the_capacity() {
         let ad = probe();
         // A = {}, S = {0}: |S| = 1 < 2.
-        let parent = merged(&[path_property(&ad, &[0]), ad.empty_property()]);
+        let parent = merged(&ad, &[path_property(&ad, &[0]), ad.empty_property()]);
         let child = ad.empty_property();
         for value in 0..4 {
-            assert!(!ad.is_assignment_invalid(&parent, &child, 1, value));
+            assert!(!ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(value)));
         }
     }
 
@@ -998,35 +989,35 @@ mod test_all_diff {
     fn the_hall_set_filters_the_values_that_fill_the_capacity() {
         let ad = probe();
         // A = {}, S = {0, 1} = capacity 2: both values are needed by the other variables.
-        let parent = merged(&[path_property(&ad, &[0]), path_property(&ad, &[1])]);
+        let parent = merged(&ad, &[path_property(&ad, &[0]), path_property(&ad, &[1])]);
         let child = ad.empty_property();
-        assert_eq!(sets_of(&parent), (vec![], vec![0, 1]));
-        assert!(ad.is_assignment_invalid(&parent, &child, 1, 0));
-        assert!(ad.is_assignment_invalid(&parent, &child, 1, 1));
+        assert_eq!(sets_of(&ad, &parent), (vec![], vec![0, 1]));
+        assert!(ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(0)));
+        assert!(ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(1)));
         // Values outside the Hall set stay available.
-        assert!(!ad.is_assignment_invalid(&parent, &child, 1, 2));
-        assert!(!ad.is_assignment_invalid(&parent, &child, 1, 3));
+        assert!(!ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(2)));
+        assert!(!ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(3)));
     }
 
     #[test]
     fn the_hall_set_adds_up_the_parent_and_the_child() {
         let ad = probe();
         // S_parent = {0}, S_child = {2}: the union has the capacity 2 although neither side does.
-        let parent = merged(&[path_property(&ad, &[0]), ad.empty_property()]);
-        let child = merged(&[path_property(&ad, &[2]), ad.empty_property()]);
-        assert!(ad.is_assignment_invalid(&parent, &child, 1, 0));
-        assert!(ad.is_assignment_invalid(&parent, &child, 1, 2));
-        assert!(!ad.is_assignment_invalid(&parent, &child, 1, 1));
+        let parent = merged(&ad, &[path_property(&ad, &[0]), ad.empty_property()]);
+        let child = merged(&ad, &[path_property(&ad, &[2]), ad.empty_property()]);
+        assert!(ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(0)));
+        assert!(ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(2)));
+        assert!(!ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(1)));
     }
 
     #[test]
     fn the_hall_set_counts_a_shared_value_once() {
         let ad = probe();
         // The same value on both sides: |S_parent U S_child| = 1, below the capacity.
-        let parent = merged(&[path_property(&ad, &[0]), ad.empty_property()]);
-        let child = merged(&[path_property(&ad, &[0]), ad.empty_property()]);
+        let parent = merged(&ad, &[path_property(&ad, &[0]), ad.empty_property()]);
+        let child = merged(&ad, &[path_property(&ad, &[0]), ad.empty_property()]);
         for value in 0..4 {
-            assert!(!ad.is_assignment_invalid(&parent, &child, 1, value));
+            assert!(!ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(value)));
         }
     }
 
@@ -1035,9 +1026,9 @@ mod test_all_diff {
         // Regression guard on the final `&&`: a full capacity does not filter other values. A
         // union of the right size but a value outside it is valid, and conversely.
         let ad = probe();
-        let parent = merged(&[path_property(&ad, &[0]), path_property(&ad, &[1])]);
+        let parent = merged(&ad, &[path_property(&ad, &[0]), path_property(&ad, &[1])]);
         let child = ad.empty_property();
-        assert!(!ad.is_assignment_invalid(&parent, &child, 1, 3));
+        assert!(!ad.is_assignment_invalid(&parent, &child, 1, ad.symbol(3)));
     }
 
     #[test]
@@ -1047,11 +1038,11 @@ mod test_all_diff {
         let ad = ad(&[dom(3), dom(3), dom(3), dom(3)]);
         let td1 = path_property(&ad, &[0]);
         let mut td2 = ad.identity_property();
-        td2.update(&td1, 1, true); // constituent A: v1 = 1
-        td2.update(&td1, 2, true); // constituent B: v1 = 2
+        ad.fold(&mut td2, &td1, 1, true); // constituent A: v1 = 1
+        ad.fold(&mut td2, &td1, 2, true); // constituent B: v1 = 2
         let bu3 = path_property(&ad, &[2]); // v3 = 2
-        assert_eq!(sets_of(&td2), (vec![0], vec![0, 1, 2]));
-        assert!(ad.is_assignment_invalid(&td2, &bu3, 2, 1));
+        assert_eq!(sets_of(&ad, &td2), (vec![0], vec![0, 1, 2]));
+        assert!(ad.is_assignment_invalid(&td2, &bu3, 2, ad.symbol(1)));
     }
 
     #[test]
@@ -1063,7 +1054,7 @@ mod test_all_diff {
         ad.update_variable_ordering(&[x, y]);
         let empty = ad.empty_property();
         for value in 0..3 {
-            assert!(ad.is_assignment_invalid(&empty, &empty, 0, value));
+            assert!(ad.is_assignment_invalid(&empty, &empty, 0, ad.symbol(value)));
         }
     }
 
@@ -1289,13 +1280,19 @@ mod test_all_diff {
     #[test]
     fn a_property_is_a_single_state_when_every_path_takes_the_same_values() {
         let ad = ad(&[dom(4), dom(4), dom(4)]);
-        assert!(ad.empty_property().is_single_state());
-        assert!(path_property(&ad, &[1, 2]).is_single_state());
+        assert!(ad.is_single_state(&ad.empty_property(), 0));
+        assert!(ad.is_single_state(&path_property(&ad, &[1, 2]), 0));
         // The same values in another order are the same state.
-        let same_values = merged(&[path_property(&ad, &[1, 2]), path_property(&ad, &[2, 1])]);
-        assert!(same_values.is_single_state());
+        let same_values = merged(
+            &ad,
+            &[path_property(&ad, &[1, 2]), path_property(&ad, &[2, 1])],
+        );
+        assert!(ad.is_single_state(&same_values, 0));
         // A value taken on some paths only: $A \neq S$.
-        let mixed = merged(&[path_property(&ad, &[1, 2]), path_property(&ad, &[1, 3])]);
-        assert!(!mixed.is_single_state());
+        let mixed = merged(
+            &ad,
+            &[path_property(&ad, &[1, 2]), path_property(&ad, &[1, 3])],
+        );
+        assert!(!ad.is_single_state(&mixed, 0));
     }
 }

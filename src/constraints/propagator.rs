@@ -11,27 +11,39 @@
 //!
 //! # The contract
 //!
-//! - [`Propagator`] is implemented by a constraint and names `type Property`. It holds what needs
-//!   the constraint itself: the constructors of the summary (identity and empty) and the edge
-//!   test [`is_assignment_invalid`](Propagator::is_assignment_invalid).
-//! - [`Property`] is implemented by the property type. Its methods take and return `&Self`, so
-//!   the compiler can fold into a scratch property and swap it into place without allocating, and
-//!   equality and hashing are the standard [`PartialEq`] and [`Hash`], which also let properties
-//!   be deduplicated in hash-based collections.
+//! - [`Property`] is the state itself, and nothing else: plain data, compared with the standard
+//!   [`PartialEq`] and hashed with the standard [`Hash`] (which also lets properties be
+//!   deduplicated in hash-based collections). It holds no data of its constraint: the compiler
+//!   stores one property per node, per constraint and per direction, often millions of them, so
+//!   every byte counts, and a shared pointer would also cost an atomic operation per copy.
+//! - [`Propagator`] is implemented by a constraint and names `type Property` and `type Symbol`.
+//!   It holds every operation on the properties, since they need the constraint's own data (a
+//!   value numbering, an automaton, a table): the constructors (identity and empty), the fold of
+//!   one edge ([`update`](Propagator::update)), the join ([`merge`](Propagator::merge)) and the
+//!   edge test ([`is_assignment_invalid`](Propagator::is_assignment_invalid)). Every method that
+//!   changes a property does it in place, so the compiler folds into a scratch property and swaps
+//!   it into place without allocating.
+//! - A [`Symbol`](Propagator::Symbol) is an edge value as the constraint reads it (a bit, a
+//!   letter of an automaton, a flag "is counted"). The compiler asks for the symbol of every value
+//!   of every layer of the scope once, with [`symbol`](Propagator::symbol), and from then on
+//!   passes symbols: no value is looked up in a map during a fold.
+//!
+//! An edge of a layer outside the scope adds nothing to a summary: the property it carries is
+//! absorbed as it is, with [`absorb`](Propagator::absorb), which is the join
+//! [`merge`](Propagator::merge) unless the property keeps parts that only one direction folds.
 //!
 //! The laws both must obey (merge is a join, folds are merges, equality is faithful, filtering is
-//! sound, ...) are the same as before, and are checked by the tests of
-//! [`constraints`](crate::constraints): they are stated there, and everything below refers to
-//! them. The traits are sealed: the set of constraints is closed (see
-//! [`ConstraintShapeKey`](crate::modelling::ConstraintShapeKey)), so no one outside the crate
-//! implements them.
+//! sound, ...) are checked by the tests of [`constraints`](crate::constraints): they are stated
+//! there, and everything below refers to them. The traits are sealed: the set of constraints is
+//! closed (see [`ConstraintShapeKey`](crate::modelling::ConstraintShapeKey)), so no one outside the
+//! crate implements them.
 //!
 //! # Example
 //!
 //! The property of [`Sum`](crate::constraints::Sum) is an interval `[min, max]`:
 //!
 //! ```
-//! use aicad::constraints::{Propagator, Property, Sum};
+//! use aicad::constraints::{Propagator, Sum};
 //! use aicad::modelling::*;
 //!
 //! let mut problem = Problem::default();
@@ -42,10 +54,10 @@
 //! // The property of the path x = 1, folded from the empty property of the root.
 //! let root = sum.empty_property();
 //! let mut node = sum.identity_property();
-//! node.update(&root, 1, true);
+//! sum.update(&mut node, &root, sum.symbol(1));
 //! // Merging a property with itself changes nothing: merge is idempotent.
 //! let mut merged = node.clone();
-//! merged.merge(&node);
+//! sum.merge(&mut merged, &node);
 //! assert_eq!(merged, node);
 //! ```
 use std::hash::Hash;
@@ -54,65 +66,42 @@ use crate::modelling::Constraint;
 
 use super::sealed;
 
-/// The state the compiler keeps on a node of the MDD for one constraint, without dynamic
-/// dispatch: a summary of the partial assignments of the paths that reach the node (top-down) or
-/// leave it (bottom-up), restricted to the scope of the constraint.
+/// The state the compiler keeps on a node of the MDD for one constraint: a summary of the
+/// partial assignments of the paths that reach the node (top-down) or leave it (bottom-up),
+/// restricted to the scope of the constraint.
 ///
-/// The type is named by its constraint, [`Propagator::Property`], which is why every method takes
-/// `&Self`: the compiler folds into one scratch property per constraint and never allocates
-/// during a fold. Equality and hashing are the standard [`PartialEq`] and [`Hash`]; equal
-/// properties must hash equally, and nodes that hold equal properties for every constraint are
-/// collapsed into one (this loses nothing only if equality is faithful, see the laws in the
+/// Plain data: every operation is a method of its constraint, [`Propagator`]. Equality and
+/// hashing are the standard [`PartialEq`] and [`Hash`]; equal properties must hash equally, and
+/// nodes that hold equal properties for every constraint are collapsed into one (this loses
+/// nothing only if equality is faithful, see the laws in the
 /// [module documentation](crate::constraints)).
-///
-/// Implementors must obey the laws of the contract, stated in the
-/// [module documentation](crate::constraints) and checked by its tests.
 pub trait Property:
-    Clone + Eq + Hash + deepsize::DeepSizeOf + Send + Sync + sealed::Sealed
+    Clone + Eq + Hash + std::fmt::Debug + deepsize::DeepSizeOf + Send + Sync + sealed::Sealed
 {
-    /// Absorbs into `self` one edge above the node: `other` is the top-down property of the
-    /// parent and `assignment` the value of the edge. The value is part of the summary only if
-    /// `in_scope`, which tells whether the layer of the parent is in the scope; otherwise the
-    /// edge adds nothing and `other` is absorbed as it is. Accumulates, never overwrites.
-    fn update(&mut self, other: &Self, assignment: isize, in_scope: bool);
-
-    /// Absorbs into `self` one edge below the node: `other` is the bottom-up property of the
-    /// child. Defaults to [`update`](Property::update), which is right when the summary does not
-    /// depend on the direction.
-    fn update_backward(&mut self, other: &Self, assignment: isize, in_scope: bool) {
-        self.update(other, assignment, in_scope);
-    }
-
-    /// Replaces `self` by a property that describes at least the paths of both. A join:
-    /// idempotent, commutative, associative, and neutral on the identity.
-    fn merge(&mut self, other: &Self);
-
-    /// Appends to `out` the coordinates that place this property in the state space of its
-    /// constraint, used by `MergeHeuristic::StateSimilarity` to merge the nodes that are closest.
-    /// Finite numbers, and always the same count for a given constraint. Properties that are
-    /// close must be similar; equal ones do not reach the heuristic, since `collapse` merges them
-    /// first.
-    fn push_order_key(&self, out: &mut Vec<f64>);
-
-    /// True if the property describes a single state of the constraint: all the paths it
-    /// summarises lead to the same state. A property in a node resulting from non-interchangeable
-    /// paths must return false.
-    fn is_single_state(&self) -> bool;
 }
 
-/// A constraint seen by the compiler: the typed half of [`Constraint`], which names the property it computes and the
-/// operations that need the constraint itself.
+/// A constraint seen by the compiler: the typed half of [`Constraint`], which names the property
+/// it computes and holds every operation on it.
 ///
 /// The compiler downcasts each constraint once, when the compilation starts, and from then on
 /// calls the concrete methods: no trait object is involved in the folds, merges and comparisons
-/// of the properties. See the [module documentation](self) for the division of work between this
-/// trait and [`Property`].
+/// of the properties. See the [module documentation](self).
+///
+/// Implementors must obey the laws of the contract, stated in the
+/// [module documentation](crate::constraints) and checked by its tests.
 pub trait Propagator: Constraint + sealed::Sealed {
     /// The property type this constraint folds on its nodes.
     type Property: Property;
 
+    /// An edge value as the constraint reads it. See the [module documentation](self).
+    type Symbol: Copy + std::fmt::Debug + Send + Sync;
+
+    /// The symbol of `value`, a value of a variable of the scope. Called once per value of each
+    /// layer of the scope, before any fold.
+    fn symbol(&self, value: isize) -> Self::Symbol;
+
     /// The summary of no path at all: the start of a fold, and the neutral element of
-    /// [`merge`](Property::merge).
+    /// [`merge`](Propagator::merge).
     fn identity_property(&self) -> Self::Property;
 
     /// Resets `property` to [`identity_property`](Propagator::identity_property) in place,
@@ -133,7 +122,58 @@ pub trait Propagator: Constraint + sealed::Sealed {
         self.empty_property()
     }
 
-    /// True if the edge of value `assignment` at `layer` can be removed, given the top-down
+    /// Absorbs into `property` one edge of the scope above the node: `parent` is the top-down
+    /// property of the parent and `symbol` the value of the edge. Accumulates, never overwrites.
+    fn update(&self, property: &mut Self::Property, parent: &Self::Property, symbol: Self::Symbol);
+
+    /// Absorbs into `property` one edge of the scope below the node: `child` is the bottom-up
+    /// property of the child. Defaults to [`update`](Propagator::update), which is right when
+    /// the summary does not depend on the direction.
+    fn update_backward(
+        &self,
+        property: &mut Self::Property,
+        child: &Self::Property,
+        symbol: Self::Symbol,
+    ) {
+        self.update(property, child, symbol);
+    }
+
+    /// Replaces `property` by a property that describes at least the paths of both. A join:
+    /// idempotent, commutative, associative, and neutral on the identity.
+    fn merge(&self, property: &mut Self::Property, other: &Self::Property);
+
+    /// True if absorbing a single property into the identity gives that very property, so that
+    /// the compiler can copy the property of a node's only parent instead of folding it. True
+    /// whenever [`absorb`](Propagator::absorb) is the join, since the identity is neutral for it.
+    const ABSORB_COPIES: bool = true;
+
+    /// Absorbs into `property` one edge outside the scope above the node, whose parent holds the
+    /// top-down property `parent`: the edge adds nothing, so the parent's paths are absorbed as
+    /// they are. Defaults to [`merge`](Propagator::merge); a property with parts that only the
+    /// bottom-up direction folds leaves them alone here.
+    fn absorb(&self, property: &mut Self::Property, parent: &Self::Property) {
+        self.merge(property, parent);
+    }
+
+    /// Absorbs into `property` one edge outside the scope below the node, whose child holds the
+    /// bottom-up property `child`. Defaults to [`absorb`](Propagator::absorb).
+    fn absorb_backward(&self, property: &mut Self::Property, child: &Self::Property) {
+        self.absorb(property, child);
+    }
+
+    /// Appends to `out` the coordinates that place `property` in the state space of the
+    /// constraint, used by `MergeHeuristic::StateSimilarity` to merge the nodes that are closest.
+    /// Finite numbers, and always the same count for a given constraint. Properties that are
+    /// close must be similar; equal ones do not reach the heuristic, since `collapse` merges them
+    /// first.
+    fn push_order_key(&self, property: &Self::Property, out: &mut Vec<f64>);
+
+    /// True if `property`, the top-down property of a node of `layer`, describes a single state
+    /// of the constraint: all the paths it summarises lead to the same state. A property in a
+    /// node resulting from non-interchangeable paths must return false.
+    fn is_single_state(&self, property: &Self::Property, layer: usize) -> bool;
+
+    /// True if the edge of symbol `symbol` at `layer` can be removed, given the top-down
     /// property of its `parent` and the bottom-up property of its `child`. Only called for the
     /// layers in the scope. Must be sound; see the laws in the
     /// [module documentation](crate::constraints).
@@ -142,6 +182,6 @@ pub trait Propagator: Constraint + sealed::Sealed {
         parent: &Self::Property,
         child: &Self::Property,
         layer: usize,
-        assignment: isize,
+        symbol: Self::Symbol,
     ) -> bool;
 }

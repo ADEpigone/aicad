@@ -53,8 +53,9 @@
 //!
 //! # Design notes
 //!
-//! - **Only the set $V$ is stored**, in an [`Arc`] shared by the constraint and all its
-//!   properties. No domain is read, so domains may change freely after construction.
+//! - **Only the set $V$ is stored**, by the constraint, which gives the symbol of an edge as
+//!   whether its value is counted; the property holds the two counts alone, as `u32` (8 bytes).
+//!   No domain is read, so domains may change freely after construction.
 //! - **The structural key is self-contained**: it holds the arity, the sorted values of $V$, and
 //!   both bounds. Two `Among` built with the values in a different order get the same key.
 //!
@@ -82,45 +83,28 @@ use std::sync::Arc;
 /// Per-node state of [`Among`]: the smallest and the largest number of scope variables that take
 /// a value of the set along the paths that reach the node (top-down) or leave it (bottom-up).
 ///
-/// `(usize::MAX, 0)` means that no path has been folded in yet, which is the identity of `merge`;
+/// `(u32::MAX, 0)` means that no path has been folded in yet, which is the identity of `merge`;
 /// it is recognised by `min > max`. `merge` takes the smallest minimum and the largest maximum, so
 /// a merged node over-approximates both parents. See the [module documentation](self).
-#[derive(Clone, Debug, deepsize::DeepSizeOf)]
+///
+/// The counts are `u32`, as a count never exceeds the size of the scope: the property is 8 bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, deepsize::DeepSizeOf)]
 pub struct AmongProperty {
-    /// The set $V$ of counted values.
-    values: Arc<FxHashSet<isize>>,
     /// The smallest count of values of $V$ over the paths summarised.
-    min: usize,
+    min: u32,
     /// The largest count of values of $V$ over the paths summarised.
-    max: usize,
+    max: u32,
 }
 
 impl AmongProperty {
-    /// The summary with the given counts, for the counted `values`.
-    fn new(values: Arc<FxHashSet<isize>>, min: usize, max: usize) -> Self {
-        Self { values, min, max }
+    /// The summary with the given counts.
+    fn new(min: u32, max: u32) -> Self {
+        Self { min, max }
     }
 
     /// True if no path has been folded into this property.
     fn has_no_path(&self) -> bool {
         self.min > self.max
-    }
-}
-
-/// Two properties of the same `Among` are equal when their intervals are, whatever the set $V$:
-/// it is the same for every property of a constraint, and it is not part of the state.
-impl PartialEq for AmongProperty {
-    fn eq(&self, other: &Self) -> bool {
-        self.min == other.min && self.max == other.max
-    }
-}
-
-impl Eq for AmongProperty {}
-
-impl std::hash::Hash for AmongProperty {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_usize(self.min);
-        state.write_usize(self.max);
     }
 }
 
@@ -232,18 +216,48 @@ impl Constraint for Among {
 
 impl Propagator for Among {
     type Property = AmongProperty;
+    /// Whether the value is counted: 1 if it is in $V$, 0 otherwise.
+    type Symbol = u32;
+
+    fn symbol(&self, value: isize) -> u32 {
+        u32::from(self.values.contains(&value))
+    }
 
     fn identity_property(&self) -> AmongProperty {
-        AmongProperty::new(self.values.clone(), usize::MAX, 0)
+        AmongProperty::new(u32::MAX, 0)
     }
 
     fn set_identity(&self, property: &mut AmongProperty) {
-        property.min = usize::MAX;
+        property.min = u32::MAX;
         property.max = 0;
     }
 
     fn empty_property(&self) -> AmongProperty {
-        AmongProperty::new(self.values.clone(), 0, 0)
+        AmongProperty::new(0, 0)
+    }
+
+    fn update(&self, property: &mut AmongProperty, parent: &AmongProperty, delta: u32) {
+        // A parent without paths adds none: shifting its sentinels would overflow `min` and
+        // would turn the sentinel `max` of 0 into a real count.
+        if parent.has_no_path() {
+            return;
+        }
+        property.min = property.min.min(parent.min + delta);
+        property.max = property.max.max(parent.max + delta);
+    }
+
+    fn merge(&self, property: &mut AmongProperty, other: &AmongProperty) {
+        property.min = property.min.min(other.min);
+        property.max = property.max.max(other.max);
+    }
+
+    fn push_order_key(&self, property: &AmongProperty, out: &mut Vec<f64>) {
+        out.push(property.min as f64);
+        out.push(property.max as f64);
+    }
+
+    fn is_single_state(&self, property: &AmongProperty, _layer: usize) -> bool {
+        !property.has_no_path() && property.min == property.max
     }
 
     fn is_assignment_invalid(
@@ -251,7 +265,7 @@ impl Propagator for Among {
         parent: &AmongProperty,
         child: &AmongProperty,
         _layer: usize,
-        assignment: isize,
+        delta: u32,
     ) -> bool {
         // A node without any path cannot be crossed by an edge. This also keeps the additions
         // below away from the sentinel `usize::MAX`, which would overflow.
@@ -259,40 +273,13 @@ impl Propagator for Among {
             return true;
         }
 
-        let delta = usize::from(self.values.contains(&assignment));
-        let local_lb = parent.min + child.min + delta;
-        let local_ub = parent.max + child.max + delta;
+        let local_lb = (parent.min + child.min + delta) as usize;
+        let local_ub = (parent.max + child.max + delta) as usize;
         local_lb > self.ub || local_ub < self.lb
     }
 }
 
-impl Property for AmongProperty {
-    fn update(&mut self, other: &AmongProperty, assignment: isize, in_scope: bool) {
-        // A parent without paths adds none: shifting its sentinels would overflow `min` and
-        // would turn the sentinel `max` of 0 into a real count.
-        if other.has_no_path() {
-            return;
-        }
-
-        let delta = usize::from(in_scope && self.values.contains(&assignment));
-        self.min = self.min.min(other.min + delta);
-        self.max = self.max.max(other.max + delta);
-    }
-
-    fn merge(&mut self, other: &AmongProperty) {
-        self.min = self.min.min(other.min);
-        self.max = self.max.max(other.max);
-    }
-
-    fn push_order_key(&self, out: &mut Vec<f64>) {
-        out.push(self.min as f64);
-        out.push(self.max as f64);
-    }
-
-    fn is_single_state(&self) -> bool {
-        !self.has_no_path() && self.min == self.max
-    }
-}
+impl Property for AmongProperty {}
 
 #[cfg(test)]
 mod test_among {
@@ -462,7 +449,7 @@ mod test_among {
         let mut property = among.empty_property();
         for &value in values {
             let mut next = among.identity_property();
-            next.update(&property, value, true);
+            among.fold(&mut next, &property, value, true);
             property = next;
         }
         property
@@ -471,13 +458,13 @@ mod test_among {
     /// A property whose interval is exactly `[lo, hi]`, for a constraint counting the value 1.
     fn interval(among: &Among, lo: usize, hi: usize) -> AmongProperty {
         let mut property = path_property(among, &vec![1; lo]);
-        property.merge(&path_property(among, &vec![1; hi]));
+        among.merge(&mut property, &path_property(among, &vec![1; hi]));
         property
     }
 
     /// The `(min, max)` of a property.
     fn bounds(property: &AmongProperty) -> (usize, usize) {
-        (property.min, property.max)
+        (property.min as usize, property.max as usize)
     }
 
     fn hash_of(property: &AmongProperty) -> u64 {
@@ -691,14 +678,14 @@ mod test_among {
         let among = among_of(2, &[1], 0, 2);
         assert_eq!(bounds(&among.empty_property()), (0, 0));
         let mut key = Vec::new();
-        among.empty_property().push_order_key(&mut key);
+        among.push_order_key(&among.empty_property(), &mut key);
         assert_eq!(key, vec![0.0, 0.0]);
     }
 
     #[test]
     fn identity_property_holds_the_no_path_sentinels() {
         let among = among_of(2, &[1], 0, 2);
-        assert_eq!(bounds(&among.identity_property()), (usize::MAX, 0));
+        assert_eq!(bounds(&among.identity_property()), (u32::MAX as usize, 0));
         assert_ne!(among.identity_property(), among.empty_property());
     }
 
@@ -717,7 +704,7 @@ mod test_among {
         let parent = interval(&among, 1, 2);
         let mut child = among.identity_property();
         // The value 1 is in the set but the layer is out of scope: nothing is counted.
-        child.update(&parent, 1, false);
+        among.fold(&mut child, &parent, 1, false);
         assert_eq!(child, parent);
     }
 
@@ -725,8 +712,8 @@ mod test_among {
     fn folding_two_parents_takes_the_extreme_counts() {
         let among = among_of(3, &[1], 0, 3);
         let mut node = among.identity_property();
-        node.update(&interval(&among, 0, 1), 1, true);
-        node.update(&interval(&among, 2, 3), 1, true);
+        among.fold(&mut node, &interval(&among, 0, 1), 1, true);
+        among.fold(&mut node, &interval(&among, 2, 3), 1, true);
         assert_eq!(bounds(&node), (1, 4));
     }
 
@@ -736,11 +723,11 @@ mod test_among {
         let left = interval(&among, 0, 1);
         let right = interval(&among, 2, 3);
         let mut lr = among.identity_property();
-        lr.update(&left, 1, true);
-        lr.update(&right, 1, true);
+        among.fold(&mut lr, &left, 1, true);
+        among.fold(&mut lr, &right, 1, true);
         let mut rl = among.identity_property();
-        rl.update(&right, 1, true);
-        rl.update(&left, 1, true);
+        among.fold(&mut rl, &right, 1, true);
+        among.fold(&mut rl, &left, 1, true);
         assert_eq!(lr, rl);
     }
 
@@ -749,10 +736,10 @@ mod test_among {
         // Folding the identity must neither overflow nor turn the sentinel maximum 0 into a count.
         let among = among_of(2, &[1], 0, 2);
         let mut node = among.identity_property();
-        node.update(&among.identity_property(), 1, true);
+        among.fold(&mut node, &among.identity_property(), 1, true);
         assert_eq!(node, among.identity_property());
         // And it does not disturb a real parent folded in afterwards.
-        node.update(&path_property(&among, &[0]), 1, true);
+        among.fold(&mut node, &path_property(&among, &[0]), 1, true);
         assert_eq!(bounds(&node), (1, 1));
     }
 
@@ -760,13 +747,13 @@ mod test_among {
     fn merge_takes_the_smallest_min_and_the_largest_max() {
         let among = among_of(3, &[1], 0, 3);
         let mut a = interval(&among, 1, 2);
-        a.merge(&interval(&among, 0, 1));
+        among.merge(&mut a, &interval(&among, 0, 1));
         assert_eq!(bounds(&a), (0, 2));
         let mut key = Vec::new();
-        a.push_order_key(&mut key);
+        among.push_order_key(&a, &mut key);
         assert_eq!(key, vec![0.0, 2.0]);
         let mut disjoint = interval(&among, 0, 0);
-        disjoint.merge(&interval(&among, 3, 3));
+        among.merge(&mut disjoint, &interval(&among, 3, 3));
         assert_eq!(bounds(&disjoint), (0, 3));
     }
 
@@ -777,17 +764,17 @@ mod test_among {
         let b = interval(&among, 0, 3);
 
         let mut twice = a.clone();
-        twice.merge(&a);
+        among.merge(&mut twice, &a);
         assert_eq!(twice, a);
 
         let mut ab = a.clone();
-        ab.merge(&b);
+        among.merge(&mut ab, &b);
         let mut ba = b.clone();
-        ba.merge(&a);
+        among.merge(&mut ba, &a);
         assert_eq!(ab, ba);
 
         let mut with_identity = a.clone();
-        with_identity.merge(&among.identity_property());
+        among.merge(&mut with_identity, &among.identity_property());
         assert_eq!(with_identity, a);
     }
 
@@ -814,7 +801,7 @@ mod test_among {
         let among = among_of(4, &[1], 3, 4);
         let parent = interval(&among, 1, 2);
         let child = interval(&among, 0, 1);
-        assert!(!among.is_assignment_invalid(&parent, &child, 1, 1));
+        assert!(!among.is_assignment_invalid(&parent, &child, 1, among.symbol(1)));
     }
 
     #[test]
@@ -838,7 +825,7 @@ mod test_among {
         for (lb, ub, value, invalid) in cases {
             let among = among_of(4, &[1], lb, ub);
             assert_eq!(
-                among.is_assignment_invalid(&parent, &child, 1, value),
+                among.is_assignment_invalid(&parent, &child, 1, among.symbol(value)),
                 invalid,
                 "bounds [{lb}, {ub}] edge value {value}"
             );
@@ -852,8 +839,8 @@ mod test_among {
         let among = among_of(2, &[1], 2, 2);
         let parent = path_property(&among, &[1]);
         let child = among.empty_property();
-        assert!(!among.is_assignment_invalid(&parent, &child, 1, 1));
-        assert!(among.is_assignment_invalid(&parent, &child, 1, 0));
+        assert!(!among.is_assignment_invalid(&parent, &child, 1, among.symbol(1)));
+        assert!(among.is_assignment_invalid(&parent, &child, 1, among.symbol(0)));
     }
 
     #[test]
@@ -862,10 +849,10 @@ mod test_among {
         let one = path_property(&among, &[1]);
         let none = among.empty_property();
         // Parent only: 1 + 1 = 2 with an edge in the set. Child only: the same.
-        assert!(!among.is_assignment_invalid(&one, &none, 1, 1));
-        assert!(!among.is_assignment_invalid(&none, &one, 1, 1));
+        assert!(!among.is_assignment_invalid(&one, &none, 1, among.symbol(1)));
+        assert!(!among.is_assignment_invalid(&none, &one, 1, among.symbol(1)));
         // Both: 1 + 1 + 1 = 3 > ub.
-        assert!(among.is_assignment_invalid(&one, &one, 1, 1));
+        assert!(among.is_assignment_invalid(&one, &one, 1, among.symbol(1)));
     }
 
     #[test]
@@ -875,7 +862,7 @@ mod test_among {
         let among = among_of(2, &[1], 1, 1);
         let parent = interval(&among, 0, 2);
         let child = among.empty_property();
-        assert!(!among.is_assignment_invalid(&parent, &child, 1, 0));
+        assert!(!among.is_assignment_invalid(&parent, &child, 1, among.symbol(0)));
     }
 
     #[test]
@@ -888,7 +875,7 @@ mod test_among {
             let parent = path_property(&among, &vec![1; ones]);
             for value in 0..3 {
                 assert!(
-                    among.is_assignment_invalid(&parent, &child, 1, value),
+                    among.is_assignment_invalid(&parent, &child, 1, among.symbol(value)),
                     "count {ones} edge value {value}"
                 );
             }
@@ -901,9 +888,9 @@ mod test_among {
         let among = among_of(2, &[1], 0, 2);
         let identity = among.identity_property();
         let real = path_property(&among, &[1]);
-        assert!(among.is_assignment_invalid(&identity, &identity, 0, 0));
-        assert!(among.is_assignment_invalid(&identity, &real, 0, 1));
-        assert!(among.is_assignment_invalid(&real, &identity, 0, 1));
+        assert!(among.is_assignment_invalid(&identity, &identity, 0, among.symbol(0)));
+        assert!(among.is_assignment_invalid(&identity, &real, 0, among.symbol(1)));
+        assert!(among.is_assignment_invalid(&real, &identity, 0, among.symbol(1)));
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1159,14 +1146,14 @@ mod test_among {
     #[test]
     fn a_property_is_a_single_state_when_every_path_has_the_same_count() {
         let among = among_of(3, &[1], 0, 3);
-        assert!(among.empty_property().is_single_state());
-        assert!(path_property(&among, &[1, 0]).is_single_state());
+        assert!(among.is_single_state(&among.empty_property(), 0));
+        assert!(among.is_single_state(&path_property(&among, &[1, 0]), 0));
         // Different values, same count.
         let mut same_count = path_property(&among, &[1, 0]);
-        same_count.merge(&path_property(&among, &[0, 1]));
-        assert!(same_count.is_single_state());
-        assert!(!interval(&among, 0, 1).is_single_state());
+        among.merge(&mut same_count, &path_property(&among, &[0, 1]));
+        assert!(among.is_single_state(&same_count, 0));
+        assert!(!among.is_single_state(&interval(&among, 0, 1), 0));
         // The identity summarises no path.
-        assert!(!among.identity_property().is_single_state());
+        assert!(!among.is_single_state(&among.identity_property(), 0));
     }
 }

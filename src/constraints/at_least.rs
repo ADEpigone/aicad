@@ -72,8 +72,9 @@
 //!   that decides whether two nodes are the same (equality, hash and the merge heuristics' key),
 //!   so two nodes with the same $M$ and a different $m$ are kept apart although they filter the
 //!   same edges. See the task "AtLeast keeps a bound it never uses".
-//! - **Only the set $V$ is stored**, in an [`Arc`] shared by the constraint and all its
-//!   properties. No domain is read, so domains may change freely after construction.
+//! - **Only the set $V$ is stored**, by the constraint, which gives the symbol of an edge as
+//!   whether its value is counted; the property holds the two counts alone, as `u32` (8 bytes).
+//!   No domain is read, so domains may change freely after construction.
 //! - **The structural key is self-contained**: it holds the arity, the sorted values of $V$ and
 //!   $lb$. Two `AtLeast` built with the values in a different order get the same key.
 //!
@@ -102,53 +103,28 @@ use std::sync::Arc;
 /// take a value of the set along the paths that reach the node (top-down) or leave it
 /// (bottom-up), both capped at `lb`.
 ///
-/// `(usize::MAX, 0)` means that no path has been folded in yet, which is the identity of `merge`;
+/// `(u32::MAX, 0)` means that no path has been folded in yet, which is the identity of `merge`;
 /// it is recognised by `min > max`. `merge` takes the smallest minimum and the largest maximum, so
 /// a merged node over-approximates both parents. See the [module documentation](self).
-#[derive(Clone, Debug, deepsize::DeepSizeOf)]
+///
+/// The counts are `u32`, as a count never exceeds the size of the scope: the property is 8 bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, deepsize::DeepSizeOf)]
 pub struct AtLeastProperty {
-    /// The set $V$ of counted values.
-    values: Arc<FxHashSet<isize>>,
-    /// The bound at which the counts are capped.
-    lb: usize,
     /// The smallest capped count of the paths summarised.
-    min: usize,
+    min: u32,
     /// The largest capped count of the paths summarised.
-    max: usize,
+    max: u32,
 }
 
 impl AtLeastProperty {
-    /// The summary with the given counts, for the counted `values` and the bound `lb`.
-    fn new(values: Arc<FxHashSet<isize>>, lb: usize, min: usize, max: usize) -> Self {
-        Self {
-            values,
-            lb,
-            min,
-            max,
-        }
+    /// The summary with the given counts.
+    fn new(min: u32, max: u32) -> Self {
+        Self { min, max }
     }
 
     /// True if no path has been folded into this property.
     fn has_no_path(&self) -> bool {
         self.min > self.max
-    }
-}
-
-/// Two properties of the same `AtLeast` are equal when their capped intervals are, whatever the
-/// set $V$ and the bound: they are the same for every property of a constraint, and they are not
-/// part of the state.
-impl PartialEq for AtLeastProperty {
-    fn eq(&self, other: &Self) -> bool {
-        self.min == other.min && self.max == other.max
-    }
-}
-
-impl Eq for AtLeastProperty {}
-
-impl std::hash::Hash for AtLeastProperty {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_usize(self.min);
-        state.write_usize(self.max);
     }
 }
 
@@ -251,18 +227,53 @@ impl Constraint for AtLeast {
 
 impl Propagator for AtLeast {
     type Property = AtLeastProperty;
+    /// Whether the value is counted: 1 if it is in $V$, 0 otherwise.
+    type Symbol = u32;
+
+    fn symbol(&self, value: isize) -> u32 {
+        u32::from(self.values.contains(&value))
+    }
 
     fn identity_property(&self) -> AtLeastProperty {
-        AtLeastProperty::new(self.values.clone(), self.lb, usize::MAX, 0)
+        AtLeastProperty::new(u32::MAX, 0)
     }
 
     fn set_identity(&self, property: &mut AtLeastProperty) {
-        property.min = usize::MAX;
+        property.min = u32::MAX;
         property.max = 0;
     }
 
     fn empty_property(&self) -> AtLeastProperty {
-        AtLeastProperty::new(self.values.clone(), self.lb, 0, 0)
+        AtLeastProperty::new(0, 0)
+    }
+
+    fn update(&self, property: &mut AtLeastProperty, parent: &AtLeastProperty, delta: u32) {
+        // A parent without paths adds none: shifting its sentinels would overflow `min` and
+        // would turn the sentinel `max` of 0 into a real count.
+        if parent.has_no_path() {
+            return;
+        }
+        // Cap at `lb`: once a count is already >= lb, every further increment is provably
+        // interchangeable for every future decision (there is no upper bound left to violate).
+        let lb = self.lb as u32;
+        property.min = property.min.min(parent.min + delta).min(lb);
+        property.max = property.max.max(parent.max + delta).min(lb);
+    }
+
+    fn merge(&self, property: &mut AtLeastProperty, other: &AtLeastProperty) {
+        // Both operands are already capped at `lb` by `update`, so a plain min/max fold
+        // preserves that invariant without needing to re-cap here.
+        property.min = property.min.min(other.min);
+        property.max = property.max.max(other.max);
+    }
+
+    fn push_order_key(&self, property: &AtLeastProperty, out: &mut Vec<f64>) {
+        out.push(property.min as f64);
+        out.push(property.max as f64);
+    }
+
+    fn is_single_state(&self, property: &AtLeastProperty, _layer: usize) -> bool {
+        !property.has_no_path() && property.min == property.max
     }
 
     fn is_assignment_invalid(
@@ -270,7 +281,7 @@ impl Propagator for AtLeast {
         parent: &AtLeastProperty,
         child: &AtLeastProperty,
         _layer: usize,
-        assignment: isize,
+        delta: u32,
     ) -> bool {
         // A node without any path cannot be crossed by an edge. Checking it also keeps a bogus
         // count out of the sum below.
@@ -281,42 +292,11 @@ impl Propagator for AtLeast {
         // No upper bound exists, so the edge can only be pruned if even the best completion
         // (the largest count reaching the parent, the largest count leaving the child, and this
         // edge's own contribution) cannot reach `lb`.
-        let delta = usize::from(self.values.contains(&assignment));
-        parent.max + child.max + delta < self.lb
+        ((parent.max + child.max + delta) as usize) < self.lb
     }
 }
 
-impl Property for AtLeastProperty {
-    fn update(&mut self, other: &AtLeastProperty, assignment: isize, in_scope: bool) {
-        // A parent without paths adds none: shifting its sentinels would overflow `min` and
-        // would turn the sentinel `max` of 0 into a real count.
-        if other.has_no_path() {
-            return;
-        }
-
-        let delta = usize::from(in_scope && self.values.contains(&assignment));
-        // Cap at `lb`: once a count is already >= lb, every further increment is provably
-        // interchangeable for every future decision (there is no upper bound left to violate).
-        self.min = self.min.min(other.min + delta).min(self.lb);
-        self.max = self.max.max(other.max + delta).min(self.lb);
-    }
-
-    fn merge(&mut self, other: &AtLeastProperty) {
-        // Both operands are already capped at `lb` by `update`, so a plain min/max fold
-        // preserves that invariant without needing to re-cap here.
-        self.min = self.min.min(other.min);
-        self.max = self.max.max(other.max);
-    }
-
-    fn push_order_key(&self, out: &mut Vec<f64>) {
-        out.push(self.min as f64);
-        out.push(self.max as f64);
-    }
-
-    fn is_single_state(&self) -> bool {
-        !self.has_no_path() && self.min == self.max
-    }
-}
+impl Property for AtLeastProperty {}
 
 #[cfg(test)]
 mod test_at_least {
@@ -473,7 +453,7 @@ mod test_at_least {
         let mut property = constraint.empty_property();
         for &value in values {
             let mut next = constraint.identity_property();
-            next.update(&property, value, true);
+            constraint.fold(&mut next, &property, value, true);
             property = next;
         }
         property
@@ -483,13 +463,13 @@ mod test_at_least {
     /// `constraint.lb` must be at least `hi`, otherwise the counts are capped.
     fn interval(constraint: &AtLeast, lo: usize, hi: usize) -> AtLeastProperty {
         let mut property = path_property(constraint, &vec![1; lo]);
-        property.merge(&path_property(constraint, &vec![1; hi]));
+        constraint.merge(&mut property, &path_property(constraint, &vec![1; hi]));
         property
     }
 
     /// The `(min, max)` of a property.
     fn bounds(property: &AtLeastProperty) -> (usize, usize) {
-        (property.min, property.max)
+        (property.min as usize, property.max as usize)
     }
 
     fn hash_of(property: &AtLeastProperty) -> u64 {
@@ -712,14 +692,17 @@ mod test_at_least {
         let constraint = at_least_of(2, &[1], 2);
         assert_eq!(bounds(&constraint.empty_property()), (0, 0));
         let mut key = Vec::new();
-        constraint.empty_property().push_order_key(&mut key);
+        constraint.push_order_key(&constraint.empty_property(), &mut key);
         assert_eq!(key, vec![0.0, 0.0]);
     }
 
     #[test]
     fn identity_property_holds_the_no_path_sentinels() {
         let constraint = at_least_of(2, &[1], 2);
-        assert_eq!(bounds(&constraint.identity_property()), (usize::MAX, 0));
+        assert_eq!(
+            bounds(&constraint.identity_property()),
+            (u32::MAX as usize, 0)
+        );
         assert_ne!(constraint.identity_property(), constraint.empty_property());
     }
 
@@ -756,7 +739,7 @@ mod test_at_least {
         let parent = interval(&constraint, 1, 2);
         let mut child = constraint.identity_property();
         // The value 1 is in the set but the layer is out of scope: nothing is counted.
-        child.update(&parent, 1, false);
+        constraint.fold(&mut child, &parent, 1, false);
         assert_eq!(child, parent);
     }
 
@@ -764,8 +747,8 @@ mod test_at_least {
     fn folding_two_parents_takes_the_extreme_counts() {
         let constraint = at_least_of(3, &[1], 10);
         let mut node = constraint.identity_property();
-        node.update(&interval(&constraint, 0, 1), 1, true);
-        node.update(&interval(&constraint, 2, 3), 1, true);
+        constraint.fold(&mut node, &interval(&constraint, 0, 1), 1, true);
+        constraint.fold(&mut node, &interval(&constraint, 2, 3), 1, true);
         assert_eq!(bounds(&node), (1, 4));
     }
 
@@ -774,8 +757,8 @@ mod test_at_least {
         // Bound 2: [0, 1] + 1 = [1, 2] and [2, 2] + 1 = [3, 3], capped to [2, 2].
         let constraint = at_least_of(3, &[1], 2);
         let mut node = constraint.identity_property();
-        node.update(&interval(&constraint, 0, 1), 1, true);
-        node.update(&interval(&constraint, 2, 2), 1, true);
+        constraint.fold(&mut node, &interval(&constraint, 0, 1), 1, true);
+        constraint.fold(&mut node, &interval(&constraint, 2, 2), 1, true);
         assert_eq!(bounds(&node), (1, 2));
     }
 
@@ -785,11 +768,11 @@ mod test_at_least {
         let left = interval(&constraint, 0, 1);
         let right = interval(&constraint, 2, 3);
         let mut lr = constraint.identity_property();
-        lr.update(&left, 1, true);
-        lr.update(&right, 1, true);
+        constraint.fold(&mut lr, &left, 1, true);
+        constraint.fold(&mut lr, &right, 1, true);
         let mut rl = constraint.identity_property();
-        rl.update(&right, 1, true);
-        rl.update(&left, 1, true);
+        constraint.fold(&mut rl, &right, 1, true);
+        constraint.fold(&mut rl, &left, 1, true);
         assert_eq!(lr, rl);
     }
 
@@ -798,10 +781,10 @@ mod test_at_least {
         // Folding the identity must neither overflow nor turn the sentinel maximum 0 into a count.
         let constraint = at_least_of(2, &[1], 2);
         let mut node = constraint.identity_property();
-        node.update(&constraint.identity_property(), 1, true);
+        constraint.fold(&mut node, &constraint.identity_property(), 1, true);
         assert_eq!(node, constraint.identity_property());
         // And it does not disturb a real parent folded in afterwards.
-        node.update(&path_property(&constraint, &[0]), 1, true);
+        constraint.fold(&mut node, &path_property(&constraint, &[0]), 1, true);
         assert_eq!(bounds(&node), (1, 1));
     }
 
@@ -809,13 +792,13 @@ mod test_at_least {
     fn merge_takes_the_smallest_min_and_the_largest_max() {
         let constraint = at_least_of(3, &[1], 10);
         let mut a = interval(&constraint, 1, 2);
-        a.merge(&interval(&constraint, 0, 1));
+        constraint.merge(&mut a, &interval(&constraint, 0, 1));
         assert_eq!(bounds(&a), (0, 2));
         let mut key = Vec::new();
-        a.push_order_key(&mut key);
+        constraint.push_order_key(&a, &mut key);
         assert_eq!(key, vec![0.0, 2.0]);
         let mut disjoint = interval(&constraint, 0, 0);
-        disjoint.merge(&interval(&constraint, 3, 3));
+        constraint.merge(&mut disjoint, &interval(&constraint, 3, 3));
         assert_eq!(bounds(&disjoint), (0, 3));
     }
 
@@ -826,17 +809,17 @@ mod test_at_least {
         let b = interval(&constraint, 0, 3);
 
         let mut twice = a.clone();
-        twice.merge(&a);
+        constraint.merge(&mut twice, &a);
         assert_eq!(twice, a);
 
         let mut ab = a.clone();
-        ab.merge(&b);
+        constraint.merge(&mut ab, &b);
         let mut ba = b.clone();
-        ba.merge(&a);
+        constraint.merge(&mut ba, &a);
         assert_eq!(ab, ba);
 
         let mut with_identity = a.clone();
-        with_identity.merge(&constraint.identity_property());
+        constraint.merge(&mut with_identity, &constraint.identity_property());
         assert_eq!(with_identity, a);
     }
 
@@ -844,7 +827,7 @@ mod test_at_least {
     fn merging_capped_nodes_stays_below_the_bound() {
         let constraint = at_least_of(4, &[1], 2);
         let mut node = path_property(&constraint, &[1, 1, 1]);
-        node.merge(&path_property(&constraint, &[0]));
+        constraint.merge(&mut node, &path_property(&constraint, &[0]));
         assert_eq!(bounds(&node), (0, 2));
     }
 
@@ -882,7 +865,7 @@ mod test_at_least {
         for (lb, value, invalid) in cases {
             let constraint = at_least_of(4, &[1], lb);
             assert_eq!(
-                constraint.is_assignment_invalid(&parent, &child, 1, value),
+                constraint.is_assignment_invalid(&parent, &child, 1, constraint.symbol(value)),
                 invalid,
                 "lb {lb} edge value {value}"
             );
@@ -896,8 +879,8 @@ mod test_at_least {
         let constraint = at_least_of(2, &[1], 2);
         let parent = path_property(&constraint, &[1]);
         let child = constraint.empty_property();
-        assert!(!constraint.is_assignment_invalid(&parent, &child, 1, 1));
-        assert!(constraint.is_assignment_invalid(&parent, &child, 1, 0));
+        assert!(!constraint.is_assignment_invalid(&parent, &child, 1, constraint.symbol(1)));
+        assert!(constraint.is_assignment_invalid(&parent, &child, 1, constraint.symbol(0)));
     }
 
     #[test]
@@ -906,12 +889,12 @@ mod test_at_least {
         let one = path_property(&constraint, &[1]);
         let none = constraint.empty_property();
         // Parent only: 1 + 1 = 2 with an edge in the set. Child only: the same.
-        assert!(!constraint.is_assignment_invalid(&one, &none, 1, 1));
-        assert!(!constraint.is_assignment_invalid(&none, &one, 1, 1));
+        assert!(!constraint.is_assignment_invalid(&one, &none, 1, constraint.symbol(1)));
+        assert!(!constraint.is_assignment_invalid(&none, &one, 1, constraint.symbol(1)));
         // Both, with an edge out of the set: 1 + 1 = 2.
-        assert!(!constraint.is_assignment_invalid(&one, &one, 1, 0));
+        assert!(!constraint.is_assignment_invalid(&one, &one, 1, constraint.symbol(0)));
         // Neither: 0 + 0 + 1 = 1 < 2.
-        assert!(constraint.is_assignment_invalid(&none, &none, 1, 1));
+        assert!(constraint.is_assignment_invalid(&none, &none, 1, constraint.symbol(1)));
     }
 
     #[test]
@@ -927,7 +910,12 @@ mod test_at_least {
                     .iter()
                     .map(|&lo| {
                         let parent = interval(&helper, lo, 2);
-                        constraint.is_assignment_invalid(&parent, &child, 1, value)
+                        constraint.is_assignment_invalid(
+                            &parent,
+                            &child,
+                            1,
+                            constraint.symbol(value),
+                        )
                     })
                     .collect();
                 assert!(
@@ -945,8 +933,8 @@ mod test_at_least {
         let capped = path_property(&constraint, &[1, 1, 1]);
         let none = constraint.empty_property();
         for value in 0..3 {
-            assert!(!constraint.is_assignment_invalid(&capped, &none, 1, value));
-            assert!(!constraint.is_assignment_invalid(&none, &capped, 1, value));
+            assert!(!constraint.is_assignment_invalid(&capped, &none, 1, constraint.symbol(value)));
+            assert!(!constraint.is_assignment_invalid(&none, &capped, 1, constraint.symbol(value)));
         }
     }
 
@@ -955,7 +943,7 @@ mod test_at_least {
         let constraint = at_least_of(2, &[1], 0);
         let zero = constraint.empty_property();
         for value in 0..3 {
-            assert!(!constraint.is_assignment_invalid(&zero, &zero, 1, value));
+            assert!(!constraint.is_assignment_invalid(&zero, &zero, 1, constraint.symbol(value)));
         }
     }
 
@@ -966,9 +954,9 @@ mod test_at_least {
         let constraint = at_least_of(2, &[1], 1);
         let identity = constraint.identity_property();
         let real = path_property(&constraint, &[1]);
-        assert!(constraint.is_assignment_invalid(&identity, &identity, 0, 0));
-        assert!(constraint.is_assignment_invalid(&identity, &real, 0, 1));
-        assert!(constraint.is_assignment_invalid(&real, &identity, 0, 1));
+        assert!(constraint.is_assignment_invalid(&identity, &identity, 0, constraint.symbol(0)));
+        assert!(constraint.is_assignment_invalid(&identity, &real, 0, constraint.symbol(1)));
+        assert!(constraint.is_assignment_invalid(&real, &identity, 0, constraint.symbol(1)));
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1258,13 +1246,13 @@ mod test_at_least {
     #[test]
     fn a_property_is_a_single_state_when_every_path_has_the_same_capped_count() {
         let constraint = at_least_of(3, &[1], 2);
-        assert!(constraint.empty_property().is_single_state());
-        assert!(path_property(&constraint, &[1, 0]).is_single_state());
+        assert!(constraint.is_single_state(&constraint.empty_property(), 0));
+        assert!(constraint.is_single_state(&path_property(&constraint, &[1, 0]), 0));
         // Beyond the bound the counts are the same state.
         let mut capped = path_property(&constraint, &[1, 1]);
-        capped.merge(&path_property(&constraint, &[1, 1, 1]));
-        assert!(capped.is_single_state());
-        assert!(!interval(&constraint, 0, 1).is_single_state());
-        assert!(!constraint.identity_property().is_single_state());
+        constraint.merge(&mut capped, &path_property(&constraint, &[1, 1, 1]));
+        assert!(constraint.is_single_state(&capped, 0));
+        assert!(!constraint.is_single_state(&interval(&constraint, 0, 1), 0));
+        assert!(!constraint.is_single_state(&constraint.identity_property(), 0));
     }
 }

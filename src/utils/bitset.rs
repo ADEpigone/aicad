@@ -43,8 +43,10 @@ use std::hash::Hash;
 pub(crate) enum Bitset {
     /// A capacity of at most 64: the single word, without a heap allocation.
     Inline(u64),
-    /// A larger capacity: one word per 64 elements.
-    Heap(Vec<u64>),
+    /// A larger capacity: one word per 64 elements. A boxed slice rather than a `Vec`: the
+    /// capacity never changes, and the set stays two words wide (properties are stored by the
+    /// million, see `mdd::compiler`).
+    Heap(Box<[u64]>),
 }
 
 impl Bitset {
@@ -54,7 +56,7 @@ impl Bitset {
         if number_words == 1 {
             Self::Inline(0)
         } else {
-            Self::Heap(vec![0; number_words])
+            Self::Heap(vec![0; number_words].into_boxed_slice())
         }
     }
 
@@ -62,7 +64,7 @@ impl Bitset {
     fn words(&self) -> &[u64] {
         match self {
             Bitset::Inline(w) => std::slice::from_ref(w),
-            Bitset::Heap(v) => v.as_slice(),
+            Bitset::Heap(v) => v,
         }
     }
 
@@ -70,7 +72,7 @@ impl Bitset {
     fn words_mut(&mut self) -> &mut [u64] {
         match self {
             Bitset::Inline(w) => std::slice::from_mut(w),
-            Bitset::Heap(v) => v.as_mut_slice(),
+            Bitset::Heap(v) => v,
         }
     }
 
@@ -112,6 +114,10 @@ impl Bitset {
 
     /// Replaces `self` by its union with `other`. The two must have the same capacity.
     pub(crate) fn union(&mut self, other: &Bitset) {
+        if let (Bitset::Inline(word), Bitset::Inline(other_word)) = (&mut *self, other) {
+            *word |= *other_word;
+            return;
+        }
         let other_words = other.words();
         let words = self.words_mut();
         debug_assert!(words.len() == other_words.len());
@@ -138,6 +144,10 @@ impl Bitset {
 
     /// Replaces `self` by its intersection with `other`. The two must have the same capacity.
     pub(crate) fn intersect(&mut self, other: &Bitset) {
+        if let (Bitset::Inline(word), Bitset::Inline(other_word)) = (&mut *self, other) {
+            *word &= *other_word;
+            return;
+        }
         let other_words = other.words();
         let words = self.words_mut();
         debug_assert!(words.len() == other_words.len());

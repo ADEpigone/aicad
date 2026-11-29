@@ -28,7 +28,7 @@
 //! smallest such diagram for the order (the table is a set of disjoint paths, which reduction
 //! folds on the shared prefixes and suffixes), and every node lies on at least one tuple. The
 //! nodes of the table MDD are numbered globally, layer after layer, so a node identifier tells its
-//! layer, and are shared by all the properties through an [`Arc`].
+//! layer; the table MDD is kept by the constraint, and the properties hold node identifiers only.
 //!
 //! A node of the problem's MDD carries a set of nodes of the table MDD.
 //!
@@ -78,8 +78,8 @@
 //! - **The reduced MDD is the property's alphabet.** The sets are of node identifiers, kept
 //!   sorted, so a union is a merge of two lists and membership a binary search. No other
 //!   structure is needed on the path from a node to its tuples. The MDD is built in
-//!   $O(k\,|T| \log |T|)$ from the tuples sorted in the compiler's order, and shared through an
-//!   [`Arc`], so the properties of all the nodes point to the same copy.
+//!   $O(k\,|T| \log |T|)$ from the tuples sorted in the compiler's order, and kept by the
+//!   constraint: the properties hold node identifiers only.
 //! - **The order is static.** The table MDD depends on the order of the layers, which is fixed
 //!   before the constraint is used; asking for a new order rebuilds it. The size of the
 //!   reduced MDD depends on the order, and finding the best one is NP-hard, so the order of the
@@ -303,36 +303,16 @@ fn union_into(into: &mut Vec<u32>, other: &[u32]) {
 /// by the scope variables of some path from the root; bottom-up, the nodes from which the sink is
 /// reachable by the scope variables of some path to the sink. The empty set means that no path
 /// has been folded in, which is the identity of `merge`. See the [module documentation](self).
-#[derive(Clone, Debug, deepsize::DeepSizeOf)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, deepsize::DeepSizeOf)]
 pub struct TableProperty {
-    /// The table MDD. Shared with the constraint.
-    mdd: Arc<TableMdd>,
     /// The nodes of the table MDD, sorted, without duplicates.
     nodes: Vec<u32>,
 }
 
-/// Two properties of the same `Table` are equal when their sets of nodes are: the table MDD is
-/// the same for every property of a constraint, and it is not part of the state.
-impl PartialEq for TableProperty {
-    fn eq(&self, other: &Self) -> bool {
-        self.nodes == other.nodes
-    }
-}
-
-impl Eq for TableProperty {}
-
-impl std::hash::Hash for TableProperty {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        for &node in &self.nodes {
-            state.write_u32(node);
-        }
-    }
-}
-
 impl TableProperty {
     /// The set of `nodes`, which must be sorted and without duplicates.
-    fn new(mdd: Arc<TableMdd>, nodes: Vec<u32>) -> Self {
-        Self { mdd, nodes }
+    fn new(nodes: Vec<u32>) -> Self {
+        Self { nodes }
     }
 
     /// Absorbs the sorted, deduplicated list `reached`, built from unsorted ids.
@@ -399,11 +379,10 @@ impl Table {
     }
 
     /// The table MDD, which exists once the order is known.
-    fn mdd(&self) -> Arc<TableMdd> {
+    fn mdd(&self) -> &TableMdd {
         self.mdd
-            .as_ref()
+            .as_deref()
             .expect("Table: update_variable_ordering has not been called")
-            .clone()
     }
 }
 
@@ -495,9 +474,15 @@ impl Constraint for Table {
 
 impl Propagator for Table {
     type Property = TableProperty;
+    /// The value itself, which labels the edges of the table MDD.
+    type Symbol = isize;
+
+    fn symbol(&self, value: isize) -> isize {
+        value
+    }
 
     fn identity_property(&self) -> TableProperty {
-        TableProperty::new(self.mdd(), vec![])
+        TableProperty::new(vec![])
     }
 
     fn set_identity(&self, property: &mut TableProperty) {
@@ -505,74 +490,44 @@ impl Propagator for Table {
     }
 
     fn empty_property(&self) -> TableProperty {
-        let mdd = self.mdd();
-        let root = mdd.root();
-        TableProperty::new(mdd, vec![root])
+        TableProperty::new(vec![self.mdd().root()])
     }
 
     fn empty_property_backward(&self) -> TableProperty {
+        TableProperty::new(vec![self.mdd().sink()])
+    }
+
+    fn update(&self, property: &mut TableProperty, parent: &TableProperty, value: isize) {
         let mdd = self.mdd();
-        let sink = mdd.sink();
-        TableProperty::new(mdd, vec![sink])
+        let reached: Vec<u32> = parent
+            .nodes
+            .iter()
+            .filter_map(|&node| mdd.child(node, value))
+            .collect();
+        property.absorb(reached);
     }
 
-    fn is_assignment_invalid(
-        &self,
-        parent: &TableProperty,
-        child: &TableProperty,
-        _layer: usize,
-        assignment: isize,
-    ) -> bool {
-        !parent.nodes.iter().any(|&node| {
-            parent
-                .mdd
-                .child(node, assignment)
-                .is_some_and(|next| child.nodes.binary_search(&next).is_ok())
-        })
-    }
-}
-
-impl Property for TableProperty {
-    fn update(&mut self, other: &TableProperty, assignment: isize, in_scope: bool) {
-        if in_scope {
-            let reached: Vec<u32> = other
-                .nodes
-                .iter()
-                .filter_map(|&node| self.mdd.child(node, assignment))
-                .collect();
-            self.absorb(reached);
-        } else {
-            union_into(&mut self.nodes, &other.nodes);
-        }
+    fn update_backward(&self, property: &mut TableProperty, child: &TableProperty, value: isize) {
+        let mdd = self.mdd();
+        let reached: Vec<u32> = child
+            .nodes
+            .iter()
+            .flat_map(|&node| mdd.parents_with(node, value))
+            .map(|&(_, parent)| parent)
+            .collect();
+        property.absorb(reached);
     }
 
-    fn update_backward(&mut self, other: &TableProperty, assignment: isize, in_scope: bool) {
-        if in_scope {
-            let reached: Vec<u32> = other
-                .nodes
-                .iter()
-                .flat_map(|&node| self.mdd.parents_with(node, assignment))
-                .map(|&(_, parent)| parent)
-                .collect();
-            self.absorb(reached);
-        } else {
-            union_into(&mut self.nodes, &other.nodes);
-        }
+    fn merge(&self, property: &mut TableProperty, other: &TableProperty) {
+        union_into(&mut property.nodes, &other.nodes);
     }
 
-    fn merge(&mut self, other: &TableProperty) {
-        union_into(&mut self.nodes, &other.nodes);
-    }
-
-    /// The first and the last node of the set, and its size. The nodes of a layer are numbered
-    /// in the lexicographic order of the prefixes that reach them, so sets with close ends hold
-    /// similar tuples. The empty set has its own coordinates.
-    fn push_order_key(&self, out: &mut Vec<f64>) {
-        match (self.nodes.first(), self.nodes.last()) {
+    fn push_order_key(&self, property: &TableProperty, out: &mut Vec<f64>) {
+        match (property.nodes.first(), property.nodes.last()) {
             (Some(&first), Some(&last)) => {
                 out.push(first as f64);
                 out.push(last as f64);
-                out.push(self.nodes.len() as f64);
+                out.push(property.nodes.len() as f64);
             }
             _ => {
                 out.push(-1.0);
@@ -582,12 +537,26 @@ impl Property for TableProperty {
         }
     }
 
-    /// One node of the table MDD, or none: a path that no tuple continues is dead, and dead paths
-    /// are interchangeable since nothing can follow them.
-    fn is_single_state(&self) -> bool {
-        self.nodes.len() <= 1
+    fn is_single_state(&self, property: &TableProperty, _layer: usize) -> bool {
+        property.nodes.len() <= 1
+    }
+
+    fn is_assignment_invalid(
+        &self,
+        parent: &TableProperty,
+        child: &TableProperty,
+        _layer: usize,
+        value: isize,
+    ) -> bool {
+        let mdd = self.mdd();
+        !parent.nodes.iter().any(|&node| {
+            mdd.child(node, value)
+                .is_some_and(|next| child.nodes.binary_search(&next).is_ok())
+        })
     }
 }
+
+impl Property for TableProperty {}
 
 #[cfg(test)]
 mod test_table {
@@ -712,9 +681,9 @@ mod test_table {
     }
 
     /// The order key of a property, collected into a vector so the tests can compare it.
-    fn order_key(property: &TableProperty) -> Vec<f64> {
+    fn order_key(constraint: &Table, property: &TableProperty) -> Vec<f64> {
         let mut key = Vec::new();
-        property.push_order_key(&mut key);
+        constraint.push_order_key(property, &mut key);
         key
     }
 
@@ -914,9 +883,9 @@ mod test_table {
         // `-1` after `-1` is accepted, and the order of the sorted tuples does not matter.
         let top = table.empty_property();
         let mut one = table.identity_property();
-        one.update(&top, -1, true);
+        table.fold(&mut one, &top, -1, true);
         let mut end = table.identity_property();
-        end.update(&one, -1, true);
+        table.fold(&mut end, &one, -1, true);
         assert_eq!(nodes_of(&end), vec![table.mdd().sink()]);
     }
 
@@ -961,7 +930,7 @@ mod test_table {
     #[should_panic(expected = "update_variable_ordering has not been called")]
     fn a_property_needs_the_ordering() {
         let (_, vars) = problem_of(2, 3);
-        Table::new(vars, vec![vec![0, 0]]).identity_property();
+        Table::new(vars, vec![vec![0, 0]]).empty_property();
     }
 
     #[test]
@@ -972,9 +941,9 @@ mod test_table {
         let tuples: Vec<Vec<isize>> = (0..3).map(|a| vec![a, a, 0]).collect();
         let mut table = Table::new(vars.clone(), tuples);
         table.update_variable_ordering(&vars);
-        assert_eq!(widths(&table.mdd()), vec![1, 3, 1, 1]);
+        assert_eq!(widths(table.mdd()), vec![1, 3, 1, 1]);
         table.update_variable_ordering(&[vars[2], vars[1], vars[0]]);
-        assert_eq!(widths(&table.mdd()), vec![1, 1, 3, 1]);
+        assert_eq!(widths(table.mdd()), vec![1, 1, 3, 1]);
         assert_eq!(table.columns, vec![2, 1, 0]);
     }
 
@@ -1055,7 +1024,7 @@ mod test_table {
         let mut property = table.empty_property();
         for &value in &[1, 1] {
             let mut next = table.identity_property();
-            next.update(&property, value, true);
+            table.fold(&mut next, &property, value, true);
             property = next;
         }
         // (1, 1) can only be followed by 2.
@@ -1065,9 +1034,9 @@ mod test_table {
         assert_eq!(mdd.child(nodes[0], 1), None);
         // (1, 2) is not a prefix of a tuple.
         let mut dead = table.identity_property();
-        dead.update(&table.empty_property(), 1, true);
+        table.fold(&mut dead, &table.empty_property(), 1, true);
         let mut dead2 = table.identity_property();
-        dead2.update(&dead, 2, true);
+        table.fold(&mut dead2, &dead, 2, true);
         assert!(nodes_of(&dead2).is_empty());
     }
 
@@ -1078,13 +1047,13 @@ mod test_table {
         // The suffix (1) leaves the nodes reached by (0, *) and (1, 0): they are one node, the
         // one that holds the edge 1 to the sink; (2, 2) does not leave through 1.
         let mut property = table.identity_property();
-        property.update_backward(&table.empty_property_backward(), 1, true);
+        table.fold_backward(&mut property, &table.empty_property_backward(), 1, true);
         let nodes = nodes_of(&property);
         assert_eq!(nodes.len(), 1);
         assert_eq!(mdd.child(nodes[0], 1), Some(mdd.sink()));
         // (0, 1): the first value that leads to that node.
         let mut up = table.identity_property();
-        up.update_backward(&property, 1, true);
+        table.fold_backward(&mut up, &property, 1, true);
         let first = nodes_of(&up);
         assert!(first.iter().all(|&n| mdd.child(n, 1) == Some(nodes[0])));
     }
@@ -1093,42 +1062,42 @@ mod test_table {
     fn out_of_scope_layers_copy_the_set() {
         let table = small();
         let mut property = table.identity_property();
-        property.update(&table.empty_property(), 7, false);
+        table.fold(&mut property, &table.empty_property(), 7, false);
         assert_eq!(property, table.empty_property());
         let mut property = table.identity_property();
-        property.update_backward(&table.empty_property_backward(), 7, false);
+        table.fold_backward(&mut property, &table.empty_property_backward(), 7, false);
         assert_eq!(property, table.empty_property_backward());
     }
 
     #[test]
     fn merging_unites_the_sets_and_keeps_them_sorted() {
         let table = small();
-        let a = TableProperty::new(table.mdd(), vec![1, 4]);
-        let b = TableProperty::new(table.mdd(), vec![0, 4, 5]);
+        let a = TableProperty::new(vec![1, 4]);
+        let b = TableProperty::new(vec![0, 4, 5]);
         let mut merged = a.clone();
-        merged.merge(&b);
+        table.merge(&mut merged, &b);
         assert_eq!(merged.nodes, vec![0, 1, 4, 5]);
-        assert!(!merged.is_single_state());
+        assert!(!table.is_single_state(&merged, 0));
         let mut merged_again = merged.clone();
-        merged_again.merge(&a);
+        table.merge(&mut merged_again, &a);
         assert_eq!(merged, merged_again);
     }
 
     #[test]
     fn the_single_state_is_at_most_one_node() {
         let table = small();
-        assert!(table.identity_property().is_single_state());
-        assert!(table.empty_property().is_single_state());
-        assert!(TableProperty::new(table.mdd(), vec![3]).is_single_state());
-        assert!(!TableProperty::new(table.mdd(), vec![3, 4]).is_single_state());
+        assert!(table.is_single_state(&table.identity_property(), 0));
+        assert!(table.is_single_state(&table.empty_property(), 0));
+        assert!(table.is_single_state(&TableProperty::new(vec![3]), 0));
+        assert!(!table.is_single_state(&TableProperty::new(vec![3, 4]), 0));
     }
 
     #[test]
     fn equal_sets_are_equal_and_hash_alike() {
         let table = small();
-        let a = TableProperty::new(table.mdd(), vec![1, 3]);
-        let b = TableProperty::new(table.mdd(), vec![1, 3]);
-        let c = TableProperty::new(table.mdd(), vec![1, 4]);
+        let a = TableProperty::new(vec![1, 3]);
+        let b = TableProperty::new(vec![1, 3]);
+        let c = TableProperty::new(vec![1, 4]);
         assert_eq!(a, b);
         assert_eq!(hash_of(&a), hash_of(&b));
         assert_ne!(a, c);
@@ -1138,9 +1107,12 @@ mod test_table {
     #[test]
     fn the_order_key_has_three_finite_numbers() {
         let table = small();
-        assert_eq!(order_key(&table.identity_property()), vec![-1.0, -1.0, 0.0]);
         assert_eq!(
-            order_key(&TableProperty::new(table.mdd(), vec![2, 3, 6])),
+            order_key(&table, &table.identity_property()),
+            vec![-1.0, -1.0, 0.0]
+        );
+        assert_eq!(
+            order_key(&table, &TableProperty::new(vec![2, 3, 6])),
             vec![2.0, 6.0, 3.0]
         );
     }
@@ -1152,16 +1124,16 @@ mod test_table {
         // After x0 = 1 the node holds the edges 0, to the node of the tuples ending in 1, and 1,
         // to the node of the tuple ending in 2. The child is the second one.
         let after_one = mdd.child(mdd.root(), 1).unwrap();
-        let parent = TableProperty::new(table.mdd(), vec![after_one]);
-        let child = TableProperty::new(table.mdd(), vec![mdd.child(after_one, 1).unwrap()]);
-        assert!(!table.is_assignment_invalid(&parent, &child, 1, 1));
-        assert!(table.is_assignment_invalid(&parent, &child, 1, 0));
-        assert!(table.is_assignment_invalid(&parent, &child, 1, 2));
+        let parent = TableProperty::new(vec![after_one]);
+        let child = TableProperty::new(vec![mdd.child(after_one, 1).unwrap()]);
+        assert!(!table.is_assignment_invalid(&parent, &child, 1, table.symbol(1)));
+        assert!(table.is_assignment_invalid(&parent, &child, 1, table.symbol(0)));
+        assert!(table.is_assignment_invalid(&parent, &child, 1, table.symbol(2)));
         // A dead parent or a dead child removes every edge.
-        let dead = TableProperty::new(table.mdd(), vec![]);
+        let dead = TableProperty::new(vec![]);
         for value in 0..3 {
-            assert!(table.is_assignment_invalid(&dead, &child, 1, value));
-            assert!(table.is_assignment_invalid(&parent, &dead, 1, value));
+            assert!(table.is_assignment_invalid(&dead, &child, 1, table.symbol(value)));
+            assert!(table.is_assignment_invalid(&parent, &dead, 1, table.symbol(value)));
         }
     }
 
@@ -1177,13 +1149,13 @@ mod test_table {
                     let mut parent = table.empty_property();
                     for &value in &left[..layer] {
                         let mut next = table.identity_property();
-                        next.update(&parent, value, true);
+                        table.fold(&mut next, &parent, value, true);
                         parent = next;
                     }
                     let mut child = table.empty_property_backward();
                     for &value in right[layer + 1..].iter().rev() {
                         let mut next = table.identity_property();
-                        next.update_backward(&child, value, true);
+                        table.fold_backward(&mut next, &child, value, true);
                         child = next;
                     }
                     for value in 0..3 {
@@ -1191,7 +1163,12 @@ mod test_table {
                         glued.push(value);
                         glued.extend_from_slice(&right[layer + 1..]);
                         assert_eq!(
-                            table.is_assignment_invalid(&parent, &child, layer, value),
+                            table.is_assignment_invalid(
+                                &parent,
+                                &child,
+                                layer,
+                                table.symbol(value)
+                            ),
                             !table.is_satisfied(&glued),
                             "{left:?} | {value} | {right:?} at layer {layer}"
                         );

@@ -74,8 +74,8 @@
 //!
 //! # Design notes
 //!
-//! - **The automaton is shared**: the transition table and the value to symbol map are in
-//!   [`Arc`]s, so the properties of all the nodes point to the same copy.
+//! - **The automaton is kept by the constraint**, which gives the symbol of an edge as the
+//!   column of its value: the property holds the set of states alone.
 //! - **The alphabet is frozen at construction.** Domains that shrink afterwards are fine;
 //!   a value that appears afterwards is rejected, and does not cause a panic.
 //! - **The structural key does not hold the alphabet**, only the table, the initial state and the
@@ -116,54 +116,20 @@ use std::sync::Arc;
 /// accepting state is reachable by the scope variables of some path to the sink. The empty set
 /// means that no path has been folded in, which is the identity of `merge`. See the
 /// [module documentation](self).
-#[derive(Clone, Debug, deepsize::DeepSizeOf)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, deepsize::DeepSizeOf)]
 pub struct RegularProperty {
-    /// Maps a value to the column of the transition table. Shared with the constraint.
-    val_to_symbol: Arc<FxHashMap<isize, usize>>,
-    /// The transition table `[state][symbol]`. Shared with the constraint.
-    transitions: Arc<Vec<Vec<Option<usize>>>>,
-    /// The number of states of the automaton.
-    num_states: usize,
     /// The automaton states that some summarised path ends in.
     states: Bitset,
 }
 
-/// Two properties of the same `Regular` are equal when their sets of states are: the automaton is
-/// the same for every property of a constraint, and it is not part of the state.
-impl PartialEq for RegularProperty {
-    fn eq(&self, other: &Self) -> bool {
-        self.states == other.states
-    }
-}
-
-impl Eq for RegularProperty {}
-
-impl std::hash::Hash for RegularProperty {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        for word in self.states.iter() {
-            state.write_u64(word);
-        }
-    }
-}
-
 impl RegularProperty {
-    /// The empty summary (no state reached), over the given automaton.
-    fn new(
-        num_states: usize,
-        val_to_symbol: Arc<FxHashMap<isize, usize>>,
-        transitions: Arc<Vec<Vec<Option<usize>>>>,
-        seed_states: &[usize],
-    ) -> Self {
+    /// The summary of the paths that end in `seed_states`, over `num_states` states.
+    fn new(num_states: usize, seed_states: &[usize]) -> Self {
         let mut states = Bitset::new(num_states);
         for &state in seed_states {
             states.insert(state);
         }
-        Self {
-            val_to_symbol,
-            transitions,
-            num_states,
-            states,
-        }
+        Self { states }
     }
 }
 
@@ -344,14 +310,18 @@ impl Constraint for Regular {
 
 impl Propagator for Regular {
     type Property = RegularProperty;
+    /// The column of the value in the transition table, or `u32::MAX` for a value outside the
+    /// alphabet, which no transition reads.
+    type Symbol = u32;
+
+    fn symbol(&self, value: isize) -> u32 {
+        self.val_to_symbol
+            .get(&value)
+            .map_or(u32::MAX, |&symbol| symbol as u32)
+    }
 
     fn identity_property(&self) -> RegularProperty {
-        RegularProperty::new(
-            self.num_states,
-            self.val_to_symbol.clone(),
-            self.transitions.clone(),
-            &[],
-        )
+        RegularProperty::new(self.num_states, &[])
     }
 
     fn set_identity(&self, property: &mut RegularProperty) {
@@ -359,22 +329,60 @@ impl Propagator for Regular {
     }
 
     fn empty_property(&self) -> RegularProperty {
-        RegularProperty::new(
-            self.num_states,
-            self.val_to_symbol.clone(),
-            self.transitions.clone(),
-            &[self.initial_state],
-        )
+        RegularProperty::new(self.num_states, &[self.initial_state])
     }
 
     fn empty_property_backward(&self) -> RegularProperty {
         let accepting: Vec<usize> = self.accepting_states.iter().copied().collect();
-        RegularProperty::new(
-            self.num_states,
-            self.val_to_symbol.clone(),
-            self.transitions.clone(),
-            &accepting,
-        )
+        RegularProperty::new(self.num_states, &accepting)
+    }
+
+    fn update(&self, property: &mut RegularProperty, parent: &RegularProperty, symbol: u32) {
+        // A value outside the alphabet is read by no transition: nothing is reached.
+        if symbol == u32::MAX {
+            return;
+        }
+        let symbol = symbol as usize;
+        for state in 0..self.num_states {
+            if !parent.states.contains(state) {
+                continue;
+            }
+            if let Some(next) = self.transitions[state][symbol] {
+                property.states.insert(next);
+            }
+        }
+    }
+
+    fn update_backward(
+        &self,
+        property: &mut RegularProperty,
+        child: &RegularProperty,
+        symbol: u32,
+    ) {
+        // A value outside the alphabet is read by no transition: no state leads anywhere.
+        if symbol == u32::MAX {
+            return;
+        }
+        let symbol = symbol as usize;
+        for state in 0..self.num_states {
+            if let Some(next) = self.transitions[state][symbol]
+                && child.states.contains(next)
+            {
+                property.states.insert(state);
+            }
+        }
+    }
+
+    fn merge(&self, property: &mut RegularProperty, other: &RegularProperty) {
+        property.states.union(&other.states);
+    }
+
+    fn push_order_key(&self, property: &RegularProperty, out: &mut Vec<f64>) {
+        out.push(property.states.size() as f64);
+    }
+
+    fn is_single_state(&self, property: &RegularProperty, _layer: usize) -> bool {
+        property.states.size() <= 1
     }
 
     fn is_assignment_invalid(
@@ -382,12 +390,13 @@ impl Propagator for Regular {
         parent: &RegularProperty,
         child: &RegularProperty,
         _layer: usize,
-        assignment: isize,
+        symbol: u32,
     ) -> bool {
         // A value outside the alphabet is read by no transition.
-        let Some(&symbol) = self.val_to_symbol.get(&assignment) else {
+        if symbol == u32::MAX {
             return true;
-        };
+        }
+        let symbol = symbol as usize;
         for state in 0..self.num_states {
             if !parent.states.contains(state) {
                 continue;
@@ -402,58 +411,7 @@ impl Propagator for Regular {
     }
 }
 
-impl Property for RegularProperty {
-    fn update(&mut self, other: &RegularProperty, assignment: isize, in_scope: bool) {
-        if in_scope {
-            // A value outside the alphabet is read by no transition: nothing is reached.
-            let Some(&symbol) = self.val_to_symbol.get(&assignment) else {
-                return;
-            };
-            for state in 0..self.num_states {
-                if !other.states.contains(state) {
-                    continue;
-                }
-                if let Some(next) = self.transitions[state][symbol] {
-                    self.states.insert(next);
-                }
-            }
-        } else {
-            self.states.union(&other.states);
-        }
-    }
-
-    fn update_backward(&mut self, other: &RegularProperty, assignment: isize, in_scope: bool) {
-        if in_scope {
-            // A value outside the alphabet is read by no transition: no state leads anywhere.
-            let Some(&symbol) = self.val_to_symbol.get(&assignment) else {
-                return;
-            };
-            for state in 0..self.num_states {
-                if let Some(next) = self.transitions[state][symbol]
-                    && other.states.contains(next)
-                {
-                    self.states.insert(state);
-                }
-            }
-        } else {
-            self.states.union(&other.states);
-        }
-    }
-
-    fn merge(&mut self, other: &RegularProperty) {
-        self.states.union(&other.states);
-    }
-
-    fn push_order_key(&self, out: &mut Vec<f64>) {
-        out.push(self.states.size() as f64);
-    }
-
-    /// One automaton state, or none: a path that no transition accepts is dead, and dead paths
-    /// are interchangeable since nothing can follow them.
-    fn is_single_state(&self) -> bool {
-        self.states.size() <= 1
-    }
-}
+impl Property for RegularProperty {}
 
 #[cfg(test)]
 mod test_regular {
@@ -650,19 +608,21 @@ mod test_regular {
 
     /// The states in the set of a property, in increasing order.
     fn states_of(property: &RegularProperty) -> Vec<usize> {
-        (0..property.num_states)
-            .filter(|&s| property.states.contains(s))
+        property
+            .states
+            .iter()
+            .enumerate()
+            .flat_map(|(word, bits)| {
+                (0..64)
+                    .filter(move |b| bits & (1 << b) != 0)
+                    .map(move |b| word * 64 + b)
+            })
             .collect()
     }
 
     /// A property holding exactly `states`, obtained from a constraint with enough states.
     fn with_states(constraint: &Regular, states: &[usize]) -> RegularProperty {
-        let mut property = RegularProperty::new(
-            constraint.num_states,
-            constraint.val_to_symbol.clone(),
-            constraint.transitions.clone(),
-            states,
-        );
+        let mut property = RegularProperty::new(constraint.num_states, states);
         property.states = {
             let mut s = crate::utils::Bitset::new(constraint.num_states);
             for &state in states {
@@ -681,9 +641,9 @@ mod test_regular {
     }
 
     /// The order key of a property, collected into a vector so the tests can compare it.
-    fn order_key(property: &RegularProperty) -> Vec<f64> {
+    fn order_key(constraint: &Regular, property: &RegularProperty) -> Vec<f64> {
         let mut key = Vec::new();
-        property.push_order_key(&mut key);
+        constraint.push_order_key(property, &mut key);
         key
     }
 
@@ -1151,14 +1111,14 @@ mod test_regular {
         let constraint = over(3, &no_two_ones(), 0, &[0, 1]);
         let parent = with_states(&constraint, &[0, 1]);
         let mut one = constraint.identity_property();
-        one.update(&parent, 1, true);
+        constraint.fold(&mut one, &parent, 1, true);
         assert_eq!(states_of(&one), vec![1]);
         let mut zero = constraint.identity_property();
-        zero.update(&parent, 0, true);
+        constraint.fold(&mut zero, &parent, 0, true);
         assert_eq!(states_of(&zero), vec![0]);
         // From {1} alone, the value 1 leads nowhere.
         let mut dead = constraint.identity_property();
-        dead.update(&with_states(&constraint, &[1]), 1, true);
+        constraint.fold(&mut dead, &with_states(&constraint, &[1]), 1, true);
         assert_eq!(states_of(&dead), Vec::<usize>::new());
     }
 
@@ -1167,11 +1127,11 @@ mod test_regular {
         let constraint = over(3, &no_one_then_zero(), 0, &[0]);
         // The value 2 leads to state 3 from every state.
         let mut node = constraint.identity_property();
-        node.update(&with_states(&constraint, &[0]), 1, true);
-        node.update(&with_states(&constraint, &[2]), 0, true);
+        constraint.fold(&mut node, &with_states(&constraint, &[0]), 1, true);
+        constraint.fold(&mut node, &with_states(&constraint, &[2]), 0, true);
         // 0 --1--> 2, and 2 --0--> None.
         assert_eq!(states_of(&node), vec![2]);
-        node.update(&with_states(&constraint, &[1]), 2, true);
+        constraint.fold(&mut node, &with_states(&constraint, &[1]), 2, true);
         assert_eq!(states_of(&node), vec![2, 3]);
     }
 
@@ -1180,9 +1140,9 @@ mod test_regular {
         let constraint = over(3, &no_one_then_zero(), 0, &[0]);
         let parent = with_states(&constraint, &[1, 3]);
         let mut node = constraint.identity_property();
-        node.update(&parent, 1, false);
+        constraint.fold(&mut node, &parent, 1, false);
         assert_eq!(states_of(&node), vec![1, 3]);
-        node.update(&with_states(&constraint, &[0]), 2, false);
+        constraint.fold(&mut node, &with_states(&constraint, &[0]), 2, false);
         assert_eq!(states_of(&node), vec![0, 1, 3]);
     }
 
@@ -1192,14 +1152,14 @@ mod test_regular {
         // Which states lead into {1} on the value 1? Only state 0. On the value 0: none.
         let child = with_states(&constraint, &[1]);
         let mut one = constraint.identity_property();
-        one.update_backward(&child, 1, true);
+        constraint.fold_backward(&mut one, &child, 1, true);
         assert_eq!(states_of(&one), vec![0]);
         let mut zero = constraint.identity_property();
-        zero.update_backward(&child, 0, true);
+        constraint.fold_backward(&mut zero, &child, 0, true);
         assert_eq!(states_of(&zero), Vec::<usize>::new());
         // Into {0} on the value 0, both states lead.
         let mut zero_to_zero = constraint.identity_property();
-        zero_to_zero.update_backward(&with_states(&constraint, &[0]), 0, true);
+        constraint.fold_backward(&mut zero_to_zero, &with_states(&constraint, &[0]), 0, true);
         assert_eq!(states_of(&zero_to_zero), vec![0, 1]);
     }
 
@@ -1207,7 +1167,7 @@ mod test_regular {
     fn update_backward_out_of_scope_copies_the_child() {
         let constraint = over(3, &no_two_ones(), 0, &[0, 1]);
         let mut node = constraint.identity_property();
-        node.update_backward(&with_states(&constraint, &[1]), 1, false);
+        constraint.fold_backward(&mut node, &with_states(&constraint, &[1]), 1, false);
         assert_eq!(states_of(&node), vec![1]);
     }
 
@@ -1216,10 +1176,10 @@ mod test_regular {
         let constraint = over(3, &no_two_ones(), 0, &[0, 1]);
         let everything = with_states(&constraint, &[0, 1]);
         let mut forward = constraint.identity_property();
-        forward.update(&everything, 7, true);
+        constraint.fold(&mut forward, &everything, 7, true);
         assert_eq!(states_of(&forward), Vec::<usize>::new());
         let mut backward = constraint.identity_property();
-        backward.update_backward(&everything, 7, true);
+        constraint.fold_backward(&mut backward, &everything, 7, true);
         assert_eq!(states_of(&backward), Vec::<usize>::new());
     }
 
@@ -1227,9 +1187,9 @@ mod test_regular {
     fn merge_unites_the_sets() {
         let constraint = over(3, &no_one_then_zero(), 0, &[0]);
         let mut a = with_states(&constraint, &[0, 2]);
-        a.merge(&with_states(&constraint, &[2, 3]));
+        constraint.merge(&mut a, &with_states(&constraint, &[2, 3]));
         assert_eq!(states_of(&a), vec![0, 2, 3]);
-        assert_eq!(order_key(&a), vec![3.0]);
+        assert_eq!(order_key(&constraint, &a), vec![3.0]);
     }
 
     #[test]
@@ -1239,17 +1199,17 @@ mod test_regular {
         let b = with_states(&constraint, &[1, 2]);
 
         let mut twice = a.clone();
-        twice.merge(&a);
+        constraint.merge(&mut twice, &a);
         assert_eq!(twice, a);
 
         let mut ab = a.clone();
-        ab.merge(&b);
+        constraint.merge(&mut ab, &b);
         let mut ba = b.clone();
-        ba.merge(&a);
+        constraint.merge(&mut ba, &a);
         assert_eq!(ab, ba);
 
         let mut with_identity = a.clone();
-        with_identity.merge(&constraint.identity_property());
+        constraint.merge(&mut with_identity, &constraint.identity_property());
         assert_eq!(with_identity, a);
     }
 
@@ -1282,10 +1242,10 @@ mod test_regular {
         let (_, vars, mut constraint) = build(&domains, &[0, 1], &table, 0, &[q - 1]);
         constraint.update_variable_ordering(&vars);
         let mut node = constraint.identity_property();
-        node.update(&with_states(&constraint, &[0, 65, 68]), 1, true);
+        constraint.fold(&mut node, &with_states(&constraint, &[0, 65, 68]), 1, true);
         assert_eq!(states_of(&node), vec![1, 66, 69]);
         let mut back = constraint.identity_property();
-        back.update_backward(&with_states(&constraint, &[1, 66, 69]), 1, true);
+        constraint.fold_backward(&mut back, &with_states(&constraint, &[1, 66, 69]), 1, true);
         // 69 is reached from 68 and from 69 itself (capped).
         assert_eq!(states_of(&back), vec![0, 65, 68, 69]);
         assert_eq!(states_of(&constraint.empty_property_backward()), vec![69]);
@@ -1316,7 +1276,7 @@ mod test_regular {
                     &with_states(&constraint, &parent),
                     &with_states(&constraint, &child),
                     1,
-                    value
+                    constraint.symbol(value)
                 ),
                 invalid,
                 "{parent:?} --{value}--> {child:?}"
@@ -1328,7 +1288,7 @@ mod test_regular {
     fn a_value_outside_the_alphabet_is_always_invalid() {
         let constraint = over(3, &no_two_ones(), 0, &[0, 1]);
         let all = with_states(&constraint, &[0, 1]);
-        assert!(constraint.is_assignment_invalid(&all, &all, 1, 9));
+        assert!(constraint.is_assignment_invalid(&all, &all, 1, constraint.symbol(9)));
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1653,10 +1613,10 @@ mod test_regular {
     #[test]
     fn a_property_is_a_single_state_when_the_paths_end_in_one_automaton_state() {
         let constraint = over(3, &no_two_ones(), 0, &[0, 1]);
-        assert!(constraint.empty_property().is_single_state());
-        assert!(with_states(&constraint, &[1]).is_single_state());
-        assert!(!with_states(&constraint, &[0, 1]).is_single_state());
+        assert!(constraint.is_single_state(&constraint.empty_property(), 0));
+        assert!(constraint.is_single_state(&with_states(&constraint, &[1]), 0));
+        assert!(!constraint.is_single_state(&with_states(&constraint, &[0, 1]), 0));
         // No state at all: a dead path, which nothing can follow.
-        assert!(with_states(&constraint, &[]).is_single_state());
+        assert!(constraint.is_single_state(&with_states(&constraint, &[]), 0));
     }
 }

@@ -76,8 +76,9 @@
 //! - **The state grows with the number of bounded values.** A node holds one interval per bounded
 //!   value, so the number of distinct states can grow exponentially with that number. This is why
 //!   a `Gcc` can compile to a much larger diagram than an `Among` or an `AtLeast`.
-//! - **Values and bounds are copied into [`Arc`]s** shared by the constraint and all its
-//!   properties. No domain is read, so domains may change freely after construction.
+//! - **Values and bounds are kept by the constraint**, which gives the symbol of an edge as the
+//!   slot of its value; the property holds the counts alone, as `u32`. No domain is read, so
+//!   domains may change freely after construction.
 //! - **The structural key is self-contained**: it holds the arity and the bounds sorted by value.
 //!   The compiled structure does not depend on the order in which the bounds were declared (the
 //!   order only permutes the slots of the property), so two `Gcc` declared in a different order
@@ -108,63 +109,24 @@ use std::sync::Arc;
 /// scope variables that take it along the paths that reach the node (top-down) or leave it
 /// (bottom-up).
 ///
-/// The vectors have one slot per bounded value. `(usize::MAX, 0)` in every slot means that no
+/// The vectors have one slot per bounded value. `(u32::MAX, 0)` in every slot means that no
 /// path has been folded in yet, which is the identity of `merge`; it is recognised by
 /// `min > max`. `merge` takes the smallest minimum and the largest maximum of each slot, so a
 /// merged node over-approximates both parents. See the [module documentation](self).
-#[derive(Clone, Debug, deepsize::DeepSizeOf)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, deepsize::DeepSizeOf)]
 pub struct GccProperty {
-    /// Maps each bounded value to its slot
-    map: Arc<FxHashMap<isize, usize>>,
-    /// The lower bound of each value, by slot
-    lo: Arc<Vec<usize>>,
-    /// Whether the upper bound of each value, by slot, can never be reached (`hi >= n`). Its
-    /// counts are then capped at `lo`.
-    saturates: Arc<Vec<bool>>,
     /// Smallest count of each value, by slot
-    min: Vec<usize>,
+    min: Box<[u32]>,
     /// Largest count of each value, by slot
-    max: Vec<usize>,
-}
-
-/// Two properties of the same `Gcc` are equal when their counts are, whatever the map and the
-/// bounds: they are the same for every property of a constraint, and they are not part of the
-/// state.
-impl PartialEq for GccProperty {
-    fn eq(&self, other: &Self) -> bool {
-        self.min == other.min && self.max == other.max
-    }
-}
-
-impl Eq for GccProperty {}
-
-impl std::hash::Hash for GccProperty {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        for &bound in self.min.iter() {
-            state.write_usize(bound);
-        }
-        for &bound in self.max.iter() {
-            state.write_usize(bound);
-        }
-    }
+    max: Box<[u32]>,
 }
 
 impl GccProperty {
-    /// The empty summary (every count is 0) for `n` bounded values, with their bit `map` and
-    /// bounds `lo` and `hi`.
-    fn new(
-        n: usize,
-        map: Arc<FxHashMap<isize, usize>>,
-        lo: Arc<Vec<usize>>,
-        saturates: Arc<Vec<bool>>,
-        min_seed: usize,
-    ) -> Self {
+    /// The summary for `n` bounded values whose smallest counts are `min_seed` and largest ones 0.
+    fn new(n: usize, min_seed: u32) -> Self {
         Self {
-            map,
-            lo,
-            saturates,
-            min: vec![min_seed; n],
-            max: vec![0; n],
+            min: vec![min_seed; n].into_boxed_slice(),
+            max: vec![0; n].into_boxed_slice(),
         }
     }
 
@@ -303,33 +265,72 @@ impl Constraint for Gcc {
 
 impl Propagator for Gcc {
     type Property = GccProperty;
+    /// The slot of the value, or the number of slots for a value without bounds.
+    type Symbol = u32;
+
+    fn symbol(&self, value: isize) -> u32 {
+        self.val_to_bit
+            .get(&value)
+            .copied()
+            .unwrap_or(self.bounds.len()) as u32
+    }
 
     fn identity_property(&self) -> GccProperty {
-        GccProperty::new(
-            self.bounds.len(),
-            self.val_to_bit.clone(),
-            self.lo.clone(),
-            self.saturates.clone(),
-            usize::MAX,
-        )
+        GccProperty::new(self.bounds.len(), u32::MAX)
     }
 
     fn set_identity(&self, property: &mut GccProperty) {
-        let n = property.min.len();
-        property.min.clear();
-        property.min.resize(n, usize::MAX);
-        property.max.clear();
-        property.max.resize(n, 0);
+        property.min.fill(u32::MAX);
+        property.max.fill(0);
     }
 
     fn empty_property(&self) -> GccProperty {
-        GccProperty::new(
-            self.bounds.len(),
-            self.val_to_bit.clone(),
-            self.lo.clone(),
-            self.saturates.clone(),
-            0,
-        )
+        GccProperty::new(self.bounds.len(), 0)
+    }
+
+    fn update(&self, property: &mut GccProperty, parent: &GccProperty, slot: u32) {
+        // A parent without paths adds none: shifting its sentinels would overflow `min` and
+        // would turn the sentinel `max` of 0 into a real count.
+        if parent.has_no_path() {
+            return;
+        }
+        // For a value whose upper bound can never bind (`saturates[slot]`), cap the tracked
+        // count at its lower bound once reached: every count >= lo is then behaviorally
+        // identical for every future decision, so collapsing them is exact, not a relaxation.
+        let target = slot as usize;
+        for bit in 0..property.min.len() {
+            if bit == target {
+                let mut new_min = parent.min[bit] + 1;
+                let mut new_max = parent.max[bit] + 1;
+                if self.saturates[bit] {
+                    new_min = new_min.min(self.lo[bit] as u32);
+                    new_max = new_max.min(self.lo[bit] as u32);
+                }
+                property.min[bit] = property.min[bit].min(new_min);
+                property.max[bit] = property.max[bit].max(new_max);
+            } else {
+                property.min[bit] = property.min[bit].min(parent.min[bit]);
+                property.max[bit] = property.max[bit].max(parent.max[bit]);
+            }
+        }
+    }
+
+    fn merge(&self, property: &mut GccProperty, other: &GccProperty) {
+        for bit in 0..property.min.len() {
+            property.min[bit] = property.min[bit].min(other.min[bit]);
+            property.max[bit] = property.max[bit].max(other.max[bit]);
+        }
+    }
+
+    fn push_order_key(&self, property: &GccProperty, out: &mut Vec<f64>) {
+        // One axis per bounded value's min, then one axis per bounded value's max: Gcc's bounds
+        // are genuinely separate dimensions of state, so they aren't collapsed to one number.
+        out.extend(property.min.iter().map(|&x| x as f64));
+        out.extend(property.max.iter().map(|&x| x as f64));
+    }
+
+    fn is_single_state(&self, property: &GccProperty, _layer: usize) -> bool {
+        !property.has_no_path() && property.min == property.max
     }
 
     fn is_assignment_invalid(
@@ -337,27 +338,26 @@ impl Propagator for Gcc {
         parent: &GccProperty,
         child: &GccProperty,
         _layer: usize,
-        assignment: isize,
+        slot: u32,
     ) -> bool {
         // A node without any path cannot be crossed by an edge. This also keeps the additions
-        // below away from the sentinel `usize::MAX`, which would overflow.
+        // below away from the sentinel `u32::MAX`, which would overflow.
         if parent.has_no_path() || child.has_no_path() {
             return true;
         }
 
-        // `bit` is `None` when `assignment` isn't itself one of the bounded values - in that
-        // case this edge contributes `delta = 0` to every bounded value's count, but the bound
-        // check below must still run: an edge to an *unbounded* value can still be the one that
-        // makes some other bounded value's count infeasible to complete (not enough variables
-        // left to reach its lower bound, or already past its upper bound).
-        let bit = self.val_to_bit.get(&assignment).copied();
-        for (slot, (_, lb, ub)) in self.bounds.iter().copied().enumerate() {
-            let delta = usize::from(bit == Some(slot));
-            let min = parent.min[slot] + child.min[slot] + delta;
+        // `slot` is the number of slots when the value isn't itself one of the bounded values -
+        // in that case this edge contributes `delta = 0` to every bounded value's count, but the
+        // bound check below must still run: an edge to an *unbounded* value can still be the one
+        // that makes some other bounded value's count infeasible to complete (not enough
+        // variables left to reach its lower bound, or already past its upper bound).
+        for (bit, (_, lb, ub)) in self.bounds.iter().copied().enumerate() {
+            let delta = u32::from(bit == slot as usize);
+            let min = (parent.min[bit] + child.min[bit] + delta) as usize;
             if min > ub {
                 return true;
             }
-            let max = parent.max[slot] + child.max[slot] + delta;
+            let max = (parent.max[bit] + child.max[bit] + delta) as usize;
             if max < lb {
                 return true;
             }
@@ -366,64 +366,7 @@ impl Propagator for Gcc {
     }
 }
 
-impl Property for GccProperty {
-    fn update(&mut self, other: &GccProperty, assignment: isize, in_scope: bool) {
-        // A parent without paths adds none: shifting its sentinels would overflow `min` and
-        // would turn the sentinel `max` of 0 into a real count.
-        if other.has_no_path() {
-            return;
-        }
-
-        // The slot that this edge counts, if any: no slot is counted out of scope or for an
-        // unbounded value, and `self.min.len()` stands for it.
-        let target_bit = if in_scope {
-            match self.map.get(&assignment) {
-                None => self.min.len(),
-                Some(&bit) => bit,
-            }
-        } else {
-            self.min.len()
-        };
-
-        // Then, we integrate the min-max values for each bounded value from the other property.
-        // For a value whose upper bound can never bind (`saturates[bit]`), cap the tracked
-        // count at its lower bound once reached: every count >= lo is then behaviorally
-        // identical for every future decision, so collapsing them is exact, not a relaxation.
-        for bit in 0..self.min.len() {
-            if bit == target_bit {
-                let mut new_min = other.min[bit] + 1;
-                let mut new_max = other.max[bit] + 1;
-                if self.saturates[bit] {
-                    new_min = new_min.min(self.lo[bit]);
-                    new_max = new_max.min(self.lo[bit]);
-                }
-                self.min[bit] = self.min[bit].min(new_min);
-                self.max[bit] = self.max[bit].max(new_max);
-            } else {
-                self.min[bit] = self.min[bit].min(other.min[bit]);
-                self.max[bit] = self.max[bit].max(other.max[bit]);
-            }
-        }
-    }
-
-    fn merge(&mut self, other: &GccProperty) {
-        for bit in 0..self.min.len() {
-            self.min[bit] = self.min[bit].min(other.min[bit]);
-            self.max[bit] = self.max[bit].max(other.max[bit]);
-        }
-    }
-
-    fn push_order_key(&self, out: &mut Vec<f64>) {
-        // One axis per bounded value's min, then one axis per bounded value's max: Gcc's bounds
-        // are genuinely separate dimensions of state, so they aren't collapsed to one number.
-        out.extend(self.min.iter().map(|&x| x as f64));
-        out.extend(self.max.iter().map(|&x| x as f64));
-    }
-
-    fn is_single_state(&self) -> bool {
-        !self.has_no_path() && self.min == self.max
-    }
-}
+impl Property for GccProperty {}
 
 #[cfg(test)]
 mod test_gcc {
@@ -579,7 +522,7 @@ mod test_gcc {
         let mut property = constraint.empty_property();
         for &value in values {
             let mut next = constraint.identity_property();
-            next.update(&property, value, true);
+            constraint.fold(&mut next, &property, value, true);
             property = next;
         }
         property
@@ -589,7 +532,7 @@ mod test_gcc {
     /// `[0, 0]`. The constraint must not saturate `value`, otherwise the counts are capped.
     fn interval(constraint: &Gcc, value: isize, lo: usize, hi: usize) -> GccProperty {
         let mut property = path_property(constraint, &vec![value; lo]);
-        property.merge(&path_property(constraint, &vec![value; hi]));
+        constraint.merge(&mut property, &path_property(constraint, &vec![value; hi]));
         property
     }
 
@@ -601,9 +544,9 @@ mod test_gcc {
     }
 
     /// The `(min, max)` of the interval of `value` in a property.
-    fn bounds_of(property: &GccProperty, value: isize) -> (usize, usize) {
-        let slot = property.map[&value];
-        (property.min[slot], property.max[slot])
+    fn bounds_of(constraint: &Gcc, property: &GccProperty, value: isize) -> (usize, usize) {
+        let slot = constraint.val_to_bit[&value];
+        (property.min[slot] as usize, property.max[slot] as usize)
     }
 
     fn hash_of(property: &GccProperty) -> u64 {
@@ -614,9 +557,9 @@ mod test_gcc {
     }
 
     /// The order key of a property, collected into a vector so the tests can compare it.
-    fn order_key(property: &GccProperty) -> Vec<f64> {
+    fn order_key(constraint: &Gcc, property: &GccProperty) -> Vec<f64> {
         let mut key = Vec::new();
-        property.push_order_key(&mut key);
+        constraint.push_order_key(property, &mut key);
         key
     }
 
@@ -868,18 +811,18 @@ mod test_gcc {
     fn empty_property_is_the_zero_interval_of_every_value() {
         let constraint = gcc_of(4, &[(1, 0, 2), (2, 1, 3)]);
         let empty = constraint.empty_property();
-        assert_eq!(bounds_of(&empty, 1), (0, 0));
-        assert_eq!(bounds_of(&empty, 2), (0, 0));
+        assert_eq!(bounds_of(&constraint, &empty, 1), (0, 0));
+        assert_eq!(bounds_of(&constraint, &empty, 2), (0, 0));
         // The key lists the minima of all the values, then their maxima.
-        assert_eq!(order_key(&empty), vec![0.0; 4]);
+        assert_eq!(order_key(&constraint, &empty), vec![0.0; 4]);
     }
 
     #[test]
     fn identity_property_holds_the_no_path_sentinels() {
         let constraint = gcc_of(4, &[(1, 0, 2), (2, 1, 3)]);
         let identity = constraint.identity_property();
-        assert_eq!(bounds_of(&identity, 1), (usize::MAX, 0));
-        assert_eq!(bounds_of(&identity, 2), (usize::MAX, 0));
+        assert_eq!(bounds_of(&constraint, &identity, 1), (u32::MAX as usize, 0));
+        assert_eq!(bounds_of(&constraint, &identity, 2), (u32::MAX as usize, 0));
         assert_ne!(identity, constraint.empty_property());
     }
 
@@ -887,11 +830,11 @@ mod test_gcc {
     fn update_counts_only_the_slot_of_the_value() {
         let constraint = gcc_of(6, &[(1, 0, 3), (2, 0, 3)]);
         let one = path_property(&constraint, &[1]);
-        assert_eq!(bounds_of(&one, 1), (1, 1));
-        assert_eq!(bounds_of(&one, 2), (0, 0));
+        assert_eq!(bounds_of(&constraint, &one, 1), (1, 1));
+        assert_eq!(bounds_of(&constraint, &one, 2), (0, 0));
         let mixed = path_property(&constraint, &[1, 2, 2]);
-        assert_eq!(bounds_of(&mixed, 1), (1, 1));
-        assert_eq!(bounds_of(&mixed, 2), (2, 2));
+        assert_eq!(bounds_of(&constraint, &mixed, 1), (1, 1));
+        assert_eq!(bounds_of(&constraint, &mixed, 2), (2, 2));
     }
 
     #[test]
@@ -899,7 +842,7 @@ mod test_gcc {
         let constraint = gcc_of(6, &[(1, 0, 3), (2, 0, 3)]);
         let parent = path_property(&constraint, &[1, 2]);
         let mut child = constraint.identity_property();
-        child.update(&parent, 0, true);
+        constraint.fold(&mut child, &parent, 0, true);
         assert_eq!(child, parent);
     }
 
@@ -909,7 +852,7 @@ mod test_gcc {
         let parent = path_property(&constraint, &[1, 2]);
         let mut child = constraint.identity_property();
         // The value 1 is bounded but the layer is out of scope: nothing is counted.
-        child.update(&parent, 1, false);
+        constraint.fold(&mut child, &parent, 1, false);
         assert_eq!(child, parent);
     }
 
@@ -917,17 +860,26 @@ mod test_gcc {
     fn a_value_whose_upper_bound_can_be_reached_keeps_exact_counts() {
         // Four variables, `hi` 3 < 4: every count up to 3 is kept.
         let constraint = gcc_of(4, &[(1, 2, 3)]);
-        assert_eq!(bounds_of(&path_property(&constraint, &[1; 3]), 1), (3, 3));
+        assert_eq!(
+            bounds_of(&constraint, &path_property(&constraint, &[1; 3]), 1),
+            (3, 3)
+        );
     }
 
     #[test]
     fn a_value_whose_upper_bound_can_never_be_reached_is_capped_at_its_lower_bound() {
         // Three variables, `hi` 3 >= 3: the upper bound can never bind, counts stop at `lo` = 2.
         let constraint = gcc_of(3, &[(1, 2, 3)]);
-        assert_eq!(bounds_of(&path_property(&constraint, &[1]), 1), (1, 1));
-        assert_eq!(bounds_of(&path_property(&constraint, &[1, 1]), 1), (2, 2));
         assert_eq!(
-            bounds_of(&path_property(&constraint, &[1, 1, 1]), 1),
+            bounds_of(&constraint, &path_property(&constraint, &[1]), 1),
+            (1, 1)
+        );
+        assert_eq!(
+            bounds_of(&constraint, &path_property(&constraint, &[1, 1]), 1),
+            (2, 2)
+        );
+        assert_eq!(
+            bounds_of(&constraint, &path_property(&constraint, &[1, 1, 1]), 1),
             (2, 2)
         );
     }
@@ -937,8 +889,8 @@ mod test_gcc {
         // Value 1 saturates (hi 3 >= 3), value 2 does not (hi 1 < 3).
         let constraint = gcc_of(3, &[(1, 1, 3), (2, 0, 1)]);
         let property = path_property(&constraint, &[1, 1, 2, 2]);
-        assert_eq!(bounds_of(&property, 1), (1, 1));
-        assert_eq!(bounds_of(&property, 2), (2, 2));
+        assert_eq!(bounds_of(&constraint, &property, 1), (1, 1));
+        assert_eq!(bounds_of(&constraint, &property, 2), (2, 2));
     }
 
     #[test]
@@ -946,19 +898,19 @@ mod test_gcc {
         let constraint = helper();
         // Parent A has seen one 1, parent B one 2; both reach the node with an edge of value 1.
         let mut node = constraint.identity_property();
-        node.update(&path_property(&constraint, &[1]), 1, true);
-        node.update(&path_property(&constraint, &[2]), 1, true);
-        assert_eq!(bounds_of(&node, 1), (1, 2));
-        assert_eq!(bounds_of(&node, 2), (0, 1));
+        constraint.fold(&mut node, &path_property(&constraint, &[1]), 1, true);
+        constraint.fold(&mut node, &path_property(&constraint, &[2]), 1, true);
+        assert_eq!(bounds_of(&constraint, &node, 1), (1, 2));
+        assert_eq!(bounds_of(&constraint, &node, 2), (0, 1));
     }
 
     #[test]
     fn folding_a_wide_interval_shifts_both_ends() {
         let constraint = helper();
         let mut node = constraint.identity_property();
-        node.update(&interval(&constraint, 1, 0, 1), 1, true);
-        node.update(&interval(&constraint, 1, 2, 3), 1, true);
-        assert_eq!(bounds_of(&node, 1), (1, 4));
+        constraint.fold(&mut node, &interval(&constraint, 1, 0, 1), 1, true);
+        constraint.fold(&mut node, &interval(&constraint, 1, 2, 3), 1, true);
+        assert_eq!(bounds_of(&constraint, &node, 1), (1, 4));
     }
 
     #[test]
@@ -967,11 +919,11 @@ mod test_gcc {
         let left = path_property(&constraint, &[1, 1]);
         let right = path_property(&constraint, &[2]);
         let mut lr = constraint.identity_property();
-        lr.update(&left, 2, true);
-        lr.update(&right, 2, true);
+        constraint.fold(&mut lr, &left, 2, true);
+        constraint.fold(&mut lr, &right, 2, true);
         let mut rl = constraint.identity_property();
-        rl.update(&right, 2, true);
-        rl.update(&left, 2, true);
+        constraint.fold(&mut rl, &right, 2, true);
+        constraint.fold(&mut rl, &left, 2, true);
         assert_eq!(lr, rl);
     }
 
@@ -980,22 +932,22 @@ mod test_gcc {
         // Folding the identity must neither overflow nor turn the sentinel maximum 0 into a count.
         let constraint = helper();
         let mut node = constraint.identity_property();
-        node.update(&constraint.identity_property(), 1, true);
+        constraint.fold(&mut node, &constraint.identity_property(), 1, true);
         assert_eq!(node, constraint.identity_property());
         // And it does not disturb a real parent folded in afterwards.
-        node.update(&path_property(&constraint, &[2]), 1, true);
-        assert_eq!(bounds_of(&node, 1), (1, 1));
-        assert_eq!(bounds_of(&node, 2), (1, 1));
+        constraint.fold(&mut node, &path_property(&constraint, &[2]), 1, true);
+        assert_eq!(bounds_of(&constraint, &node, 1), (1, 1));
+        assert_eq!(bounds_of(&constraint, &node, 2), (1, 1));
     }
 
     #[test]
     fn merge_takes_the_smallest_min_and_the_largest_max_of_each_value() {
         let constraint = helper();
         let mut a = path_property(&constraint, &[1, 1, 2]);
-        a.merge(&path_property(&constraint, &[1, 2, 2]));
-        assert_eq!(bounds_of(&a, 1), (1, 2));
-        assert_eq!(bounds_of(&a, 2), (1, 2));
-        assert_eq!(order_key(&a), vec![1.0, 1.0, 2.0, 2.0]);
+        constraint.merge(&mut a, &path_property(&constraint, &[1, 2, 2]));
+        assert_eq!(bounds_of(&constraint, &a, 1), (1, 2));
+        assert_eq!(bounds_of(&constraint, &a, 2), (1, 2));
+        assert_eq!(order_key(&constraint, &a), vec![1.0, 1.0, 2.0, 2.0]);
     }
 
     #[test]
@@ -1005,17 +957,17 @@ mod test_gcc {
         let b = interval(&constraint, 2, 0, 3);
 
         let mut twice = a.clone();
-        twice.merge(&a);
+        constraint.merge(&mut twice, &a);
         assert_eq!(twice, a);
 
         let mut ab = a.clone();
-        ab.merge(&b);
+        constraint.merge(&mut ab, &b);
         let mut ba = b.clone();
-        ba.merge(&a);
+        constraint.merge(&mut ba, &a);
         assert_eq!(ab, ba);
 
         let mut with_identity = a.clone();
-        with_identity.merge(&constraint.identity_property());
+        constraint.merge(&mut with_identity, &constraint.identity_property());
         assert_eq!(with_identity, a);
     }
 
@@ -1032,7 +984,7 @@ mod test_gcc {
             interval(&constraint, 1, 1, 2),
             {
                 let mut p = path_property(&constraint, &[1, 2]);
-                p.merge(&path_property(&constraint, &[1, 2, 2]));
+                constraint.merge(&mut p, &path_property(&constraint, &[1, 2, 2]));
                 p
             },
         ] {
@@ -1048,10 +1000,10 @@ mod test_gcc {
         let empty = constraint.empty_property();
         assert_eq!(identity, empty);
         let mut node = constraint.identity_property();
-        node.update(&empty, 1, true);
+        constraint.fold(&mut node, &empty, 1, true);
         assert_eq!(node, empty);
         for value in 0..3 {
-            assert!(!constraint.is_assignment_invalid(&empty, &empty, 1, value));
+            assert!(!constraint.is_assignment_invalid(&empty, &empty, 1, constraint.symbol(value)));
         }
     }
 
@@ -1080,7 +1032,7 @@ mod test_gcc {
         for (lo, hi, value, invalid) in cases {
             let constraint = gcc_of(10, &[(1, lo, hi), (2, 0, 3)]);
             assert_eq!(
-                constraint.is_assignment_invalid(&parent, &child, 1, value),
+                constraint.is_assignment_invalid(&parent, &child, 1, constraint.symbol(value)),
                 invalid,
                 "bounds [{lo}, {hi}] edge value {value}"
             );
@@ -1093,13 +1045,13 @@ mod test_gcc {
         let nothing = helper.empty_property();
         // Value 1 is fine (lo 0), value 2 needs 3 occurrences that no path brings.
         let needs_two = gcc_of(10, &[(1, 0, 3), (2, 3, 3)]);
-        assert!(needs_two.is_assignment_invalid(&nothing, &nothing, 1, 1));
+        assert!(needs_two.is_assignment_invalid(&nothing, &nothing, 1, needs_two.symbol(1)));
         // Swapped roles.
         let needs_one = gcc_of(10, &[(1, 3, 3), (2, 0, 3)]);
-        assert!(needs_one.is_assignment_invalid(&nothing, &nothing, 1, 2));
+        assert!(needs_one.is_assignment_invalid(&nothing, &nothing, 1, needs_one.symbol(2)));
         // Both are met.
         let fine = gcc_of(10, &[(1, 0, 3), (2, 0, 3)]);
-        assert!(!fine.is_assignment_invalid(&nothing, &nothing, 1, 1));
+        assert!(!fine.is_assignment_invalid(&nothing, &nothing, 1, fine.symbol(1)));
     }
 
     #[test]
@@ -1107,10 +1059,10 @@ mod test_gcc {
         // The edge adds nothing to the count of 1, which is still short of its lower bound.
         let constraint = gcc_of(10, &[(1, 2, 3), (2, 0, 3)]);
         let nothing = constraint.empty_property();
-        assert!(constraint.is_assignment_invalid(&nothing, &nothing, 1, 0));
+        assert!(constraint.is_assignment_invalid(&nothing, &nothing, 1, constraint.symbol(0)));
         // With one 1 on each side the same edge is fine.
         let one = path_property(&constraint, &[1]);
-        assert!(!constraint.is_assignment_invalid(&one, &one, 1, 0));
+        assert!(!constraint.is_assignment_invalid(&one, &one, 1, constraint.symbol(0)));
     }
 
     #[test]
@@ -1120,9 +1072,9 @@ mod test_gcc {
         let parent = path_property(&constraint, &[1]);
         let child = constraint.empty_property();
         // A second 1 is too many, a 2 is fine, an unbounded value is fine.
-        assert!(constraint.is_assignment_invalid(&parent, &child, 1, 1));
-        assert!(!constraint.is_assignment_invalid(&parent, &child, 1, 2));
-        assert!(!constraint.is_assignment_invalid(&parent, &child, 1, 0));
+        assert!(constraint.is_assignment_invalid(&parent, &child, 1, constraint.symbol(1)));
+        assert!(!constraint.is_assignment_invalid(&parent, &child, 1, constraint.symbol(2)));
+        assert!(!constraint.is_assignment_invalid(&parent, &child, 1, constraint.symbol(0)));
     }
 
     #[test]
@@ -1131,10 +1083,10 @@ mod test_gcc {
         let one = path_property(&constraint, &[1]);
         let none = constraint.empty_property();
         // Parent only: 1 + 1 = 2 with an edge of value 1. Child only: the same.
-        assert!(!constraint.is_assignment_invalid(&one, &none, 1, 1));
-        assert!(!constraint.is_assignment_invalid(&none, &one, 1, 1));
+        assert!(!constraint.is_assignment_invalid(&one, &none, 1, constraint.symbol(1)));
+        assert!(!constraint.is_assignment_invalid(&none, &one, 1, constraint.symbol(1)));
         // Both: 1 + 1 + 1 = 3 > hi.
-        assert!(constraint.is_assignment_invalid(&one, &one, 1, 1));
+        assert!(constraint.is_assignment_invalid(&one, &one, 1, constraint.symbol(1)));
     }
 
     #[test]
@@ -1143,9 +1095,9 @@ mod test_gcc {
         let constraint = helper();
         let identity = constraint.identity_property();
         let real = path_property(&constraint, &[1]);
-        assert!(constraint.is_assignment_invalid(&identity, &identity, 0, 0));
-        assert!(constraint.is_assignment_invalid(&identity, &real, 0, 1));
-        assert!(constraint.is_assignment_invalid(&real, &identity, 0, 1));
+        assert!(constraint.is_assignment_invalid(&identity, &identity, 0, constraint.symbol(0)));
+        assert!(constraint.is_assignment_invalid(&identity, &real, 0, constraint.symbol(1)));
+        assert!(constraint.is_assignment_invalid(&real, &identity, 0, constraint.symbol(1)));
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1530,17 +1482,17 @@ mod test_gcc {
     #[test]
     fn a_property_is_a_single_state_when_every_path_has_the_same_counts() {
         let constraint = gcc_of(3, &[(1, 0, 2), (2, 0, 2)]);
-        assert!(constraint.empty_property().is_single_state());
-        assert!(path_property(&constraint, &[1, 2]).is_single_state());
+        assert!(constraint.is_single_state(&constraint.empty_property(), 0));
+        assert!(constraint.is_single_state(&path_property(&constraint, &[1, 2]), 0));
         // The same counts in another order.
         let mut same_counts = path_property(&constraint, &[1, 2]);
-        same_counts.merge(&path_property(&constraint, &[2, 1]));
-        assert!(same_counts.is_single_state());
+        constraint.merge(&mut same_counts, &path_property(&constraint, &[2, 1]));
+        assert!(constraint.is_single_state(&same_counts, 0));
         // One value counted differently: a slot is no longer a single count.
-        assert!(!interval(&constraint, 1, 0, 2).is_single_state());
+        assert!(!constraint.is_single_state(&interval(&constraint, 1, 0, 2), 0));
         let mut other_counts = path_property(&constraint, &[1, 2]);
-        other_counts.merge(&path_property(&constraint, &[1, 1]));
-        assert!(!other_counts.is_single_state());
-        assert!(!constraint.identity_property().is_single_state());
+        constraint.merge(&mut other_counts, &path_property(&constraint, &[1, 1]));
+        assert!(!constraint.is_single_state(&other_counts, 0));
+        assert!(!constraint.is_single_state(&constraint.identity_property(), 0));
     }
 }

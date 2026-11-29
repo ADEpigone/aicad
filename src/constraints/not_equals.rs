@@ -40,20 +40,22 @@
 //! ## Single state
 //!
 //! The set alone does not say whether `{a, b}` comes from one path that gave `a` to `x` and `b`
-//! to `y`, or from two paths that gave `x` different values; the property therefore also counts
-//! the variables of the constraint that the paths have assigned. Before `x` nothing is known, and
+//! to `y`, or from two paths that gave `x` different values; what tells them apart is how many of
+//! the two variables are assigned above the node, which is the same on every path and is read
+//! from the layer. Before `x` nothing is known, and
 //! the node is a single state. Between `x` and `y` the state is the value of `x`: the node is a
 //! single state if the set holds one value. After `y` the constraint is settled, since the edge of
 //! `y` was filtered against the value of `x`, and every path is interchangeable.
 //!
 //! # Design notes
 //!
-//! - **One bit per value of the union of both domains**, shared by every property of a constraint
-//!   through an [`Arc`]. The bit numbers are arbitrary and only meaningful inside one constraint;
-//!   two `NotEquals` never compare their bitsets.
+//! - **One bit per value of the union of both domains**, numbered by the constraint, which also
+//!   gives the bit of an edge as its symbol. The bit numbers are arbitrary and only meaningful
+//!   inside one constraint; two `NotEquals` never compare their bitsets. The property holds the
+//!   bitset alone: 16 bytes.
 //! - **Domains are read once, in [`NotEquals::new`].** Shrinking a variable's domain afterwards
 //!   is fine; adding a value that was not in either domain at construction time makes
-//!   compilation panic, because that value has no bit.
+//!   compilation panic, because that value has no bit (and so no symbol).
 //!
 //! # Example
 //!
@@ -78,47 +80,19 @@ use std::sync::Arc;
 /// Per-node state of [`NotEquals`]: the set of values taken by `x` or `y` along the paths that
 /// reach the node (top-down) or leave it (bottom-up).
 ///
-/// Bit `b` is set when some such path assigns the value that `map` sends to `b`. The empty set
-/// means no path has assigned either variable yet, which is the identity of `merge`. `merge` is
-/// the union, so a merged node over-approximates both parents.
-#[derive(Clone, Debug, deepsize::DeepSizeOf)]
+/// Bit `b` is set when some such path assigns the value that the constraint numbers `b`. The
+/// empty set means no path has assigned either variable yet, which is the identity of `merge`.
+/// `merge` is the union, so a merged node over-approximates both parents.
+#[derive(Clone, Debug, PartialEq, Eq, deepsize::DeepSizeOf)]
 pub struct NotEqualsProperty {
     /// The values that the paths summarised give to `x` or `y`, as bits.
     set: Bitset,
-    /// The bit of each value, shared with the constraint.
-    map: Arc<FxHashMap<isize, usize>>,
-    /// How many of `x` and `y` the paths summarised have assigned (0, 1 or 2). It is the same on
-    /// every path of a layer, so it is not part of what `eq` compares; it only tells
-    /// `is_single_state` in which phase the node is.
-    assigned: usize,
 }
-
-/// Two properties of the same `NotEquals` are equal when their sets are: the bit numbering is the
-/// same for every property of a constraint, and `assigned` is not part of the state (see the
-/// field above).
-impl PartialEq for NotEqualsProperty {
-    fn eq(&self, other: &Self) -> bool {
-        self.set == other.set
-    }
-}
-
-impl Eq for NotEqualsProperty {}
 
 impl std::hash::Hash for NotEqualsProperty {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         for word in self.set.iter() {
             state.write_u64(word);
-        }
-    }
-}
-
-impl NotEqualsProperty {
-    /// The empty summary: no path has assigned `x` or `y`.
-    fn new(map: Arc<FxHashMap<isize, usize>>) -> Self {
-        Self {
-            set: Bitset::new(map.len()),
-            map,
-            assigned: 0,
         }
     }
 }
@@ -216,14 +190,51 @@ impl Constraint for NotEquals {
 
 impl Propagator for NotEquals {
     type Property = NotEqualsProperty;
+    /// The bit of the value.
+    type Symbol = u32;
+
+    fn symbol(&self, value: isize) -> u32 {
+        *self
+            .val_to_bit
+            .get(&value)
+            .unwrap_or_else(|| panic!("{value} is in neither domain of the NotEquals"))
+            as u32
+    }
 
     fn identity_property(&self) -> NotEqualsProperty {
-        NotEqualsProperty::new(self.val_to_bit.clone())
+        NotEqualsProperty {
+            set: Bitset::new(self.val_to_bit.len()),
+        }
     }
 
     fn set_identity(&self, property: &mut NotEqualsProperty) {
         property.set.reset(0);
-        property.assigned = 0;
+    }
+
+    fn update(&self, property: &mut NotEqualsProperty, parent: &NotEqualsProperty, bit: u32) {
+        property.set.union_with_and_bit(&parent.set, bit as usize);
+    }
+
+    fn merge(&self, property: &mut NotEqualsProperty, other: &NotEqualsProperty) {
+        property.set.union(&other.set);
+    }
+
+    fn push_order_key(&self, property: &NotEqualsProperty, out: &mut Vec<f64>) {
+        out.push(property.set.size() as f64);
+    }
+
+    /// Before `x` is assigned nothing is known, and between `x` and `y` the state is the value of
+    /// `x`, so the node is a single state if the set holds one value. Once both are assigned the
+    /// constraint is settled (the edge into the node was filtered against the value of `x`) and
+    /// every path is interchangeable, whatever the set. How many of the two are assigned above
+    /// `layer` is the same on every path: it is the number of their layers above it.
+    fn is_single_state(&self, property: &NotEqualsProperty, layer: usize) -> bool {
+        let assigned = usize::from(self.layer_x < layer)
+            + usize::from(self.layer_y < layer && self.layer_y != self.layer_x);
+        match assigned {
+            1 => property.set.size() == 1,
+            _ => true,
+        }
     }
 
     fn is_assignment_invalid(
@@ -231,7 +242,7 @@ impl Propagator for NotEquals {
         parent: &NotEqualsProperty,
         child: &NotEqualsProperty,
         _layer: usize,
-        assignment: isize,
+        bit: u32,
     ) -> bool {
         // `x != x` has no solution: every edge of its layer is invalid. The sets cannot see this,
         // since there is no second variable to compare against.
@@ -239,7 +250,7 @@ impl Propagator for NotEquals {
             return true;
         }
 
-        let bit = *self.val_to_bit.get(&assignment).unwrap();
+        let bit = bit as usize;
         // The edge belongs to the layer of x or of y. Say x comes first. On an x edge the parent
         // set is empty (nothing assigned above), so only the child set can matter: does every
         // path below give y this very value? On a y edge the child set is empty (nothing
@@ -251,36 +262,7 @@ impl Propagator for NotEquals {
     }
 }
 
-impl Property for NotEqualsProperty {
-    fn update(&mut self, other: &NotEqualsProperty, assignment: isize, in_scope: bool) {
-        if in_scope {
-            let bit = *self.map.get(&assignment).unwrap();
-            self.set.insert(bit);
-        }
-        self.set.union(&other.set);
-        self.assigned = self.assigned.max(other.assigned + usize::from(in_scope));
-    }
-
-    fn merge(&mut self, other: &NotEqualsProperty) {
-        self.set.union(&other.set);
-        self.assigned = self.assigned.max(other.assigned);
-    }
-
-    fn push_order_key(&self, out: &mut Vec<f64>) {
-        out.push(self.set.size() as f64);
-    }
-
-    /// Before `x` is assigned nothing is known, and between `x` and `y` the state is the value of
-    /// `x`, so the node is a single state if the set holds one value. Once both are assigned the
-    /// constraint is settled (the edge into the node was filtered against the value of `x`) and
-    /// every path is interchangeable, whatever the set.
-    fn is_single_state(&self) -> bool {
-        match self.assigned {
-            1 => self.set.size() == 1,
-            _ => true,
-        }
-    }
-}
+impl Property for NotEqualsProperty {}
 
 #[cfg(test)]
 mod test_not_equals {
@@ -361,7 +343,7 @@ mod test_not_equals {
         let empty = ne.identity_property();
         let mut property = ne.identity_property();
         for &value in values {
-            property.update(&empty, value, true);
+            ne.fold(&mut property, &empty, value, true);
         }
         property
     }
@@ -378,9 +360,9 @@ mod test_not_equals {
     }
 
     /// The order key of a property, collected into a vector so the tests can compare it.
-    fn order_key(property: &NotEqualsProperty) -> Vec<f64> {
+    fn order_key(constraint: &NotEquals, property: &NotEqualsProperty) -> Vec<f64> {
         let mut key = Vec::new();
-        property.push_order_key(&mut key);
+        constraint.push_order_key(property, &mut key);
         key
     }
 
@@ -518,7 +500,7 @@ mod test_not_equals {
         let ne = ne_with_domain(vec![0, 1, 2]);
         let identity = ne.identity_property();
         assert!(set_of(&identity).iter().all(|&word| word == 0));
-        assert_eq!(order_key(&identity), vec![0.0]);
+        assert_eq!(order_key(&ne, &identity), vec![0.0]);
         assert_eq!(identity, ne.identity_property());
     }
 
@@ -527,8 +509,8 @@ mod test_not_equals {
         let ne = ne_with_domain(vec![0, 1, 2]);
         let parent = ne.identity_property();
         let mut child = ne.identity_property();
-        child.update(&parent, 2, true);
-        assert_eq!(order_key(&child), vec![1.0]);
+        ne.fold(&mut child, &parent, 2, true);
+        assert_eq!(order_key(&ne, &child), vec![1.0]);
         let bit = ne.val_to_bit[&2];
         assert!(child.set.contains(bit));
     }
@@ -538,7 +520,7 @@ mod test_not_equals {
         let ne = ne_with_domain(vec![0, 1, 2]);
         let parent = property_with(&ne, &[1]);
         let mut child = ne.identity_property();
-        child.update(&parent, 2, false);
+        ne.fold(&mut child, &parent, 2, false);
         assert_eq!(child, parent);
     }
 
@@ -547,7 +529,7 @@ mod test_not_equals {
         let ne = ne_with_domain(vec![0, 1, 2]);
         let parent = property_with(&ne, &[1]);
         let mut child = ne.identity_property();
-        child.update(&parent, 2, true);
+        ne.fold(&mut child, &parent, 2, true);
         assert_eq!(child, property_with(&ne, &[1, 2]));
     }
 
@@ -555,12 +537,12 @@ mod test_not_equals {
     fn merge_is_the_union() {
         let ne = ne_with_domain(vec![0, 1, 2]);
         let mut merged = property_with(&ne, &[0]);
-        merged.merge(&property_with(&ne, &[2]));
+        ne.merge(&mut merged, &property_with(&ne, &[2]));
         assert_eq!(merged, property_with(&ne, &[0, 2]));
         // Merging with itself or with the identity changes nothing.
         let before = property_with(&ne, &[0, 2]);
-        merged.merge(&before);
-        merged.merge(&ne.identity_property());
+        ne.merge(&mut merged, &before);
+        ne.merge(&mut merged, &ne.identity_property());
         assert_eq!(merged, before);
     }
 
@@ -581,9 +563,9 @@ mod test_not_equals {
     #[test]
     fn order_key_is_the_number_of_values() {
         let ne = ne_with_domain(vec![0, 1, 2]);
-        assert_eq!(order_key(&property_with(&ne, &[])), vec![0.0]);
-        assert_eq!(order_key(&property_with(&ne, &[1])), vec![1.0]);
-        assert_eq!(order_key(&property_with(&ne, &[0, 1, 2])), vec![3.0]);
+        assert_eq!(order_key(&ne, &property_with(&ne, &[])), vec![0.0]);
+        assert_eq!(order_key(&ne, &property_with(&ne, &[1])), vec![1.0]);
+        assert_eq!(order_key(&ne, &property_with(&ne, &[0, 1, 2])), vec![3.0]);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -597,11 +579,11 @@ mod test_not_equals {
         let only_1 = property_with(&ne, &[1]);
 
         // Parent (above) forces x = 1: assigning y = 1 is invalid, y = 2 is fine.
-        assert!(ne.is_assignment_invalid(&only_1, &empty, 1, 1));
-        assert!(!ne.is_assignment_invalid(&only_1, &empty, 1, 2));
+        assert!(ne.is_assignment_invalid(&only_1, &empty, 1, ne.symbol(1)));
+        assert!(!ne.is_assignment_invalid(&only_1, &empty, 1, ne.symbol(2)));
         // Child (below) forces y = 1: assigning x = 1 is invalid, x = 2 is fine.
-        assert!(ne.is_assignment_invalid(&empty, &only_1, 0, 1));
-        assert!(!ne.is_assignment_invalid(&empty, &only_1, 0, 2));
+        assert!(ne.is_assignment_invalid(&empty, &only_1, 0, ne.symbol(1)));
+        assert!(!ne.is_assignment_invalid(&empty, &only_1, 0, ne.symbol(2)));
     }
 
     #[test]
@@ -612,13 +594,13 @@ mod test_not_equals {
 
         // Nothing is known on either side.
         for value in 0..3 {
-            assert!(!ne.is_assignment_invalid(&empty, &empty, 0, value));
+            assert!(!ne.is_assignment_invalid(&empty, &empty, 0, ne.symbol(value)));
         }
         // Two possible values above: some path can still use any assignment, so the edge stays
         // even for a value in the set. This is where the relaxation comes from.
         for value in 0..3 {
-            assert!(!ne.is_assignment_invalid(&one_or_two, &empty, 1, value));
-            assert!(!ne.is_assignment_invalid(&empty, &one_or_two, 0, value));
+            assert!(!ne.is_assignment_invalid(&one_or_two, &empty, 1, ne.symbol(value)));
+            assert!(!ne.is_assignment_invalid(&empty, &one_or_two, 0, ne.symbol(value)));
         }
     }
 
@@ -628,7 +610,7 @@ mod test_not_equals {
         let ne = NotEquals::new(x, x, &problem);
         let empty = ne.identity_property();
         for value in 0..2 {
-            assert!(ne.is_assignment_invalid(&empty, &empty, 0, value));
+            assert!(ne.is_assignment_invalid(&empty, &empty, 0, ne.symbol(value)));
         }
     }
 
@@ -639,12 +621,12 @@ mod test_not_equals {
         let ne = ne_with_domain(domain);
         let empty = ne.identity_property();
         let only_high = property_with(&ne, &[69]);
-        assert!(ne.is_assignment_invalid(&only_high, &empty, 1, 69));
-        assert!(!ne.is_assignment_invalid(&only_high, &empty, 1, 3));
+        assert!(ne.is_assignment_invalid(&only_high, &empty, 1, ne.symbol(69)));
+        assert!(!ne.is_assignment_invalid(&only_high, &empty, 1, ne.symbol(3)));
         let mut both = property_with(&ne, &[3]);
-        both.merge(&only_high);
-        assert_eq!(order_key(&both), vec![2.0]);
-        assert!(!ne.is_assignment_invalid(&both, &empty, 1, 69));
+        ne.merge(&mut both, &only_high);
+        assert_eq!(order_key(&ne, &both), vec![2.0]);
+        assert!(!ne.is_assignment_invalid(&both, &empty, 1, ne.symbol(69)));
     }
 
     // ----------------------------------------------------------------------------------------
@@ -803,22 +785,24 @@ mod test_not_equals {
     #[test]
     fn a_property_is_a_single_state_by_phase() {
         let (problem, x, y) = pair(vec![0, 1, 2], vec![0, 1, 2]);
-        let ne = NotEquals::new(x, y, &problem);
+        let mut ne = NotEquals::new(x, y, &problem);
+        // `x` is branched at layer 0 and `y` at layer 1: the phase is read from the layer.
+        ne.update_variable_ordering(&[x, y]);
         let nothing = ne.identity_property();
         // Before `x` is assigned nothing is known.
-        assert!(nothing.is_single_state());
+        assert!(ne.is_single_state(&nothing, 0));
         // After `x`: the state is its value, so the paths must agree on it.
-        assert!(property_with(&ne, &[1]).is_single_state());
-        assert!(!property_with(&ne, &[0, 1]).is_single_state());
+        assert!(ne.is_single_state(&property_with(&ne, &[1]), 1));
+        assert!(!ne.is_single_state(&property_with(&ne, &[0, 1]), 1));
         // After `y`: the constraint is settled and the values do not matter any more.
         let mut after_x = ne.identity_property();
-        after_x.update(&nothing, 0, true);
+        ne.fold(&mut after_x, &nothing, 0, true);
         let mut settled = ne.identity_property();
-        settled.update(&after_x, 1, true);
-        assert!(settled.is_single_state());
+        ne.fold(&mut settled, &after_x, 1, true);
+        assert!(ne.is_single_state(&settled, 2));
         let mut other = ne.identity_property();
-        other.update(&after_x, 2, true);
-        settled.merge(&other);
-        assert!(settled.is_single_state());
+        ne.fold(&mut other, &after_x, 2, true);
+        ne.merge(&mut settled, &other);
+        assert!(ne.is_single_state(&settled, 2));
     }
 }
