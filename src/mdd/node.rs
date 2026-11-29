@@ -207,13 +207,15 @@ impl Node {
     /// Rewrites every `EdgeIndex` of `edges` (edges of `layer`) through `edge_remap[layer]`,
     /// dropping the entries that were not renumbered.
     fn renumber_edges(edges: &mut Vec<EdgeIndex>, layer: usize, edge_remap: &[Vec<Option<usize>>]) {
-        for i in (0..edges.len()).rev() {
-            let EdgeIndex(_, position) = edges[i];
-            match edge_remap[layer][position] {
-                Some(new_position) => edges[i] = EdgeIndex(layer, new_position),
-                None => _ = edges.swap_remove(i),
+        // Order-preserving, so that the order of the lists (which `split_node` follows) does not
+        // depend on when `clean` runs.
+        edges.retain_mut(|edge| match edge_remap[layer][edge.1] {
+            Some(new_position) => {
+                *edge = EdgeIndex(layer, new_position);
+                true
             }
-        }
+            None => false,
+        });
     }
 }
 
