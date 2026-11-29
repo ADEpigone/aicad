@@ -131,7 +131,7 @@
 //! relaxed node mixes. A node that is not exact is *relaxed*, and the diagram is exact if no node
 //! is. The state of a node is the top-down property of each constraint live at its layer (see
 //! "Live properties"), and "the paths lead to the same state" is
-//! [`Propagator::is_single_state`](crate::constraints::Propagator::is_single_state) for each of them.
+//! [`Propagator::is_single_state`] for each of them.
 //! `update_exactness` computes the flag of a layer from the flags of the layer above and from the
 //! properties, once the propagation of the layer is done; the root is exact.
 //!
@@ -1048,23 +1048,23 @@ impl<C: Propagator> Group<C> {
 /// sync with the arms of the `group!` macro and with [`Compiler::new`].
 #[derive(Clone)]
 enum Kind {
-    /// [`AllDifferent`](crate::constraints::AllDifferent) constraints and their bitsets.
+    /// [`AllDifferent`] constraints and their bitsets.
     AllDifferent(Group<AllDifferent>),
-    /// [`Among`](crate::constraints::Among) constraints and their counts.
+    /// [`Among`] constraints and their counts.
     Among(Group<Among>),
-    /// [`AtLeast`](crate::constraints::AtLeast) constraints and their counts.
+    /// [`AtLeast`] constraints and their counts.
     AtLeast(Group<AtLeast>),
-    /// [`Disjunctive`](crate::constraints::Disjunctive) constraints and their scheduling states.
+    /// [`Disjunctive`] constraints and their scheduling states.
     Disjunctive(Group<Disjunctive>),
-    /// [`Gcc`](crate::constraints::Gcc) constraints and their per-value counts.
+    /// [`Gcc`] constraints and their per-value counts.
     Gcc(Group<Gcc>),
-    /// [`NotEquals`](crate::constraints::NotEquals) constraints and their value sets.
+    /// [`NotEquals`] constraints and their value sets.
     NotEquals(Group<NotEquals>),
-    /// [`Regular`](crate::constraints::Regular) constraints and their automaton states.
+    /// [`Regular`] constraints and their automaton states.
     Regular(Group<Regular>),
-    /// [`Sum`](crate::constraints::Sum) constraints and their bounds.
+    /// [`Sum`] constraints and their bounds.
     Sum(Group<Sum>),
-    /// [`Table`](crate::constraints::Table) constraints and their table positions.
+    /// [`Table`] constraints and their table positions.
     Table(Group<Table>),
 }
 
