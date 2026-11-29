@@ -354,15 +354,26 @@ impl<C: Propagator> Tables<C> {
     /// property of the sink, which start at the empty property (the empty path). Outside the
     /// constraint's window the folds would recompute the seed forever, so the seed is pushed
     /// right away and the folds skip the constraint there (see `Compiler::top_down_window`).
-    fn push_node(&mut self, layer: usize, is_root: bool, is_sink: bool) {
+    fn push_node(
+        &mut self,
+        layer: usize,
+        is_root: bool,
+        is_sink: bool,
+        in_top_down_window: bool,
+        in_bottom_up_window: bool,
+    ) {
         let top_down = if is_root {
             self.propagator.empty_property()
+        } else if in_top_down_window {
+            self.propagator.identity_property()
         } else {
             self.top_down_seed.as_ref().clone()
         };
         self.top_down[layer].push(top_down);
         let bottom_up = if is_sink {
             self.propagator.empty_property_backward()
+        } else if in_bottom_up_window {
+            self.propagator.identity_property()
         } else {
             self.bottom_up_seed.as_ref().clone()
         };
@@ -846,8 +857,22 @@ impl Compiler {
         let is_root = layer == 0;
         let is_sink = layer == self.mdd.number_layers() - 1;
         for constraint_index in 0..self.constraints.len() {
-            compiled!(mut self.constraints, constraint_index, |tables| tables
-                .push_node(layer, is_root, is_sink));
+            // Inside a window, a fresh node starts at the identity, which no path reaches, so
+            // its first fold always counts as a change and its edges and children are
+            // propagated. Outside, it starts at the seed, which the skipped folds would compute.
+            let in_top_down_window = self.top_down_window[layer]
+                .binary_search(&ConstraintIndex(constraint_index))
+                .is_ok();
+            let in_bottom_up_window = self.bottom_up_window[layer]
+                .binary_search(&ConstraintIndex(constraint_index))
+                .is_ok();
+            compiled!(mut self.constraints, constraint_index, |tables| tables.push_node(
+                layer,
+                is_root,
+                is_sink,
+                in_top_down_window,
+                in_bottom_up_window,
+            ));
         }
         index
     }
