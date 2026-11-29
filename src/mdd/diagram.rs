@@ -254,6 +254,29 @@ impl Mdd {
         &self.problem
     }
 
+    /// The number of active nodes of `layer`: those it lists, but the ones removed since the last
+    /// compaction.
+    pub(crate) fn number_active_nodes_in_layer(&self, layer: usize) -> usize {
+        self.nodes[layer]
+            .iter()
+            .filter(|node| node.is_active())
+            .count()
+    }
+
+    /// The active edges entering `node`, in the order it lists them.
+    pub(crate) fn active_parents(&self, node: NodeIndex) -> impl Iterator<Item = EdgeIndex> + '_ {
+        self[node]
+            .iter_parents()
+            .filter(move |&edge| self[edge].is_active())
+    }
+
+    /// The active edges leaving `node`, in the order it lists them.
+    pub(crate) fn active_children(&self, node: NodeIndex) -> impl Iterator<Item = EdgeIndex> + '_ {
+        self[node]
+            .iter_children()
+            .filter(move |&edge| self[edge].is_active())
+    }
+
     /// Deactivates `edge`: updates the active-edge counts of both of its endpoints and moves one
     /// edge from the active to the stale counter. The edge stays listed by its endpoints until the
     /// next compaction drops it, so unlinking costs O(1); traversals that must see only live edges

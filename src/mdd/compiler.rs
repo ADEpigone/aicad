@@ -353,12 +353,8 @@ struct Group<C: Propagator> {
     exit: Vec<C::Property>,
     /// Per layer, the members whose scope contains the layer, in increasing order.
     scope: Vec<Vec<u32>>,
-    /// Per layer, the symbols of the values of the layer's variable for the members of `scope`:
-    /// the symbol of the value of index `v` for the `i`-th of them is at `i * domain + v`, with
-    /// `domain` the size of the variable's domain (`domain_size[layer]`).
-    symbols: Vec<Vec<C::Symbol>>,
-    /// Per layer, the size of the domain of the layer's variable (0 for the sink's layer).
-    domain_size: Vec<usize>,
+    /// Per layer, the symbols of the values of the layer's variable for the members of `scope`.
+    symbols: Vec<Symbols<C::Symbol>>,
     /// Per layer, the live members whose top-down property folds the edges from the layer above
     /// (those in its scope).
     top_down_folded: Vec<Vec<Fold>>,
@@ -384,24 +380,137 @@ struct Group<C: Propagator> {
     neighbours: Vec<u32>,
 }
 
-/// Writes into `out`, sorted and without repetition, the positions of the nodes at the other
-/// end of the active parent edges of `node` (`parents`), or of its active child edges.
-fn distinct_neighbours(mdd: &Mdd, node: NodeIndex, parents: bool, out: &mut Vec<u32>) {
+/// The direction of a fold: from the parents (top-down properties) or from the children
+/// (bottom-up properties). The helpers below take it as an argument so that one body serves both;
+/// every call passes a constant, and once inlined the other branch is gone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Direction {
+    /// Folding the parent edges into top-down properties.
+    Down,
+    /// Folding the child edges into bottom-up properties.
+    Up,
+}
+
+use Direction::{Down, Up};
+
+/// The symbols of the values of one layer's variable, for the members whose scope contains the
+/// layer: the constraints read edge values through them (see [`Propagator::symbol`]).
+#[derive(Clone)]
+struct Symbols<S> {
+    /// The symbol of the value of index `v` for the `i`-th member of the scope of the layer is
+    /// at `i * domain + v`.
+    table: Vec<S>,
+    /// The size of the domain of the layer's variable (0 for the sink's layer).
+    domain: usize,
+}
+
+impl<S: Copy> Symbols<S> {
+    /// The symbol of the value of index `value` for the member at `position` in the scope of the
+    /// layer.
+    #[inline]
+    fn of(&self, position: u32, value: usize) -> S {
+        self.table[position as usize * self.domain + value]
+    }
+}
+
+/// The row of the node at `position` in a layer's vector of properties whose rows are `width`
+/// long.
+#[inline]
+fn row_of<T>(properties: &[T], position: usize, width: usize) -> &[T] {
+    &properties[position * width..(position + 1) * width]
+}
+
+/// The row of the node at `position`, mutably; see [`row_of`].
+#[inline]
+fn row_mut<T>(properties: &mut [T], position: usize, width: usize) -> &mut [T] {
+    &mut properties[position * width..(position + 1) * width]
+}
+
+/// Resets to the identity the scratch column of each member of `folds`: the start of a fold.
+#[inline]
+fn set_identities<C: Propagator>(propagators: &[C], folds: &[Fold], scratch: &mut [C::Property]) {
+    for fold in folds {
+        propagators[fold.member as usize].set_identity(&mut scratch[fold.column as usize]);
+    }
+}
+
+/// Folds one edge into the scratch columns of the members of `folded`, those in the scope of the
+/// edge's layer: [`Propagator::update`] going `Down`, [`Propagator::update_backward`] going
+/// `Up`, with the symbol of the edge's value. `neighbour` is the row of the node at the other end
+/// of the edge; a member not stored there (`source == NONE`) reads `constant` instead, its
+/// `entry` going down and its `exit` going up.
+#[inline]
+fn fold_edge<C: Propagator>(
+    direction: Direction,
+    propagators: &[C],
+    folded: &[Fold],
+    constant: &[C::Property],
+    neighbour: &[C::Property],
+    (symbols, value): (&Symbols<C::Symbol>, usize),
+    scratch: &mut [C::Property],
+) {
+    for fold in folded {
+        let member = fold.member as usize;
+        let from = if fold.source == NONE {
+            &constant[member]
+        } else {
+            &neighbour[fold.source as usize]
+        };
+        let symbol = symbols.of(fold.scope, value);
+        let property = &mut scratch[fold.column as usize];
+        match direction {
+            Down => propagators[member].update(property, from, symbol),
+            Up => propagators[member].update_backward(property, from, symbol),
+        }
+    }
+}
+
+/// Absorbs the row `neighbour` of a parent (going `Down`) or of a child (going `Up`) into the
+/// scratch columns of the members of `absorbed`, those out of the scope of the edges' layer.
+#[inline]
+fn absorb_row<C: Propagator>(
+    direction: Direction,
+    propagators: &[C],
+    absorbed: &[Fold],
+    neighbour: &[C::Property],
+    scratch: &mut [C::Property],
+) {
+    for fold in absorbed {
+        let property = &mut scratch[fold.column as usize];
+        let from = &neighbour[fold.source as usize];
+        match direction {
+            Down => propagators[fold.member as usize].absorb(property, from),
+            Up => propagators[fold.member as usize].absorb_backward(property, from),
+        }
+    }
+}
+
+/// Swaps the scratch column of each member of `folds` into `row`, and returns whether any of them
+/// differs from what `row` held: the end of a fold.
+#[inline]
+fn settle<P: PartialEq>(folds: &[Fold], scratch: &mut [P], row: &mut [P]) -> bool {
+    let mut changed = false;
+    for fold in folds {
+        let column = fold.column as usize;
+        changed |= scratch[column] != row[column];
+        std::mem::swap(&mut row[column], &mut scratch[column]);
+    }
+    changed
+}
+
+/// Writes into `out`, sorted and without repetition, the positions of the nodes at the other end
+/// of the active parent edges of `node` (going `Down`) or of its active child edges (`Up`).
+fn distinct_neighbours(mdd: &Mdd, node: NodeIndex, direction: Direction, out: &mut Vec<u32>) {
     out.clear();
-    if parents {
-        for i in 0..mdd[node].number_listed_parents() {
-            let edge = mdd[node].parent_edge_at(i);
-            if mdd[edge].is_active() {
-                out.push(mdd[edge].from().1 as u32);
-            }
-        }
-    } else {
-        for i in 0..mdd[node].number_listed_children() {
-            let edge = mdd[node].child_edge_at(i);
-            if mdd[edge].is_active() {
-                out.push(mdd[edge].to().1 as u32);
-            }
-        }
+    match direction {
+        Down => out.extend(
+            mdd.active_parents(node)
+                .map(|edge| mdd[edge].from().1 as u32),
+        ),
+        Up => out.extend(
+            mdd.active_children(node)
+                .map(|edge| mdd[edge].to().1 as u32),
+        ),
     }
     out.sort_unstable();
     out.dedup();
@@ -414,7 +523,7 @@ impl<C: Propagator> Group<C> {
     /// and `layer_values` the values of the domain of each layer's variable (by value index).
     fn new(
         propagators: Vec<C>,
-        spans: &[Option<(usize, usize)>],
+        spans: &[Span],
         layer_values: &[Vec<isize>],
         number_layers: usize,
     ) -> Self {
@@ -454,9 +563,7 @@ impl<C: Propagator> Group<C> {
         let live: Vec<Vec<u32>> = (0..=number_layers)
             .map(|layer| {
                 (0..spans.len() as u32)
-                    .filter(|&member| {
-                        matches!(spans[member as usize], Some((first, last)) if first < layer && layer <= last)
-                    })
+                    .filter(|&member| is_live(spans[member as usize], layer))
                     .collect()
             })
             .collect();
@@ -470,18 +577,21 @@ impl<C: Propagator> Group<C> {
                     .collect()
             })
             .collect();
-        let domain_size: Vec<usize> = (0..=number_layers)
-            .map(|layer| layer_values.get(layer).map_or(0, Vec::len))
-            .collect();
         let symbols = (0..=number_layers)
             .map(|layer| {
-                let mut symbols = Vec::with_capacity(scope[layer].len() * domain_size[layer]);
-                for &member in &scope[layer] {
-                    for &value in &layer_values[layer] {
-                        symbols.push(propagators[member as usize].symbol(value));
-                    }
+                let values = layer_values.get(layer).map_or(&[][..], Vec::as_slice);
+                let propagators = &propagators;
+                Symbols {
+                    table: scope[layer]
+                        .iter()
+                        .flat_map(|&member| {
+                            values
+                                .iter()
+                                .map(move |&value| propagators[member as usize].symbol(value))
+                        })
+                        .collect(),
+                    domain: values.len(),
                 }
-                symbols
             })
             .collect();
         // The column of a member at a layer, or NONE; and its position in the scope.
@@ -570,7 +680,6 @@ impl<C: Propagator> Group<C> {
             exit,
             scope,
             symbols,
-            domain_size,
             top_down_folded,
             top_down_absorbed,
             bottom_up_folded,
@@ -633,30 +742,23 @@ impl<C: Propagator> Group<C> {
             scratch,
             entry,
             symbols,
-            domain_size,
-            top_down_folded,
-            top_down_absorbed,
+            top_down_folded: folded,
+            top_down_absorbed: absorbed,
             neighbours,
             ..
         } = self;
-        let folded = &top_down_folded[layer];
-        let absorbed = &top_down_absorbed[layer];
-        let symbols = &symbols[parent_layer];
-        let domain = domain_size[parent_layer];
+        let (folded, absorbed) = (&folded[layer], &absorbed[layer]);
         let (above, rest) = top_down.split_at_mut(layer);
         let parents = &above[parent_layer];
-        let row = &mut rest[0][index * width..(index + 1) * width];
+        let row = row_mut(&mut rest[0], index, width);
         let mut changed = false;
 
-        let mut active = (0..mdd[target].number_listed_parents())
-            .map(|j| mdd[target].parent_edge_at(j))
-            .filter(|&edge| mdd[edge].is_active());
+        let mut active = mdd.active_parents(target);
         let first = active.next();
         let copy = C::ABSORB_COPIES && first.is_some() && active.next().is_none();
         if copy {
             // A single parent: the absorbing members copy its properties.
-            let NodeIndex(_, source) = mdd[first.unwrap()].from();
-            let parent = &parents[source * parent_width..(source + 1) * parent_width];
+            let parent = row_of(parents, mdd[first.unwrap()].from().1, parent_width);
             for fold in absorbed {
                 let (column, source) = (fold.column as usize, fold.source as usize);
                 if row[column] != parent[source] {
@@ -665,56 +767,36 @@ impl<C: Propagator> Group<C> {
                 }
             }
         } else {
-            for fold in absorbed {
-                propagators[fold.member as usize].set_identity(&mut scratch[fold.column as usize]);
-            }
+            set_identities(propagators, absorbed, scratch);
         }
-        for fold in folded {
-            propagators[fold.member as usize].set_identity(&mut scratch[fold.column as usize]);
-        }
+        set_identities(propagators, folded, scratch);
         for j in 0..mdd[target].number_listed_parents() {
             let edge = mdd[target].parent_edge_at(j);
             if !mdd[edge].is_active() {
                 continue;
             }
-            let NodeIndex(_, source) = mdd[edge].from();
-            let value = mdd[edge].assignment().0;
-            let parent = &parents[source * parent_width..(source + 1) * parent_width];
-            for fold in folded {
-                let member = fold.member as usize;
-                let from = if fold.source == NONE {
-                    &entry[member]
-                } else {
-                    &parent[fold.source as usize]
-                };
-                let symbol = symbols[fold.scope as usize * domain + value];
-                propagators[member].update(&mut scratch[fold.column as usize], from, symbol);
-            }
+            let parent = row_of(parents, mdd[edge].from().1, parent_width);
+            let edge_symbols = (&symbols[parent_layer], mdd[edge].assignment().0);
+            fold_edge(
+                Down,
+                propagators,
+                folded,
+                entry,
+                parent,
+                edge_symbols,
+                scratch,
+            );
         }
         if !copy && !absorbed.is_empty() {
-            distinct_neighbours(mdd, target, true, neighbours);
+            distinct_neighbours(mdd, target, Down, neighbours);
             for &source in neighbours.iter() {
-                let source = source as usize;
-                let parent = &parents[source * parent_width..(source + 1) * parent_width];
-                for fold in absorbed {
-                    propagators[fold.member as usize].absorb(
-                        &mut scratch[fold.column as usize],
-                        &parent[fold.source as usize],
-                    );
-                }
+                let parent = row_of(parents, source as usize, parent_width);
+                absorb_row(Down, propagators, absorbed, parent, scratch);
             }
         }
-        let mut settle = |column: usize| {
-            changed |= scratch[column] != row[column];
-            std::mem::swap(&mut row[column], &mut scratch[column]);
-        };
-        for fold in folded {
-            settle(fold.column as usize);
-        }
+        changed |= settle(folded, scratch, row);
         if !copy {
-            for fold in absorbed {
-                settle(fold.column as usize);
-            }
+            changed |= settle(absorbed, scratch, row);
         }
         changed
     }
@@ -736,65 +818,34 @@ impl<C: Propagator> Group<C> {
             scratch,
             exit,
             symbols,
-            domain_size,
-            bottom_up_folded,
-            bottom_up_absorbed,
+            bottom_up_folded: folded,
+            bottom_up_absorbed: absorbed,
             neighbours,
             ..
         } = self;
-        let folded = &bottom_up_folded[layer];
-        let absorbed = &bottom_up_absorbed[layer];
-        let symbols = &symbols[layer];
-        let domain = domain_size[layer];
+        let (folded, absorbed) = (&folded[layer], &absorbed[layer]);
         let (here, below) = bottom_up.split_at_mut(layer + 1);
         let children = &below[0];
-        let row = &mut here[layer][index * width..(index + 1) * width];
-        for fold in folded.iter().chain(absorbed) {
-            propagators[fold.member as usize].set_identity(&mut scratch[fold.column as usize]);
-        }
-        for edge_index in 0..mdd[target].number_listed_children() {
-            let edge = mdd[target].child_edge_at(edge_index);
+        let row = row_mut(&mut here[layer], index, width);
+        set_identities(propagators, folded, scratch);
+        set_identities(propagators, absorbed, scratch);
+        for j in 0..mdd[target].number_listed_children() {
+            let edge = mdd[target].child_edge_at(j);
             if !mdd[edge].is_active() {
                 continue;
             }
-            let NodeIndex(_, child) = mdd[edge].to();
-            let value = mdd[edge].assignment().0;
-            let child = &children[child * child_width..(child + 1) * child_width];
-            for fold in folded {
-                let member = fold.member as usize;
-                let from = if fold.source == NONE {
-                    &exit[member]
-                } else {
-                    &child[fold.source as usize]
-                };
-                let symbol = symbols[fold.scope as usize * domain + value];
-                propagators[member].update_backward(
-                    &mut scratch[fold.column as usize],
-                    from,
-                    symbol,
-                );
-            }
+            let child = row_of(children, mdd[edge].to().1, child_width);
+            let edge_symbols = (&symbols[layer], mdd[edge].assignment().0);
+            fold_edge(Up, propagators, folded, exit, child, edge_symbols, scratch);
         }
         if !absorbed.is_empty() {
-            distinct_neighbours(mdd, target, false, neighbours);
+            distinct_neighbours(mdd, target, Up, neighbours);
             for &child in neighbours.iter() {
-                let child = child as usize;
-                let child = &children[child * child_width..(child + 1) * child_width];
-                for fold in absorbed {
-                    propagators[fold.member as usize].absorb_backward(
-                        &mut scratch[fold.column as usize],
-                        &child[fold.source as usize],
-                    );
-                }
+                let child = row_of(children, child as usize, child_width);
+                absorb_row(Up, propagators, absorbed, child, scratch);
             }
         }
-        let mut changed = false;
-        for fold in folded.iter().chain(absorbed) {
-            let column = fold.column as usize;
-            changed |= scratch[column] != row[column];
-            std::mem::swap(&mut row[column], &mut scratch[column]);
-        }
-        changed
+        settle(folded, scratch, row) | settle(absorbed, scratch, row)
     }
 
     /// The step of the full bottom-up pass for `member` at `target`: recomputes its bottom-up
@@ -803,47 +854,43 @@ impl<C: Propagator> Group<C> {
     /// children that the folds of the next ones then no longer see.
     fn full_pass_member(&mut self, mdd: &mut Mdd, target: NodeIndex, member: u32) {
         let NodeIndex(layer, index) = target;
-        let width = self.width(layer);
-        if let Ok(column) = self.live[layer].binary_search(&member) {
+        // The member's `Fold` of the layer, if it is stored there: one of the two lists.
+        let fold = [
+            &self.bottom_up_folded[layer],
+            &self.bottom_up_absorbed[layer],
+        ]
+        .into_iter()
+        .find_map(|folds| folds.iter().find(|fold| fold.member == member))
+        .copied();
+        if let Some(fold) = fold {
+            let width = self.width(layer);
             let child_width = self.width(layer + 1);
-            let scope = self.scope[layer].binary_search(&member).ok();
-            let source = self.live[layer + 1].binary_search(&member).ok();
             let Self {
                 propagators,
                 bottom_up,
                 scratch,
                 exit,
                 symbols,
-                domain_size,
                 ..
             } = self;
-            let propagator = &propagators[member as usize];
+            let fold = std::slice::from_ref(&fold);
             let (here, below) = bottom_up.split_at_mut(layer + 1);
             let children = &below[0];
-            propagator.set_identity(&mut scratch[column]);
-            for edge_index in 0..mdd[target].number_listed_children() {
-                let edge = mdd[target].child_edge_at(edge_index);
+            set_identities(propagators, fold, scratch);
+            for j in 0..mdd[target].number_listed_children() {
+                let edge = mdd[target].child_edge_at(j);
                 if !mdd[edge].is_active() {
                     continue;
                 }
-                let NodeIndex(_, child) = mdd[edge].to();
-                let from = match source {
-                    Some(source) => &children[child * child_width + source],
-                    None => &exit[member as usize],
-                };
-                match scope {
-                    Some(position) => {
-                        let value = mdd[edge].assignment().0;
-                        let symbol = symbols[layer][position * domain_size[layer] + value];
-                        propagator.update_backward(&mut scratch[column], from, symbol);
-                    }
-                    None => propagator.absorb_backward(&mut scratch[column], from),
+                let child = row_of(children, mdd[edge].to().1, child_width);
+                if fold[0].scope == NONE {
+                    absorb_row(Up, propagators, fold, child, scratch);
+                } else {
+                    let edge_symbols = (&symbols[layer], mdd[edge].assignment().0);
+                    fold_edge(Up, propagators, fold, exit, child, edge_symbols, scratch);
                 }
             }
-            std::mem::swap(
-                &mut here[layer][index * width + column],
-                &mut scratch[column],
-            );
+            settle(fold, scratch, row_mut(&mut here[layer], index, width));
         }
         if let Ok(position) = self.scope[layer].binary_search(&member) {
             let filter = self.bottom_up_filters[layer][position];
@@ -857,32 +904,29 @@ impl<C: Propagator> Group<C> {
     /// that node is removed too (cascading through `remove_node`). The deactivated edges stay
     /// listed until the next compaction.
     fn filter(&self, mdd: &mut Mdd, target: NodeIndex, filters: &[Filter]) {
-        let NodeIndex(layer, node_index) = target;
-        let width = self.width(layer);
+        let NodeIndex(layer, index) = target;
+        let row = row_of(&self.top_down[layer], index, self.width(layer));
+        let children = &self.bottom_up[layer + 1];
         let child_width = self.width(layer + 1);
-        let domain = self.domain_size[layer];
         for filter in filters {
             let member = filter.member as usize;
             let parent_property = if filter.top_down == NONE {
                 &self.entry[member]
             } else {
-                &self.top_down[layer][node_index * width + filter.top_down as usize]
+                &row[filter.top_down as usize]
             };
-            for edge_index in (0..mdd[target].number_listed_children()).rev() {
-                let edge = mdd[target].child_edge_at(edge_index);
+            for j in (0..mdd[target].number_listed_children()).rev() {
+                let edge = mdd[target].child_edge_at(j);
                 if !mdd[edge].is_active() {
                     continue;
                 }
                 let child = mdd[edge].to();
-                let NodeIndex(child_layer, child_index) = child;
                 let child_property = if filter.bottom_up == NONE {
                     &self.exit[member]
                 } else {
-                    &self.bottom_up[child_layer]
-                        [child_index * child_width + filter.bottom_up as usize]
+                    &row_of(children, child.1, child_width)[filter.bottom_up as usize]
                 };
-                let symbol =
-                    self.symbols[layer][filter.scope as usize * domain + mdd[edge].assignment().0];
+                let symbol = self.symbols[layer].of(filter.scope, mdd[edge].assignment().0);
                 let invalid = self.propagators[member].is_assignment_invalid(
                     parent_property,
                     child_property,
@@ -958,9 +1002,8 @@ impl<C: Propagator> Group<C> {
     /// Writes into the scratch row (or the second scratch row, with `second`) the live top-down
     /// properties of `layer` that the parent edge `edge` (into `layer`) brings to its child.
     fn through_edge(&mut self, mdd: &Mdd, edge: EdgeIndex, layer: usize, second: bool) {
-        let NodeIndex(source_layer, source_index) = mdd[edge].from();
-        let value = mdd[edge].assignment().0;
-        let parent_width = self.width(source_layer);
+        let NodeIndex(parent_layer, parent) = mdd[edge].from();
+        let parent_width = self.width(parent_layer);
         let Self {
             propagators,
             top_down,
@@ -968,35 +1011,32 @@ impl<C: Propagator> Group<C> {
             split_scratch,
             entry,
             symbols,
-            domain_size,
-            top_down_folded,
-            top_down_absorbed,
+            top_down_folded: folded,
+            top_down_absorbed: absorbed,
             ..
         } = self;
+        let (folded, absorbed) = (&folded[layer], &absorbed[layer]);
         let buffer = if second { split_scratch } else { scratch };
-        let parent =
-            &top_down[source_layer][source_index * parent_width..(source_index + 1) * parent_width];
-        let domain = domain_size[source_layer];
-        for fold in &top_down_folded[layer] {
-            let (member, column) = (fold.member as usize, fold.column as usize);
-            let from = if fold.source == NONE {
-                &entry[member]
-            } else {
-                &parent[fold.source as usize]
-            };
-            propagators[member].set_identity(&mut buffer[column]);
-            let symbol = symbols[source_layer][fold.scope as usize * domain + value];
-            propagators[member].update(&mut buffer[column], from, symbol);
-        }
-        for fold in &top_down_absorbed[layer] {
-            let (member, column) = (fold.member as usize, fold.column as usize);
-            let from = &parent[fold.source as usize];
-            if C::ABSORB_COPIES {
-                buffer[column].clone_from(from);
-            } else {
-                propagators[member].set_identity(&mut buffer[column]);
-                propagators[member].absorb(&mut buffer[column], from);
+        let parent = row_of(&top_down[parent_layer], parent, parent_width);
+        // What `fold_parents` would compute for a node whose only parent edge is `edge`.
+        set_identities(propagators, folded, buffer);
+        let edge_symbols = (&symbols[parent_layer], mdd[edge].assignment().0);
+        fold_edge(
+            Down,
+            propagators,
+            folded,
+            entry,
+            parent,
+            edge_symbols,
+            buffer,
+        );
+        if C::ABSORB_COPIES {
+            for fold in absorbed {
+                buffer[fold.column as usize].clone_from(&parent[fold.source as usize]);
             }
+        } else {
+            set_identities(propagators, absorbed, buffer);
+            absorb_row(Down, propagators, absorbed, parent, buffer);
         }
     }
 
@@ -1026,19 +1066,8 @@ impl<C: Propagator> Group<C> {
     /// `remap` leaves out. `kept` is the number of rows left.
     fn compact_layer(&mut self, layer: usize, remap: &[Option<usize>], kept: usize) {
         let width = self.width(layer);
-        for table in [&mut self.top_down, &mut self.bottom_up] {
-            let properties = &mut table[layer];
-            for (index, target) in remap.iter().enumerate() {
-                if let Some(new_index) = *target
-                    && new_index != index
-                {
-                    for column in 0..width {
-                        properties.swap(new_index * width + column, index * width + column);
-                    }
-                }
-            }
-            properties.truncate(kept * width);
-        }
+        apply_numbering(&mut self.top_down[layer], remap, kept, width);
+        apply_numbering(&mut self.bottom_up[layer], remap, kept, width);
     }
 
     /// Panics unless both vectors of `layer` hold one row per node of the layer, `nodes` of them.
@@ -1117,7 +1146,7 @@ macro_rules! define_kinds {
         fn new_group(
             number: usize,
             constraints: &[Box<dyn Constraint>],
-            spans: &[Option<(usize, usize)>],
+            spans: &[Span],
             layer_values: &[Vec<isize>],
             number_layers: usize,
         ) -> Kind {
@@ -1183,7 +1212,7 @@ for_each_kind!(define_group_macro, $);
 /// constraints of a [`Problem`].
 fn build_groups(
     constraints: Vec<Box<dyn Constraint>>,
-    spans: &[Option<(usize, usize)>],
+    spans: &[Span],
     layer_values: &[Vec<isize>],
     number_layers: usize,
 ) -> Groups {
@@ -1214,7 +1243,7 @@ fn build_groups(
     }
     // Per layer, the group and column of the live constraints, in their order: a constraint's
     // column is the number of live members of its group before it.
-    let live = |layer: usize, index: usize| matches!(spans[index], Some((first, last)) if first < layer && layer <= last);
+    let live = |layer: usize, index: usize| is_live(spans[index], layer);
     let order_keys = (0..=number_layers)
         .map(|layer| {
             let mut columns = vec![0; sizes.len()];
@@ -1229,7 +1258,7 @@ fn build_groups(
         })
         .collect();
     let mut members: Vec<Vec<Box<dyn Constraint>>> = (0..sizes.len()).map(|_| vec![]).collect();
-    let mut member_spans: Vec<Vec<Option<(usize, usize)>>> = vec![vec![]; sizes.len()];
+    let mut member_spans: Vec<Vec<Span>> = vec![vec![]; sizes.len()];
     for (index, constraint) in constraints.into_iter().enumerate() {
         let group = locate[index].0;
         members[group].push(constraint);
@@ -1254,6 +1283,16 @@ fn build_groups(
 /// A list per layer of the diagram.
 type PerLayer<T> = Vec<Vec<T>>;
 
+/// The first and the last layer of the scope of a constraint, or `None` for an empty scope.
+type Span = Option<(usize, usize)>;
+
+/// True if a constraint whose scope spans `span` has its properties stored at `layer`: there is a
+/// layer of its scope above `layer`, and one at or below it (see "Live properties" in the module
+/// documentation).
+fn is_live(span: Span, layer: usize) -> bool {
+    matches!(span, Some((first, last)) if first < layer && layer <= last)
+}
+
 /// What `build_groups` returns: the groups, the group and position of each constraint, and per
 /// layer the group and column of each live constraint.
 type Groups = (Vec<Kind>, Vec<(usize, usize)>, PerLayer<(usize, usize)>);
@@ -1268,15 +1307,39 @@ const CLEAN_FRACTION: usize = 2;
 /// that happens to be this value is stored as 1 instead (see `Compiler::row_hash`).
 const UNKNOWN_HASH: u64 = 0;
 
-/// Moves the row hashes of a layer as `compact_layer` moves its rows: the hash of the node at
-/// `index` to `remap[index]` (which keeps the order), dropping the others; `kept` remain.
-fn compact_hashes(hashes: &mut Vec<u64>, remap: &[Option<usize>], kept: usize) {
+/// The numbering that a compaction gives the `len` elements of a vector: the elements for
+/// which `keep` holds get the positions 0, 1, ... in their order, the others none. Returns it
+/// with the number of elements kept.
+fn numbering(len: usize, keep: impl Fn(usize) -> bool) -> (Vec<Option<usize>>, usize) {
+    let mut kept = 0;
+    let remap = (0..len)
+        .map(|index| {
+            keep(index).then(|| {
+                kept += 1;
+                kept - 1
+            })
+        })
+        .collect();
+    (remap, kept)
+}
+
+/// Compacts `items`, made of blocks of `width` elements (one per node or edge), as `remap`
+/// says (see [`numbering`]): the block at `index` moves to `remap[index]`, the blocks without a
+/// position are dropped, and `kept` remain. Every vector of a layer (its nodes, the property
+/// rows of each group, the row hashes) goes through this with the same numbering, which is what
+/// keeps them aligned.
+fn apply_numbering<T>(items: &mut Vec<T>, remap: &[Option<usize>], kept: usize, width: usize) {
     for (index, target) in remap.iter().enumerate() {
-        if let Some(new_index) = *target {
-            hashes[new_index] = hashes[index];
+        if let Some(new_index) = *target
+            && new_index != index
+        {
+            // `new_index < index`: the block moves forward over one already moved away.
+            for offset in 0..width {
+                items.swap(new_index * width + offset, index * width + offset);
+            }
         }
     }
-    hashes.truncate(kept);
+    items.truncate(kept * width);
 }
 
 /// Deactivates `node` and all its listed edges, then removes in turn every neighbour left without
@@ -1430,7 +1493,7 @@ impl Compiler {
         let live: Vec<Vec<ConstraintIndex>> = (0..=number_layers)
             .map(|layer| {
                 (0..spans.len())
-                    .filter(|&c| matches!(spans[c], Some((first, last)) if first < layer && layer <= last))
+                    .filter(|&c| is_live(spans[c], layer))
                     .map(ConstraintIndex)
                     .collect()
             })
@@ -1475,9 +1538,7 @@ impl Compiler {
             }
         }
         compiler.propagate_constraints();
-        if !compiler.mdd[compiler.mdd.root()].is_active()
-            || !compiler.mdd[compiler.mdd.sink()].is_active()
-        {
+        if compiler.lost_root_or_sink() {
             compiler.unsat();
             return compiler;
         }
@@ -1637,13 +1698,13 @@ impl Compiler {
         constraints: &[Box<dyn Constraint>],
         var_order: &[VariableIndex],
         number_layers: usize,
-    ) -> (Vec<Option<(usize, usize)>>, PerLayer<ConstraintIndex>) {
+    ) -> (Vec<Span>, PerLayer<ConstraintIndex>) {
         let layer_of: FxHashMap<VariableIndex, usize> = var_order
             .iter()
             .enumerate()
             .map(|(layer, &variable)| (variable, layer))
             .collect();
-        let spans: Vec<Option<(usize, usize)>> = constraints
+        let spans: Vec<Span> = constraints
             .iter()
             .map(|constraint| {
                 let scope_layers: Vec<usize> = constraint
@@ -1660,7 +1721,7 @@ impl Compiler {
             .map(|layer| {
                 (0..constraints.len())
                     .filter(|&c| {
-                        let live = matches!(spans[c], Some((first, last)) if first < layer && layer <= last);
+                        let live = is_live(spans[c], layer);
                         live || (layer < number_layers && constraints[c].is_layer_in_scope(layer))
                     })
                     .map(ConstraintIndex)
@@ -1721,6 +1782,12 @@ impl Compiler {
         self.mdd.active_edges += 1;
     }
 
+    /// True if propagation removed the root or the sink: no path is left, the constraints have
+    /// no solution, and the caller must call [`Compiler::unsat`].
+    fn lost_root_or_sink(&self) -> bool {
+        !self.mdd[self.mdd.root()].is_active() || !self.mdd[self.mdd.sink()].is_active()
+    }
+
     /// Number of constraints compiled in this diagram.
     pub fn number_constraints(&self) -> usize {
         self.locate.len()
@@ -1768,11 +1835,7 @@ impl Compiler {
             for layer in 1..self.mdd.nodes.len() - 1 {
                 // Inactive nodes of previous splits are dropped once per sweep, so the width
                 // check counts the active ones.
-                let active_nodes = self
-                    .mdd
-                    .nodes_in_layer(layer)
-                    .filter(|&node| self.mdd[node].is_active())
-                    .count();
+                let active_nodes = self.mdd.number_active_nodes_in_layer(layer);
                 let selected = if active_nodes == max_width {
                     None
                 } else {
@@ -1789,9 +1852,7 @@ impl Compiler {
                         self.mdd[new_node].set_property_flag();
                     }
                     self.update_bottom_up(deepest_touched);
-                    if !self.mdd[self.mdd.root()].is_active()
-                        || !self.mdd[self.mdd.sink()].is_active()
-                    {
+                    if self.lost_root_or_sink() {
                         self.unsat();
                         return;
                     }
@@ -1802,9 +1863,7 @@ impl Compiler {
                     let merged = self.merge_layer(layer, max_width);
                     merged_lossily |= !merged.is_empty();
                     self.repair_after_merges(&merged);
-                    if !self.mdd[self.mdd.root()].is_active()
-                        || !self.mdd[self.mdd.sink()].is_active()
-                    {
+                    if self.lost_root_or_sink() {
                         self.unsat();
                         return;
                     }
@@ -1868,7 +1927,7 @@ impl Compiler {
         loop {
             let edges = active_edges(self);
             self.propagate_constraints();
-            if !self.mdd[self.mdd.root()].is_active() || !self.mdd[self.mdd.sink()].is_active() {
+            if self.lost_root_or_sink() {
                 self.unsat();
                 return;
             }
@@ -1881,7 +1940,7 @@ impl Compiler {
             let merged = self.collapse(layer);
             self.repair_after_merges(&merged);
         }
-        if !self.mdd[self.mdd.root()].is_active() || !self.mdd[self.mdd.sink()].is_active() {
+        if self.lost_root_or_sink() {
             self.unsat();
             return;
         }
@@ -1959,9 +2018,9 @@ impl Compiler {
                 .iter()
                 .all(|kind| group!(kind, |group| group.single_state(layer, index)));
             let relaxed = layer != 0
-                && (self.mdd[node]
-                    .iter_parents()
-                    .filter(|&edge| self.mdd[edge].is_active())
+                && (self
+                    .mdd
+                    .active_parents(node)
                     .any(|edge| self.mdd[self.mdd[edge].from()].is_relaxed())
                     || (!is_sink && !single_state));
             self.mdd[node].set_relaxed(relaxed);
@@ -2028,16 +2087,13 @@ impl Compiler {
         let NodeIndex(layer, _) = node;
         // Snapshot the active parent edges: the list also holds deactivated ones waiting for
         // `clean`, and it is rewritten below.
-        let parent_edges = (0..self.mdd[node].number_listed_parents())
-            .map(|i| self.mdd[node].parent_edge_at(i))
-            .filter(|&edge| self.mdd[edge].is_active())
-            .collect::<Vec<EdgeIndex>>();
+        let parent_edges: Vec<EdgeIndex> = self.mdd.active_parents(node).collect();
         let Some(&first) = parent_edges.first() else {
             return nodes;
         };
-        let outgoing_assignments = self.mdd[node]
-            .iter_children()
-            .filter(|&edge| self.mdd[edge].is_active())
+        let outgoing_assignments = self
+            .mdd
+            .active_children(node)
             .map(|edge| (self.mdd[edge].to(), self.mdd[edge].assignment()))
             .collect::<Vec<(NodeIndex, ValueIndex)>>();
         // The classes found so far: the hash of the property their edges bring, an edge of the
@@ -2073,10 +2129,7 @@ impl Compiler {
         }
         // The original keeps its first parent edge, then the new edges of its class in the order
         // they were made (the deactivated ones are dropped from its list).
-        let kept: Vec<EdgeIndex> = (0..self.mdd[node].number_listed_parents())
-            .map(|i| self.mdd[node].parent_edge_at(i))
-            .filter(|&edge| self.mdd[edge].is_active())
-            .collect();
+        let kept: Vec<EdgeIndex> = self.mdd.active_parents(node).collect();
         debug_assert_eq!(kept.first(), Some(&first));
         self.mdd[node].keep_only_parent_edges(&kept);
         nodes
@@ -2157,9 +2210,8 @@ impl Compiler {
                     let mut children_before = std::mem::take(&mut self.neighbours);
                     children_before.clear();
                     children_before.extend(
-                        self.mdd[target]
-                            .iter_children()
-                            .filter(|&edge| self.mdd[edge].is_active())
+                        self.mdd
+                            .active_children(target)
                             .map(|edge| self.mdd[edge].to()),
                     );
                     for kind in &self.groups {
@@ -2211,9 +2263,8 @@ impl Compiler {
                 parents_before.clear();
                 if layer > 0 {
                     parents_before.extend(
-                        self.mdd[target]
-                            .iter_parents()
-                            .filter(|&edge| self.mdd[edge].is_active())
+                        self.mdd
+                            .active_parents(target)
                             .map(|edge| self.mdd[edge].from()),
                     );
                 }
@@ -2291,10 +2342,7 @@ impl Compiler {
     /// that took over others, see [`Compiler::merge_nodes`].
     fn collapse(&mut self, layer: usize) -> Vec<NodeIndex> {
         self.refresh_row_hashes(layer);
-        let active = self.mdd.nodes[layer]
-            .iter()
-            .filter(|n| n.is_active())
-            .count();
+        let active = self.mdd.number_active_nodes_in_layer(layer);
         // The primaries found so far, chained by hash in position order: `first[hash]` is the
         // earliest, `next[k]` the one after `primaries[k]` with the same hash.
         let mut first =
@@ -2395,11 +2443,7 @@ impl Compiler {
     /// The heuristic is only consulted when the layer has more active nodes than that. Returns the
     /// nodes that took over others, see [`Compiler::merge_nodes`].
     fn merge_layer(&mut self, layer: usize, max_width: usize) -> Vec<NodeIndex> {
-        let active_nodes = self
-            .mdd
-            .nodes_in_layer(layer)
-            .filter(|&node| self.mdd[node].is_active())
-            .count();
+        let active_nodes = self.mdd.number_active_nodes_in_layer(layer);
         if active_nodes <= max_width {
             return vec![];
         }
@@ -2551,82 +2595,31 @@ impl Compiler {
     /// depend on when this runs.
     fn compact_around(&mut self, layer: usize) {
         debug_assert!(layer >= 1 && layer + 1 < self.mdd.nodes.len());
-        // The nodes of the layer.
-        let mut node_remap = vec![None; self.mdd.nodes[layer].len()];
-        let mut kept = 0;
-        for (index, node) in self.mdd.nodes[layer].iter().enumerate() {
-            if node.is_active() {
-                node_remap[index] = Some(kept);
-                kept += 1;
-            }
-        }
-        let removed_nodes = node_remap.len() - kept;
+        let (node_remap, removed_nodes) = self.compact_node_layer(layer);
+        self.mdd.stale_nodes -= removed_nodes;
+        // The edges entering the layer and leaving it. Active edges have active endpoints, so
+        // they all have a new position to point at.
+        let (entering, removed_entering) = self.compact_edge_layer(layer - 1);
+        let (leaving, removed_leaving) = self.compact_edge_layer(layer);
+        self.mdd.stale_edges -= removed_entering + removed_leaving;
         if removed_nodes > 0 {
-            let mut next = 0;
-            for (index, target) in node_remap.iter().enumerate() {
-                if target.is_some() {
-                    self.mdd.nodes[layer].swap(next, index);
-                    next += 1;
-                }
+            for edge in &mut self.mdd.edges[layer - 1] {
+                edge.renumber_to(&node_remap);
             }
-            self.mdd.nodes[layer].truncate(kept);
-            compact_hashes(&mut self.row_hashes[layer], &node_remap, kept);
-            for kind in &mut self.groups {
-                group!(mut kind, |group| group.compact_layer(
-                    layer,
-                    &node_remap,
-                    kept
-                ));
+            for edge in &mut self.mdd.edges[layer] {
+                edge.renumber_from(&node_remap);
             }
-            self.mdd.stale_nodes -= removed_nodes;
         }
-        // The edges entering the layer (`edge_layer == layer - 1`) and leaving it (`layer`).
-        let mut removed_edges = 0;
-        let mut edge_remaps: [Vec<Option<usize>>; 2] = [Vec::new(), Vec::new()];
-        for (side, edge_layer) in [layer - 1, layer].into_iter().enumerate() {
-            let edges = &mut self.mdd.edges[edge_layer];
-            let mut remap = vec![None; edges.len()];
-            let mut kept = 0;
-            for (index, edge) in edges.iter().enumerate() {
-                if edge.is_active() {
-                    remap[index] = Some(kept);
-                    kept += 1;
-                }
-            }
-            removed_edges += edges.len() - kept;
-            let mut next = 0;
-            for (index, target) in remap.iter().enumerate() {
-                if target.is_some() {
-                    edges.swap(next, index);
-                    next += 1;
-                }
-            }
-            edges.truncate(kept);
-            // Active edges have active endpoints: the edges entering the layer now point at the
-            // new positions, and so do the edges leaving it.
-            if removed_nodes > 0 {
-                for edge in edges.iter_mut() {
-                    if side == 0 {
-                        edge.renumber_to(&node_remap);
-                    } else {
-                        edge.renumber_from(&node_remap);
-                    }
-                }
-            }
-            edge_remaps[side] = remap;
-        }
-        self.mdd.stale_edges -= removed_edges;
-        if removed_edges > 0 {
-            let [entering, leaving] = &edge_remaps;
+        if removed_entering + removed_leaving > 0 {
             for node in &mut self.mdd.nodes[layer - 1] {
-                node.renumber_child_edges(entering);
+                node.renumber_child_edges(&entering);
             }
             for node in &mut self.mdd.nodes[layer] {
-                node.renumber_parent_edges(entering);
-                node.renumber_child_edges(leaving);
+                node.renumber_parent_edges(&entering);
+                node.renumber_child_edges(&leaving);
             }
             for node in &mut self.mdd.nodes[layer + 1] {
-                node.renumber_parent_edges(leaving);
+                node.renumber_parent_edges(&leaving);
             }
         }
         // Release what the split reserved: once a vector holds less than a quarter of its
@@ -2648,6 +2641,36 @@ impl Compiler {
         for kind in &mut self.groups {
             group!(mut kind, |group| group.release_layer(layer, release));
         }
+    }
+
+    /// Drops the inactive nodes of `layer`, with their property rows and row hashes, keeping the
+    /// order of the others. Returns the old-to-new numbering of the nodes and how many were
+    /// dropped; the indices stored in the edges are left to the caller.
+    fn compact_node_layer(&mut self, layer: usize) -> (Vec<Option<usize>>, usize) {
+        let nodes = &self.mdd.nodes[layer];
+        let (remap, kept) = numbering(nodes.len(), |index| nodes[index].is_active());
+        let removed = remap.len() - kept;
+        if removed > 0 {
+            apply_numbering(&mut self.mdd.nodes[layer], &remap, kept, 1);
+            apply_numbering(&mut self.row_hashes[layer], &remap, kept, 1);
+            for kind in &mut self.groups {
+                group!(mut kind, |group| group.compact_layer(layer, &remap, kept));
+            }
+        }
+        (remap, removed)
+    }
+
+    /// Drops the inactive edges of `layer`, keeping the order of the others. Returns the
+    /// old-to-new numbering of the edges and how many were dropped; the indices stored in the
+    /// nodes are left to the caller.
+    fn compact_edge_layer(&mut self, layer: usize) -> (Vec<Option<usize>>, usize) {
+        let edges = &self.mdd.edges[layer];
+        let (remap, kept) = numbering(edges.len(), |index| edges[index].is_active());
+        let removed = remap.len() - kept;
+        if removed > 0 {
+            apply_numbering(&mut self.mdd.edges[layer], &remap, kept, 1);
+        }
+        (remap, removed)
     }
 
     /// Drops the inactive nodes and edges and renumbers the others, keeping their order, in every
@@ -2676,72 +2699,21 @@ impl Compiler {
     /// [`Compiler::clean`], without the threshold: for the points where a diagram is handed to
     /// readers that walk the listed nodes and edges (`Compiler::new`, the end of `refine`).
     fn force_clean(&mut self) {
-        let mut node_remap: Vec<Vec<Option<usize>>> = self
-            .mdd
-            .nodes
-            .iter()
-            .map(|nodes| vec![None; nodes.len()])
+        let last = self.mdd.nodes.len() - 1;
+        // The root and the sink stay where they are, alone in their layers.
+        let node_remap: Vec<Vec<Option<usize>>> = (0..=last)
+            .map(|layer| {
+                if layer == 0 || layer == last {
+                    vec![Some(0)]
+                } else {
+                    self.compact_node_layer(layer).0
+                }
+            })
             .collect();
-        let (root, sink) = (self.mdd.root(), self.mdd.sink());
-        node_remap[root.0][root.1] = Some(root.1);
-        node_remap[sink.0][sink.1] = Some(sink.1);
-        let middle_layers = self.mdd.nodes.len().saturating_sub(2);
-        for (layer, remap) in node_remap
-            .iter_mut()
-            .enumerate()
-            .skip(1)
-            .take(middle_layers)
-        {
-            let remap = &mut **remap;
-            let mut new_index = 0;
-            for (index, node) in self.mdd.nodes[layer].iter().enumerate() {
-                if node.is_active() {
-                    remap[index] = Some(new_index);
-                    new_index += 1;
-                }
-            }
-            let mut kept = 0;
-            for (index, target) in remap.iter().enumerate() {
-                if target.is_some() {
-                    self.mdd.nodes[layer].swap(kept, index);
-                    kept += 1;
-                }
-            }
-            self.mdd.nodes[layer].truncate(kept);
-            compact_hashes(&mut self.row_hashes[layer], remap, kept);
-            for kind in &mut self.groups {
-                group!(mut kind, |group| group.compact_layer(layer, remap, kept));
-            }
-        }
-        let mut edge_remap: Vec<Vec<Option<usize>>> = self
-            .mdd
-            .edges
-            .iter()
-            .map(|edges| vec![None; edges.len()])
+        let edge_remap: Vec<Vec<Option<usize>>> = (0..last)
+            .map(|layer| self.compact_edge_layer(layer).0)
             .collect();
-        for (edges, remap) in self.mdd.edges.iter_mut().zip(edge_remap.iter_mut()) {
-            let mut new_index = 0;
-            for (index, edge) in edges.iter().enumerate() {
-                let (from, to) = (edge.from(), edge.to());
-                if edge.is_active()
-                    && node_remap[from.0][from.1].is_some()
-                    && node_remap[to.0][to.1].is_some()
-                {
-                    remap[index] = Some(new_index);
-                    new_index += 1;
-                }
-            }
-            let mut kept = 0;
-            for (index, target) in remap.iter().enumerate() {
-                if target.is_some() {
-                    edges.swap(kept, index);
-                    kept += 1;
-                }
-            }
-            edges.truncate(kept);
-        }
-
-        for layer in 0..self.mdd.nodes.len() {
+        for layer in 0..=last {
             for node in &mut self.mdd.nodes[layer] {
                 node.update_edge_indices(&edge_remap);
             }
@@ -2751,29 +2723,9 @@ impl Compiler {
                 }
             }
         }
-        // After the compaction, the lists hold exactly the active edges: the deactivated ones
-        // were dropped with them, and every edge of a removed node was deactivated with it.
-        if cfg!(debug_assertions) {
-            for layer in 0..self.mdd.nodes.len() {
-                for node in &self.mdd.nodes[layer] {
-                    if node.is_active() {
-                        debug_assert_eq!(
-                            node.number_parents(),
-                            node.number_listed_parents(),
-                            "a node's active parent count drifted from its list"
-                        );
-                        debug_assert_eq!(
-                            node.number_children(),
-                            node.number_listed_children(),
-                            "a node's active child count drifted from its list"
-                        );
-                    }
-                }
-            }
-        }
-        self.mdd.active_nodes = self.mdd.nodes.iter().map(|layer| layer.len()).sum();
+        self.mdd.active_nodes = self.mdd.nodes.iter().map(Vec::len).sum();
         self.mdd.stale_nodes = 0;
-        self.mdd.active_edges = self.mdd.edges.iter().map(|layer| layer.len()).sum();
+        self.mdd.active_edges = self.mdd.edges.iter().map(Vec::len).sum();
         self.mdd.stale_edges = 0;
     }
 
