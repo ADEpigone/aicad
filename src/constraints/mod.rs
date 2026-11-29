@@ -183,8 +183,8 @@
 //!    depends on and nothing else, in a canonical form (sort the sets).
 //! 5. **Rebuild it in the arena**: add the case to `instantiate_constraint` in `mdd/arena.rs`;
 //!    the compiler points at it, since the match is exhaustive.
-//! 6. **Wire it into the compiler**: a variant of the `Compiled` enum in `mdd/compiler.rs`, a
-//!    branch of `Compiled::new`, and an arm in each match of the `compiled!` macro.
+//! 6. **Wire it into the compiler**: a variant of the `Kind` enum in `mdd/compiler.rs`, a branch
+//!    of `build_groups` (both of its matches), and an arm in each match of the `group!` macro.
 //! 7. **Expose it**: a function in `modelling`, and the Python binding in `pyaicad` if it is
 //!    part of the Python model.
 //! 8. **Test it** against `is_satisfied` and a brute-force oracle: the compiled MDD must contain
@@ -291,7 +291,7 @@ mod test_contract {
     //!
     //! The traits are typed, so the tests dispatch on a small enum that pairs each constraint of
     //! the crate with its property. It is the test-side mirror of what the compiler does with its
-    //! `Compiled` variants.
+    //! `Kind` variants.
 
     use super::*;
     use deepsize::DeepSizeOf;

@@ -28,8 +28,9 @@ therefore has to be added to this crate; it cannot be plugged in from another on
    share a structure.
 5. **Rebuild it in the arena**: add the case to `instantiate_constraint` in `src/mdd/arena.rs`. The
    match is exhaustive, so the compiler points at it.
-6. **Wire it into the compiler**: add a variant to the `Compiled` enum in `src/mdd/compiler.rs`,
-   a branch in `Compiled::new` and an arm in each of the two matches of the `compiled!` macro.
+6. **Wire it into the compiler**: add a variant to the `Kind` enum in `src/mdd/compiler.rs`, a
+   branch in each of the two matches of `build_groups` and an arm in each of the two matches of the
+   `group!` macro.
    The property type must be `Clone + PartialEq + Eq + Hash + Debug`; equality and hashing must
    compare the state only, never the data shared with the constraint.
 7. **Expose it to Python**:

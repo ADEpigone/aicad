@@ -49,11 +49,33 @@
 //! or below its last one (bottom-up), every path assigns none of its variables: the fold ignores the
 //! edges' values and the nodes' paths only through properties that are themselves unchanged, so the
 //! fold computes the same value everywhere — the *seed*, the identity updated once with the empty
-//! path. Each constraint keeps two lists of [`ConstraintIndex`], its top-down and bottom-up windows,
-//! computed once in [`Compiler::new`] from the branching order; the folds, the merges' keys and the
-//! splittability test only iterate the window of their layer, and `push_node` puts the seed in the
-//! tables right away instead of letting the folds recompute it at every layer. The windows are an
-//! optimisation only: outside them the stored values are exactly what the folds would compute.
+//! path. The windows are computed once in [`Compiler::new`] from the branching order, as one list per
+//! layer of the constraints whose window contains it; the folds, the merges' keys and the
+//! splittability test only iterate the window of their layer, and a new node gets the seed right
+//! away instead of letting the folds recompute it at every layer. The windows are an optimisation
+//! only: outside them the stored values are exactly what the folds would compute.
+//!
+//! Only the constraints whose scope contains a layer can filter its edges: a handful against a
+//! window that grows with the depth. Each layer also keeps the list of those, so the filtering
+//! does not walk the window.
+//!
+//! ### Property layout
+//!
+//! The properties are grouped by kind of constraint: all the `NotEquals` of the diagram form one
+//! group, all its `Regular` another, and so on (a `Group`, at most one per kind). In a group, a
+//! layer's properties are one flat vector per direction, with one *row* per node and one entry per
+//! constraint of the group in the row; the order of the constraints in a row is their order in
+//! [`Compiler::new`]. So everything the compiler does to a node (fold its parents, compare it with
+//! another, merge two nodes, copy it in a split) reads and writes rows, in memory order, and a fold
+//! over the parents reads each parent's row in order: the diagram's working set stays in the cache.
+//! The kind is dispatched once per group, so the loops over a row are monomorphic.
+//!
+//! The layout does not change the diagram. The folds of different constraints are independent;
+//! filtering decides on properties that it does not change, so the set of edges it removes from a
+//! node does not depend on the order of the constraints; and the hashes of a node's properties are
+//! only compared for equality. The one pass where the order matters, the full bottom-up pass that
+//! filters each constraint right after folding it (so the next one folds over fewer children),
+//! keeps the order of the constraints, as do the keys of the merge heuristic.
 //!
 //! ## Refinement
 //!
@@ -149,9 +171,9 @@
 //! edges (`Compiler::new`, the end of `refine`) compact unconditionally.
 //!
 //! The layer that `refine` has just split and merged is compacted at once by `compact_around`,
-//! together with the edges on both sides of it. A split pushes one copy of the node per parent
-//! edge (up to the width times the domain size) into the layer and into that layer's vector in
-//! the property table of every constraint, and the merges bring the layer back to the width. The
+//! together with the edges on both sides of it. A split pushes one new node per class of parent
+//! edges (up to the width times the domain size) into the layer, and one row per new node into the
+//! layer's vectors of every group, and the merges bring the layer back to the width. The
 //! vectors are then moved into allocations sized for what is left: truncating keeps the capacity,
 //! and shrinking in place leaves holes that the next, larger split cannot reuse, so either way
 //! the memory would grow with the largest split each layer ever saw rather than with the live
@@ -207,158 +229,144 @@ use crate::constraints::{
 pub struct Compiler {
     /// The diagram being built.
     mdd: Mdd,
-    /// Constraints compiled in this diagram, in the order given to [`Compiler::new`]. They are
-    /// copies of the problem's constraints: each one keeps the state that depends on this
-    /// diagram's variable order (which layers it is in the scope of), together with the tables of
-    /// properties it keeps on the nodes.
-    constraints: Vec<Compiled>,
-    /// Layer-wise (sink's included) constraints for which the top-down properties must be updated.
-    /// That is, top_down_window[i] includes all constraint whose top-down window includes i (see
-    /// module documentation for window definition)
+    /// The constraints compiled in this diagram, grouped by kind, with the properties they keep on
+    /// the nodes. They are copies of the problem's constraints: each one keeps the state that
+    /// depends on this diagram's variable order (which layers it is in the scope of).
+    groups: Vec<Kind>,
+    /// For each constraint, in the order given to [`Compiler::new`]: its group in `groups` and its
+    /// position in the group.
+    locate: Vec<(usize, usize)>,
+    /// Layer-wise (sink's included) constraints for which the top-down properties must be updated:
+    /// `top_down_window[i]` holds every constraint whose top-down window includes layer `i` (see
+    /// "Windows" in the module documentation). Each group keeps its own share, as member
+    /// positions, for the folds; this one is kept for the tests.
+    #[cfg(test)]
     top_down_window: Vec<Vec<ConstraintIndex>>,
     /// Layer-wise constraints for which the bottom-up properties must be updated.
     /// That is, bottom_up_window[i] includes all constraint whose bottom-up window includes i (see
     /// module documentation for window definition)
     bottom_up_window: Vec<Vec<ConstraintIndex>>,
-    /// Layer-wise constraints that filter the edges of the layer in `update_top_down`: those in
-    /// scope at the layer and in its top-down window. Filtering only ever involves the constraints
-    /// in scope at a layer, a handful against the whole window (see "Windows" in the module
-    /// documentation).
-    top_down_filters: Vec<Vec<ConstraintIndex>>,
-    /// Layer-wise constraints that filter the edges of the layer in `update_bottom_up`: those in
-    /// scope at the layer (all of them are in its bottom-up window).
-    bottom_up_filters: Vec<Vec<ConstraintIndex>>,
     /// Heuristic used to score nodes during merging operation
     merge_heuristic: MergeHeuristic,
     /// Heuristic to select nodes to split
     select_heuristic: SelectHeuristic,
 }
 
-/// One constraint compiled into this diagram: the concrete constraint, paired with the tables of
-/// the properties it keeps on the nodes.
+/// The constraints of one kind compiled into this diagram, with the properties they keep on the
+/// nodes laid out node by node.
 ///
-/// The kind of the constraint and the type of its property are both known statically (the two
-/// traits are sealed, and the set of constraints is closed), so every operation the compiler runs
-/// on them is a direct call: there is no trait object in the folds, merges and comparisons of the
-/// properties, and no downcast after [`Compiled::new`]. The properties of a node, one per
-/// compiled constraint, are held by its constraint's own tables, indexed `[layer][position]`
-/// like `Mdd::nodes`.
-enum Compiled {
-    /// [`AllDifferent`](crate::constraints::AllDifferent) and its table of bitsets.
-    AllDifferent(Tables<AllDifferent>),
-    /// [`Among`](crate::constraints::Among) and its counted values and bounds.
-    Among(Tables<Among>),
-    /// [`AtLeast`](crate::constraints::AtLeast) and its counted values and bound.
-    AtLeast(Tables<AtLeast>),
-    /// [`Disjunctive`](crate::constraints::Disjunctive) and its scheduling state.
-    Disjunctive(Tables<Disjunctive>),
-    /// [`Gcc`](crate::constraints::Gcc) and its per-value cardinality bounds.
-    Gcc(Tables<Gcc>),
-    /// [`NotEquals`](crate::constraints::NotEquals) and its pair of values.
-    NotEquals(Tables<NotEquals>),
-    /// [`Regular`](crate::constraints::Regular) and its automaton states.
-    Regular(Tables<Regular>),
-    /// [`Sum`](crate::constraints::Sum) and its bounds.
-    Sum(Tables<Sum>),
-    /// [`Table`](crate::constraints::Table) and its compiled table positions.
-    Table(Tables<Table>),
-}
-
-impl Compiled {
-    /// Pairs `constraint` (a copy of a problem's constraint, whose variable order has already
-    /// been set) with empty property tables of `number_layers` + 1 layers, sink layer included.
-    ///
-    /// # Panics
-    ///
-    /// If the kind of `constraint` is none of the kinds of [`Constraint`](crate::modelling::Constraint)
-    /// the compiler knows, which cannot happen for the constraints of a [`Problem`].
-    fn new(constraint: Box<dyn Constraint>, number_layers: usize) -> Self {
-        let any = constraint.as_any();
-        // The list of kinds must stay in sync with the `Compiled` enum and with the arms of the
-        // `compiled!` macro.
-        if let Some(propagator) = any.downcast_ref::<AllDifferent>() {
-            return Compiled::AllDifferent(Tables::new(propagator.clone(), number_layers));
-        }
-        if let Some(propagator) = any.downcast_ref::<Among>() {
-            return Compiled::Among(Tables::new(propagator.clone(), number_layers));
-        }
-        if let Some(propagator) = any.downcast_ref::<AtLeast>() {
-            return Compiled::AtLeast(Tables::new(propagator.clone(), number_layers));
-        }
-        if let Some(propagator) = any.downcast_ref::<Disjunctive>() {
-            return Compiled::Disjunctive(Tables::new(propagator.clone(), number_layers));
-        }
-        if let Some(propagator) = any.downcast_ref::<Gcc>() {
-            return Compiled::Gcc(Tables::new(propagator.clone(), number_layers));
-        }
-        if let Some(propagator) = any.downcast_ref::<NotEquals>() {
-            return Compiled::NotEquals(Tables::new(propagator.clone(), number_layers));
-        }
-        if let Some(propagator) = any.downcast_ref::<Regular>() {
-            return Compiled::Regular(Tables::new(propagator.clone(), number_layers));
-        }
-        if let Some(propagator) = any.downcast_ref::<Sum>() {
-            return Compiled::Sum(Tables::new(propagator.clone(), number_layers));
-        }
-        if let Some(propagator) = any.downcast_ref::<Table>() {
-            return Compiled::Table(Tables::new(propagator.clone(), number_layers));
-        }
-        panic!(
-            "cannot compile a `{}` into an MDD: unknown kind of constraint",
-            constraint.name()
-        );
-    }
-}
-
-/// The property tables a compiled constraint keeps on the nodes of the diagram, paired with the
-/// constraint that computes them. `top_down` and `bottom_up` are indexed `[layer][position]`,
-/// like `Mdd::nodes`. `scratch` holds the spare property every fold is computed into, and is
-/// swapped with the slot it replaces: the buffers a property allocated survive the fold.
+/// A group holds every compiled constraint of its kind (its *members*, in the order they were
+/// given to [`Compiler::new`]). The properties of a layer are one flat vector per direction, made
+/// of one *row* per node: the row of the node at position `p` is
+/// `top_down[layer][p * width .. (p + 1) * width]`, with one entry per member. So the properties
+/// a node needs for a fold, a comparison or a merge are next to each other in memory, and the
+/// properties of a parent are read in order. The kind of the members, and the type of their
+/// property, are known statically: there is no trait object in the hot loops, and dispatching on
+/// the kind happens once per group (at most one per kind of constraint) rather than once per
+/// constraint. See "Property layout" in the module documentation.
 #[derive(Clone)]
-struct Tables<C: Propagator> {
-    /// The constraint itself, which builds and tests the properties.
-    propagator: C,
-    /// Top-down properties of the nodes, indexed `[layer][position]`.
+struct Group<C: Propagator> {
+    /// The members, which build and test their properties.
+    propagators: Vec<C>,
+    /// Top-down properties, indexed `[layer][position * width + member]`.
     top_down: Vec<Vec<C::Property>>,
-    /// Bottom-up properties of the nodes, indexed `[layer][position]`.
+    /// Bottom-up properties, indexed like `top_down`.
     bottom_up: Vec<Vec<C::Property>>,
-    /// Spare property the folds are computed into.
-    scratch: C::Property,
-    /// Second spare property `is_splittable` compares the parents into: the first parent's
-    /// through-edge property, against which the others are checked.
-    split_scratch: C::Property,
-    /// The property every node starts with below the constraint's window (see
-    /// [`Compiler::top_down_window`]): the identity updated once with the empty path, which is what
-    /// folding the empty path through out-of-scope edges computes, at every such layer. Boxed to
-    /// keep the variants of `Compiled` close in size.
-    top_down_seed: Box<C::Property>,
-    /// The bottom-up counterpart of `top_down_seed`: what the nodes above the constraint's window
-    /// (whose paths to the sink assign no scope variable) hold.
-    bottom_up_seed: Box<C::Property>,
+    /// Per member, the property every node holds below the member's top-down window: the
+    /// identity updated once with the empty path (see "Windows" in the module documentation).
+    top_down_seed: Vec<C::Property>,
+    /// Per member, the bottom-up counterpart of `top_down_seed`.
+    bottom_up_seed: Vec<C::Property>,
+    /// Per layer, the members in the top-down window of the layer, in increasing order: the
+    /// group's share of the compiler-wide top-down windows.
+    top_down_window: Vec<Vec<usize>>,
+    /// Per layer, the members in the bottom-up window of the layer.
+    bottom_up_window: Vec<Vec<usize>>,
+    /// Per layer, the members that filter the edges of the layer in `update_top_down`.
+    top_down_filters: Vec<Vec<usize>>,
+    /// Per layer, the members that filter the edges of the layer in `update_bottom_up`.
+    bottom_up_filters: Vec<Vec<usize>>,
+    /// Per layer, per member: is the layer in the member's scope?
+    in_scope: Vec<Vec<bool>>,
+    /// Per member: does the top-down window of a layer contain the member? `None` for a member
+    /// without scope (in every window but the root's), otherwise the first layer of its scope.
+    first_layer: Vec<Option<usize>>,
+    /// Per member: the last layer of its scope, `None` without scope.
+    last_layer: Vec<Option<usize>>,
+    /// A spare row the folds are computed into (only the entries of the window are used).
+    scratch: Vec<C::Property>,
+    /// A second spare row, for comparing the properties two parent edges bring.
+    split_scratch: Vec<C::Property>,
 }
 
-impl<C: Propagator> Tables<C> {
-    /// Empty tables, one layer of properties per layer of the diagram (the sink layer included).
-    fn new(propagator: C, number_layers: usize) -> Self {
-        let scratch = propagator.identity_property();
+impl<C: Propagator> Group<C> {
+    /// An empty group of `propagators` (copies of the problem's constraints, whose variable order
+    /// has already been set) for a diagram of `number_layers` layers plus the sink's. `windows`
+    /// gives, per layer, the members of the top-down window, the bottom-up window, the top-down
+    /// filters and the bottom-up filters, in increasing order.
+    fn new(
+        propagators: Vec<C>,
+        windows: [Vec<Vec<usize>>; 4],
+        first_layer: Vec<Option<usize>>,
+        last_layer: Vec<Option<usize>>,
+        number_layers: usize,
+    ) -> Self {
         // The seeds are the unit fold of the empty path: `update` ignores the assignment out of
         // scope (every constraint does), so any value works, and the identity is the unit of the
         // fold, so folding the same empty-path property again changes nothing: the seed is what
         // every below-window fold computes, at every layer.
-        let mut top_down_seed = propagator.identity_property();
-        top_down_seed.update(&propagator.empty_property(), 0, false);
-        let mut bottom_up_seed = propagator.identity_property();
-        bottom_up_seed.update_backward(&propagator.empty_property_backward(), 0, false);
-        let split_scratch = propagator.identity_property();
+        let top_down_seed = propagators
+            .iter()
+            .map(|propagator| {
+                let mut seed = propagator.identity_property();
+                seed.update(&propagator.empty_property(), 0, false);
+                seed
+            })
+            .collect();
+        let bottom_up_seed = propagators
+            .iter()
+            .map(|propagator| {
+                let mut seed = propagator.identity_property();
+                seed.update_backward(&propagator.empty_property_backward(), 0, false);
+                seed
+            })
+            .collect();
+        let in_scope = (0..=number_layers)
+            .map(|layer| {
+                propagators
+                    .iter()
+                    .map(|propagator| layer < number_layers && propagator.is_layer_in_scope(layer))
+                    .collect()
+            })
+            .collect();
+        let scratch: Vec<C::Property> = propagators.iter().map(|p| p.identity_property()).collect();
+        let [
+            top_down_window,
+            bottom_up_window,
+            top_down_filters,
+            bottom_up_filters,
+        ] = windows;
         Self {
-            propagator,
             top_down: vec![Vec::new(); number_layers + 1],
             bottom_up: vec![Vec::new(); number_layers + 1],
+            top_down_seed,
+            bottom_up_seed,
+            top_down_window,
+            bottom_up_window,
+            top_down_filters,
+            bottom_up_filters,
+            in_scope,
+            first_layer,
+            last_layer,
+            split_scratch: scratch.clone(),
             scratch,
-            split_scratch,
-            top_down_seed: Box::new(top_down_seed),
-            bottom_up_seed: Box::new(bottom_up_seed),
+            propagators,
         }
+    }
+
+    /// The number of members, which is the length of a row.
+    fn width(&self) -> usize {
+        self.propagators.len()
     }
 
     /// Drops the properties of every layer. Used when the diagram turns out to be unsatisfiable.
@@ -367,64 +375,120 @@ impl<C: Propagator> Tables<C> {
         self.bottom_up.clear();
     }
 
-    /// Pushes the properties of the node at the end of the layer `layer`: the identity of the
-    /// constraint for both directions, except the top-down property of the root and the bottom-up
-    /// property of the sink, which start at the empty property (the empty path). Outside the
-    /// constraint's window the folds would recompute the seed forever, so the seed is pushed
-    /// right away and the folds skip the constraint there (see `Compiler::top_down_window`).
-    fn push_node(
-        &mut self,
-        layer: usize,
-        is_root: bool,
-        is_sink: bool,
-        in_top_down_window: bool,
-        in_bottom_up_window: bool,
-    ) {
-        let top_down = if is_root {
-            self.propagator.empty_property()
-        } else if in_top_down_window {
-            self.propagator.identity_property()
-        } else {
-            self.top_down_seed.as_ref().clone()
-        };
-        self.top_down[layer].push(top_down);
-        let bottom_up = if is_sink {
-            self.propagator.empty_property_backward()
-        } else if in_bottom_up_window {
-            self.propagator.identity_property()
-        } else {
-            self.bottom_up_seed.as_ref().clone()
-        };
-        self.bottom_up[layer].push(bottom_up);
+    /// Appends the row of a new node at the end of `layer`, whose last layer is the sink's
+    /// (`sink_layer`). For each member: the empty property for the top-down property of the
+    /// root and the bottom-up property of the sink (the empty path); inside the member's window,
+    /// the identity, which no path reaches, so that the node's first fold always counts as a
+    /// change and its edges and children get propagated; outside it, the seed, which the
+    /// skipped folds would compute.
+    fn push_node(&mut self, layer: usize, sink_layer: usize) {
+        let in_any_window = layer >= 1 && layer <= sink_layer;
+        let width = self.width();
+        let top_down = &mut self.top_down[layer];
+        // Room for one row: the first row of a layer gets an allocation of exactly its size.
+        top_down.reserve(width);
+        for (member, propagator) in self.propagators.iter().enumerate() {
+            let in_window = match self.first_layer[member] {
+                None => in_any_window,
+                Some(first) => first < layer,
+            };
+            top_down.push(if layer == 0 {
+                propagator.empty_property()
+            } else if in_window {
+                propagator.identity_property()
+            } else {
+                self.top_down_seed[member].clone()
+            });
+        }
+        let bottom_up = &mut self.bottom_up[layer];
+        bottom_up.reserve(width);
+        for (member, propagator) in self.propagators.iter().enumerate() {
+            let in_window = match self.last_layer[member] {
+                None => in_any_window,
+                Some(last) => layer <= last,
+            };
+            bottom_up.push(if layer == sink_layer {
+                propagator.empty_property_backward()
+            } else if in_window {
+                propagator.identity_property()
+            } else {
+                self.bottom_up_seed[member].clone()
+            });
+        }
     }
 
-    /// Folds into the scratch property the top-down property that the parents of `target` bring
-    /// to it: the identity of the constraint updated with each parent's own (already up to date)
-    /// top-down property through the edge's value. `variable` is branched at the layer of the
-    /// parents. This is what `target`'s top-down property should become.
-    fn fold_parents_into(&mut self, mdd: &Mdd, target: NodeIndex, variable: VariableIndex) {
-        self.propagator.set_identity(&mut self.scratch);
+    /// Recomputes the top-down properties of `members` for `target` from its active parent edges
+    /// (whose variable is `variable`), and returns whether any of them changed. Each property is
+    /// the identity updated with the parent's own top-down property through the edge's value.
+    fn fold_parents(
+        &mut self,
+        mdd: &Mdd,
+        target: NodeIndex,
+        variable: VariableIndex,
+        members: &[usize],
+    ) -> bool {
+        if members.is_empty() {
+            return false;
+        }
+        let NodeIndex(layer, index) = target;
+        let width = self.width();
+        let Self {
+            propagators,
+            top_down,
+            scratch,
+            in_scope,
+            ..
+        } = self;
+        for &member in members {
+            propagators[member].set_identity(&mut scratch[member]);
+        }
+        let in_scope = &in_scope[layer - 1];
         for j in 0..mdd[target].number_listed_parents() {
             let edge = mdd[target].parent_edge_at(j);
             if !mdd[edge].is_active() {
                 continue;
             }
             let NodeIndex(source_layer, source_index) = mdd[edge].from();
-            let in_scope = self.propagator.is_layer_in_scope(source_layer);
             let assignment = mdd.problem[variable].value(mdd[edge].assignment());
-            let parent_property = &self.top_down[source_layer][source_index];
-            self.scratch.update(parent_property, assignment, in_scope);
+            let row = &top_down[source_layer][source_index * width..(source_index + 1) * width];
+            for &member in members {
+                scratch[member].update(&row[member], assignment, in_scope[member]);
+            }
         }
+        let row = &mut top_down[layer][index * width..(index + 1) * width];
+        let mut changed = false;
+        for &member in members {
+            changed |= scratch[member] != row[member];
+            std::mem::swap(&mut row[member], &mut scratch[member]);
+        }
+        changed
     }
 
-    /// Folds into the scratch property the bottom-up property of `target`: the identity of the
-    /// constraint updated with each child's own (already up to date) bottom-up property through
-    /// the edge's value. `variable` is branched at the layer of `target`. This is what `target`'s
-    /// bottom-up property should become.
-    fn fold_children_into(&mut self, mdd: &Mdd, target: NodeIndex, variable: VariableIndex) {
-        let NodeIndex(layer, _) = target;
-        let in_scope = self.propagator.is_layer_in_scope(layer);
-        self.propagator.set_identity(&mut self.scratch);
+    /// Recomputes the bottom-up properties of `members` for `target` from its active child edges
+    /// (whose variable is `variable`), and returns whether any of them changed.
+    fn fold_children(
+        &mut self,
+        mdd: &Mdd,
+        target: NodeIndex,
+        variable: VariableIndex,
+        members: &[usize],
+    ) -> bool {
+        if members.is_empty() {
+            return false;
+        }
+        let NodeIndex(layer, index) = target;
+        let width = self.width();
+        let Self {
+            propagators,
+            bottom_up,
+            scratch,
+            in_scope,
+            ..
+        } = self;
+        for &member in members {
+            propagators[member].set_identity(&mut scratch[member]);
+        }
+        let in_scope = &in_scope[layer];
         for edge_index in 0..mdd[target].number_listed_children() {
             let edge = mdd[target].child_edge_at(edge_index);
             if !mdd[edge].is_active() {
@@ -432,59 +496,407 @@ impl<C: Propagator> Tables<C> {
             }
             let NodeIndex(child_layer, child_index) = mdd[edge].to();
             let assignment = mdd.problem[variable].value(mdd[edge].assignment());
-            let child_property = &self.bottom_up[child_layer][child_index];
-            self.scratch
-                .update_backward(child_property, assignment, in_scope);
+            let row = &bottom_up[child_layer][child_index * width..(child_index + 1) * width];
+            for &member in members {
+                scratch[member].update_backward(&row[member], assignment, in_scope[member]);
+            }
+        }
+        let row = &mut bottom_up[layer][index * width..(index + 1) * width];
+        let mut changed = false;
+        for &member in members {
+            changed |= scratch[member] != row[member];
+            std::mem::swap(&mut row[member], &mut scratch[member]);
+        }
+        changed
+    }
+
+    /// [`Group::fold_parents`] over the top-down window of the target's layer.
+    fn fold_parents_in_window(
+        &mut self,
+        mdd: &Mdd,
+        target: NodeIndex,
+        variable: VariableIndex,
+    ) -> bool {
+        let window = std::mem::take(&mut self.top_down_window[target.0]);
+        let changed = self.fold_parents(mdd, target, variable, &window);
+        self.top_down_window[target.0] = window;
+        changed
+    }
+
+    /// [`Group::fold_children`] over the bottom-up window of the target's layer.
+    fn fold_children_in_window(
+        &mut self,
+        mdd: &Mdd,
+        target: NodeIndex,
+        variable: VariableIndex,
+    ) -> bool {
+        let window = std::mem::take(&mut self.bottom_up_window[target.0]);
+        let changed = self.fold_children(mdd, target, variable, &window);
+        self.bottom_up_window[target.0] = window;
+        changed
+    }
+
+    /// Deactivates every child edge of `target` (whose variable is `variable`) that one of
+    /// `members` rules out, given `target`'s top-down property and the child's bottom-up property
+    /// (both assumed up to date). Deactivating an edge can leave a node without active parents or
+    /// children, in which case that node is removed too (cascading through `remove_node`). The
+    /// deactivated edges stay listed until `Mdd::clean`.
+    fn filter(&self, mdd: &mut Mdd, target: NodeIndex, variable: VariableIndex, members: &[usize]) {
+        let NodeIndex(layer, node_index) = target;
+        let width = self.width();
+        for &member in members {
+            for edge_index in (0..mdd[target].number_listed_children()).rev() {
+                let edge = mdd[target].child_edge_at(edge_index);
+                if !mdd[edge].is_active() {
+                    continue;
+                }
+                let child = mdd[edge].to();
+                let NodeIndex(child_layer, child_index) = child;
+                let assignment = mdd.problem[variable].value(mdd[edge].assignment());
+                let parent_property = &self.top_down[layer][node_index * width + member];
+                let child_property = &self.bottom_up[child_layer][child_index * width + member];
+                let invalid = self.propagators[member].is_assignment_invalid(
+                    parent_property,
+                    child_property,
+                    layer,
+                    assignment,
+                );
+                if !invalid {
+                    continue;
+                }
+                mdd.deactivate_edge(edge);
+                if mdd[target].number_children() == 0 {
+                    remove_node(mdd, target);
+                }
+                if mdd[child].number_parents() == 0 {
+                    remove_node(mdd, child);
+                }
+            }
         }
     }
 
-    /// Joins, in both tables, the properties of the node at `from_index` into those of the node
-    /// at `into_index`, both in `layer`.
-    fn merge_nodes(&mut self, layer: usize, from_index: usize, into_index: usize) {
-        merge_layer_properties(&mut self.top_down, layer, from_index, into_index);
-        merge_layer_properties(&mut self.bottom_up, layer, from_index, into_index);
+    /// Joins, in both directions, the row of the node at `from` into the row of the node at
+    /// `into`, both in `layer`.
+    fn merge_nodes(&mut self, layer: usize, from: usize, into: usize) {
+        let width = self.width();
+        for table in [&mut self.top_down, &mut self.bottom_up] {
+            let properties = &mut table[layer];
+            let (from_row, into_row) = if from < into {
+                let (left, right) = properties.split_at_mut(into * width);
+                (&left[from * width..(from + 1) * width], &mut right[..width])
+            } else {
+                let (left, right) = properties.split_at_mut(from * width);
+                (&right[..width], &mut left[into * width..(into + 1) * width])
+            };
+            for (into_property, from_property) in into_row.iter_mut().zip(from_row) {
+                into_property.merge(from_property);
+            }
+        }
     }
 
-    /// Appends to `out` the coordinates that place the properties of the node at `(layer,
-    /// position)` in the state space of the constraint: the keys of the top-down property, then
-    /// of the bottom-up one.
-    fn push_order_keys(&self, layer: usize, position: usize, out: &mut Vec<f64>) {
-        self.top_down[layer][position].push_order_key(out);
-        self.bottom_up[layer][position].push_order_key(out);
+    /// Feeds the properties `collapse` compares, those of the windows of `layer`, of the node at
+    /// `position` into `state`.
+    fn hash_node<H: Hasher>(&self, layer: usize, position: usize, state: &mut H) {
+        let width = self.width();
+        let top_down = &self.top_down[layer][position * width..(position + 1) * width];
+        for &member in &self.top_down_window[layer] {
+            top_down[member].hash(state);
+        }
+        let bottom_up = &self.bottom_up[layer][position * width..(position + 1) * width];
+        for &member in &self.bottom_up_window[layer] {
+            bottom_up[member].hash(state);
+        }
+    }
+
+    /// True if the nodes at positions `a` and `b` of `layer` have equal properties in the
+    /// windows of the layer.
+    fn same_nodes(&self, layer: usize, a: usize, b: usize) -> bool {
+        let width = self.width();
+        fn rows<P>(table: &[Vec<P>], layer: usize, position: usize, width: usize) -> &[P] {
+            &table[layer][position * width..(position + 1) * width]
+        }
+        let (top_a, top_b) = (
+            rows(&self.top_down, layer, a, width),
+            rows(&self.top_down, layer, b, width),
+        );
+        if !self.top_down_window[layer]
+            .iter()
+            .all(|&member| top_a[member] == top_b[member])
+        {
+            return false;
+        }
+        let (bottom_a, bottom_b) = (
+            rows(&self.bottom_up, layer, a, width),
+            rows(&self.bottom_up, layer, b, width),
+        );
+        self.bottom_up_window[layer]
+            .iter()
+            .all(|&member| bottom_a[member] == bottom_b[member])
+    }
+
+    /// True if every top-down property of the node at `position` of `layer` is a single state.
+    fn single_state(&self, layer: usize, position: usize) -> bool {
+        let width = self.width();
+        self.top_down[layer][position * width..(position + 1) * width]
+            .iter()
+            .all(|property| property.is_single_state())
+    }
+
+    /// Writes into the scratch row (or the second scratch row, with `second`) the top-down
+    /// properties, for the members of the top-down window of `layer`, that the parent edge `edge`
+    /// (into `layer`) brings to its child.
+    fn through_edge(&mut self, mdd: &Mdd, edge: EdgeIndex, layer: usize, second: bool) {
+        let NodeIndex(source_layer, source_index) = mdd[edge].from();
+        let variable = mdd.order[source_layer];
+        let assignment = mdd.problem[variable].value(mdd[edge].assignment());
+        let width = self.width();
+        let Self {
+            propagators,
+            top_down,
+            scratch,
+            split_scratch,
+            top_down_window,
+            in_scope,
+            ..
+        } = self;
+        let buffer = if second { split_scratch } else { scratch };
+        let row = &top_down[source_layer][source_index * width..(source_index + 1) * width];
+        for &member in &top_down_window[layer] {
+            propagators[member].set_identity(&mut buffer[member]);
+            buffer[member].update(&row[member], assignment, in_scope[source_layer][member]);
+        }
+    }
+
+    /// Feeds into `state` the properties [`Group::through_edge`] wrote into the scratch row.
+    fn hash_scratch<H: Hasher>(&self, layer: usize, state: &mut H) {
+        for &member in &self.top_down_window[layer] {
+            self.scratch[member].hash(state);
+        }
+    }
+
+    /// True if the two scratch rows agree on the members of the top-down window of `layer`.
+    fn scratches_agree(&self, layer: usize) -> bool {
+        self.top_down_window[layer]
+            .iter()
+            .all(|&member| self.scratch[member] == self.split_scratch[member])
+    }
+
+    /// Appends to `out` the coordinates that place the properties of `member` at the node at
+    /// `position` of `layer` in its state space: the keys of the top-down property, then of the
+    /// bottom-up one.
+    fn push_order_keys(&self, layer: usize, position: usize, member: usize, out: &mut Vec<f64>) {
+        let index = position * self.width() + member;
+        self.top_down[layer][index].push_order_key(out);
+        self.bottom_up[layer][index].push_order_key(out);
+    }
+
+    /// Moves, in both directions of `layer`, the row of every node at `index` to `remap[index]`,
+    /// which keeps the order (`remap[index] <= index`), and drops the rows of the nodes that
+    /// `remap` leaves out. `kept` is the number of rows left.
+    fn compact_layer(&mut self, layer: usize, remap: &[Option<usize>], kept: usize) {
+        let width = self.width();
+        for table in [&mut self.top_down, &mut self.bottom_up] {
+            let properties = &mut table[layer];
+            for (index, target) in remap.iter().enumerate() {
+                if let Some(new_index) = *target
+                    && new_index != index
+                {
+                    for member in 0..width {
+                        properties.swap(new_index * width + member, index * width + member);
+                    }
+                }
+            }
+            properties.truncate(kept * width);
+        }
+    }
+
+    /// Releases the spare capacity of the two vectors of `layer`, with `release` (whose second
+    /// argument is the size of a row).
+    fn release_layer(&mut self, layer: usize, release: fn(&mut Vec<C::Property>, usize)) {
+        let width = self.width();
+        release(&mut self.top_down[layer], width);
+        release(&mut self.bottom_up[layer], width);
     }
 }
 
-/// Runs `$body` with `$tables` bound to the typed tables of the `$index`-th compiled constraint.
-/// With `mut`, the tables can be changed; without, they are only read. The arms must stay in sync
-/// with the `Compiled` enum and with the kinds of [`Compiled::new`].
-macro_rules! compiled {
-    (mut $constraints:expr, $index:expr, |$tables:ident| $body:expr) => {
-        match &mut $constraints[$index] {
-            crate::mdd::compiler::Compiled::AllDifferent($tables) => $body,
-            crate::mdd::compiler::Compiled::Among($tables) => $body,
-            crate::mdd::compiler::Compiled::AtLeast($tables) => $body,
-            crate::mdd::compiler::Compiled::Disjunctive($tables) => $body,
-            crate::mdd::compiler::Compiled::Gcc($tables) => $body,
-            crate::mdd::compiler::Compiled::NotEquals($tables) => $body,
-            crate::mdd::compiler::Compiled::Regular($tables) => $body,
-            crate::mdd::compiler::Compiled::Sum($tables) => $body,
-            crate::mdd::compiler::Compiled::Table($tables) => $body,
+/// The groups of a diagram: one variant per kind of constraint. The list of kinds must stay in
+/// sync with the arms of the `group!` macro and with [`Compiler::new`].
+#[derive(Clone)]
+enum Kind {
+    /// [`AllDifferent`](crate::constraints::AllDifferent) constraints and their bitsets.
+    AllDifferent(Group<AllDifferent>),
+    /// [`Among`](crate::constraints::Among) constraints and their counts.
+    Among(Group<Among>),
+    /// [`AtLeast`](crate::constraints::AtLeast) constraints and their counts.
+    AtLeast(Group<AtLeast>),
+    /// [`Disjunctive`](crate::constraints::Disjunctive) constraints and their scheduling states.
+    Disjunctive(Group<Disjunctive>),
+    /// [`Gcc`](crate::constraints::Gcc) constraints and their per-value counts.
+    Gcc(Group<Gcc>),
+    /// [`NotEquals`](crate::constraints::NotEquals) constraints and their value sets.
+    NotEquals(Group<NotEquals>),
+    /// [`Regular`](crate::constraints::Regular) constraints and their automaton states.
+    Regular(Group<Regular>),
+    /// [`Sum`](crate::constraints::Sum) constraints and their bounds.
+    Sum(Group<Sum>),
+    /// [`Table`](crate::constraints::Table) constraints and their table positions.
+    Table(Group<Table>),
+}
+
+/// Runs `$body` with `$group` bound to the typed group of `$kind`, a [`Kind`]. With `mut`, the
+/// group can be changed; without, it is only read. The arms must stay in sync with [`Kind`].
+macro_rules! group {
+    (mut $kind:expr, |$group:ident| $body:expr) => {
+        match $kind {
+            crate::mdd::compiler::Kind::AllDifferent($group) => $body,
+            crate::mdd::compiler::Kind::Among($group) => $body,
+            crate::mdd::compiler::Kind::AtLeast($group) => $body,
+            crate::mdd::compiler::Kind::Disjunctive($group) => $body,
+            crate::mdd::compiler::Kind::Gcc($group) => $body,
+            crate::mdd::compiler::Kind::NotEquals($group) => $body,
+            crate::mdd::compiler::Kind::Regular($group) => $body,
+            crate::mdd::compiler::Kind::Sum($group) => $body,
+            crate::mdd::compiler::Kind::Table($group) => $body,
         }
     };
-    ($constraints:expr, $index:expr, |$tables:ident| $body:expr) => {
-        match &$constraints[$index] {
-            crate::mdd::compiler::Compiled::AllDifferent($tables) => $body,
-            crate::mdd::compiler::Compiled::Among($tables) => $body,
-            crate::mdd::compiler::Compiled::AtLeast($tables) => $body,
-            crate::mdd::compiler::Compiled::Disjunctive($tables) => $body,
-            crate::mdd::compiler::Compiled::Gcc($tables) => $body,
-            crate::mdd::compiler::Compiled::NotEquals($tables) => $body,
-            crate::mdd::compiler::Compiled::Regular($tables) => $body,
-            crate::mdd::compiler::Compiled::Sum($tables) => $body,
-            crate::mdd::compiler::Compiled::Table($tables) => $body,
+    ($kind:expr, |$group:ident| $body:expr) => {
+        match $kind {
+            crate::mdd::compiler::Kind::AllDifferent($group) => $body,
+            crate::mdd::compiler::Kind::Among($group) => $body,
+            crate::mdd::compiler::Kind::AtLeast($group) => $body,
+            crate::mdd::compiler::Kind::Disjunctive($group) => $body,
+            crate::mdd::compiler::Kind::Gcc($group) => $body,
+            crate::mdd::compiler::Kind::NotEquals($group) => $body,
+            crate::mdd::compiler::Kind::Regular($group) => $body,
+            crate::mdd::compiler::Kind::Sum($group) => $body,
+            crate::mdd::compiler::Kind::Table($group) => $body,
         }
     };
 }
+
+/// Builds the groups of `constraints` (copies of a problem's constraints, whose variable order has
+/// been set): one per kind, in the order the kinds first appear, each with its members in the
+/// order of `constraints`. Returns them with, for each constraint, its group and its position in
+/// the group. `windows` are the compiler-wide top-down windows, bottom-up windows, top-down
+/// filters and bottom-up filters, and `spans` the first and last layer of each constraint's scope.
+///
+/// # Panics
+///
+/// If a constraint's kind is none of the kinds the compiler knows, which cannot happen for the
+/// constraints of a [`Problem`].
+fn build_groups(
+    constraints: Vec<Box<dyn Constraint>>,
+    windows: [&[Vec<ConstraintIndex>]; 4],
+    spans: &[Option<(usize, usize)>],
+    number_layers: usize,
+) -> (Vec<Kind>, Vec<(usize, usize)>) {
+    // The kind of each constraint, as the position of its variant in `Kind`.
+    let kind_of = |constraint: &dyn Constraint| -> usize {
+        let any = constraint.as_any();
+        if any.is::<AllDifferent>() {
+            0
+        } else if any.is::<Among>() {
+            1
+        } else if any.is::<AtLeast>() {
+            2
+        } else if any.is::<Disjunctive>() {
+            3
+        } else if any.is::<Gcc>() {
+            4
+        } else if any.is::<NotEquals>() {
+            5
+        } else if any.is::<Regular>() {
+            6
+        } else if any.is::<Sum>() {
+            7
+        } else if any.is::<Table>() {
+            8
+        } else {
+            panic!(
+                "cannot compile a `{}` into an MDD: unknown kind of constraint",
+                constraint.name()
+            )
+        }
+    };
+    let kinds: Vec<usize> = constraints.iter().map(|c| kind_of(c.as_ref())).collect();
+    // Groups in order of first appearance; each constraint's (group, member).
+    let mut group_of_kind = [usize::MAX; 9];
+    let mut sizes: Vec<usize> = vec![];
+    let mut kind_of_group: Vec<usize> = vec![];
+    let mut locate = Vec::with_capacity(constraints.len());
+    for &kind in &kinds {
+        if group_of_kind[kind] == usize::MAX {
+            group_of_kind[kind] = sizes.len();
+            sizes.push(0);
+            kind_of_group.push(kind);
+        }
+        let group = group_of_kind[kind];
+        locate.push((group, sizes[group]));
+        sizes[group] += 1;
+    }
+    // Each group's share of the compiler-wide lists, as member positions.
+    let share = |list: &[Vec<ConstraintIndex>], group: usize| -> Vec<Vec<usize>> {
+        list.iter()
+            .map(|layer| {
+                layer
+                    .iter()
+                    .filter(|c| locate[c.0].0 == group)
+                    .map(|c| locate[c.0].1)
+                    .collect()
+            })
+            .collect()
+    };
+    let mut members: Vec<Vec<Box<dyn Constraint>>> = (0..sizes.len()).map(|_| vec![]).collect();
+    let mut first_layers: Vec<Vec<Option<usize>>> = vec![vec![]; sizes.len()];
+    let mut last_layers: Vec<Vec<Option<usize>>> = vec![vec![]; sizes.len()];
+    for (index, constraint) in constraints.into_iter().enumerate() {
+        let group = locate[index].0;
+        members[group].push(constraint);
+        first_layers[group].push(spans[index].map(|(first, _)| first));
+        last_layers[group].push(spans[index].map(|(_, last)| last));
+    }
+    let mut groups = Vec::with_capacity(sizes.len());
+    for (group, constraints) in members.into_iter().enumerate() {
+        let lists = windows.map(|list| share(list, group));
+        let first = std::mem::take(&mut first_layers[group]);
+        let last = std::mem::take(&mut last_layers[group]);
+        // Downcasts once, here: from now on every member's kind is static.
+        macro_rules! typed {
+            ($variant:ident, $type:ty) => {
+                Kind::$variant(Group::new(
+                    constraints
+                        .iter()
+                        .map(|c| {
+                            c.as_any()
+                                .downcast_ref::<$type>()
+                                .expect("the group holds a single kind")
+                                .clone()
+                        })
+                        .collect(),
+                    lists,
+                    first,
+                    last,
+                    number_layers,
+                ))
+            };
+        }
+        groups.push(match kind_of_group[group] {
+            0 => typed!(AllDifferent, AllDifferent),
+            1 => typed!(Among, Among),
+            2 => typed!(AtLeast, AtLeast),
+            3 => typed!(Disjunctive, Disjunctive),
+            4 => typed!(Gcc, Gcc),
+            5 => typed!(NotEquals, NotEquals),
+            6 => typed!(Regular, Regular),
+            7 => typed!(Sum, Sum),
+            _ => typed!(Table, Table),
+        });
+    }
+    (groups, locate)
+}
+
+/// For each layer, a list of constraints (the constraints of a window, or the filters of a layer).
+type Windows = Vec<Vec<ConstraintIndex>>;
 
 /// `clean` compacts once the stale nodes or edges exceed 1/2 of the active ones. A pressure
 /// threshold, as the decision-diagram packages use (CUDD collects only past a dead fraction of
@@ -509,15 +921,8 @@ impl Hash for MergeKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // Out-of-window properties are the same seed on every node: hashing them would add the
         // same words to every key, and equality skips them too, so both agree.
-        for &constraint_index in &self.compiler.top_down_window[self.layer] {
-            compiled!(self.compiler.constraints, constraint_index, |tables| {
-                tables.top_down[self.layer][self.index].hash(state);
-            });
-        }
-        for &constraint_index in &self.compiler.bottom_up_window[self.layer] {
-            compiled!(self.compiler.constraints, constraint_index, |tables| {
-                tables.bottom_up[self.layer][self.index].hash(state);
-            });
+        for kind in &self.compiler.groups {
+            group!(kind, |group| group.hash_node(self.layer, self.index, state));
         }
     }
 }
@@ -525,85 +930,17 @@ impl Hash for MergeKey<'_> {
 impl PartialEq for MergeKey<'_> {
     fn eq(&self, other: &Self) -> bool {
         debug_assert_eq!(self.layer, other.layer);
-        for &constraint_index in &self.compiler.top_down_window[self.layer] {
-            let equal = compiled!(self.compiler.constraints, constraint_index, |tables| {
-                tables.top_down[self.layer][self.index] == tables.top_down[other.layer][other.index]
-            });
-            if !equal {
-                return false;
-            }
-        }
-        for &constraint_index in &self.compiler.bottom_up_window[self.layer] {
-            let equal = compiled!(self.compiler.constraints, constraint_index, |tables| {
-                tables.bottom_up[self.layer][self.index]
-                    == tables.bottom_up[other.layer][other.index]
-            });
-            if !equal {
-                return false;
-            }
-        }
-        true
+        self.compiler.groups.iter().all(|kind| {
+            group!(kind, |group| group.same_nodes(
+                self.layer,
+                self.index,
+                other.index
+            ))
+        })
     }
 }
 
 impl Eq for MergeKey<'_> {}
-
-/// Joins, in the layer `layer` of `properties`, the properties of the node at `from_index` into
-/// those of the node at `into_index`.
-fn merge_layer_properties<P: Property>(
-    properties: &mut [Vec<P>],
-    layer: usize,
-    from_index: usize,
-    into_index: usize,
-) {
-    let hi = from_index.max(into_index);
-    let lo = from_index.min(into_index);
-    let (left, right) = properties[layer].split_at_mut(hi);
-    let (from_property, into_property) = if from_index < into_index {
-        (&left[lo], &mut right[0])
-    } else {
-        (&right[0], &mut left[lo])
-    };
-    into_property.merge(from_property);
-}
-
-/// Deactivates every child edge of `target` that `propagator` rules out, given `target`'s top-down
-/// property and the child's bottom-up property (both assumed up to date). Deactivating an edge can
-/// leave a node without active parents or children, in which case that node is removed too
-/// (cascading through `remove_node`). The deactivated edges stay listed until `Mdd::clean`.
-fn filter_invalid_edges<C: Propagator>(
-    mdd: &mut Mdd,
-    propagator: &C,
-    top_down: &[Vec<C::Property>],
-    bottom_up: &[Vec<C::Property>],
-    target: NodeIndex,
-    variable: VariableIndex,
-) {
-    let NodeIndex(layer, node_index) = target;
-    for edge_index in (0..mdd[target].number_listed_children()).rev() {
-        let edge = mdd[target].child_edge_at(edge_index);
-        if !mdd[edge].is_active() {
-            continue;
-        }
-        let child = mdd[edge].to();
-        let NodeIndex(child_layer, child_index) = child;
-        let assignment = mdd.problem[variable].value(mdd[edge].assignment());
-        let parent_property = &top_down[layer][node_index];
-        let child_property = &bottom_up[child_layer][child_index];
-        let invalid =
-            propagator.is_assignment_invalid(parent_property, child_property, layer, assignment);
-        if !invalid {
-            continue;
-        }
-        mdd.deactivate_edge(edge);
-        if mdd[target].number_children() == 0 {
-            remove_node(mdd, target);
-        }
-        if mdd[child].number_parents() == 0 {
-            remove_node(mdd, child);
-        }
-    }
-}
 
 /// Deactivates `node` and all its listed edges, then removes in turn every neighbour left without
 /// an active parent or child, since such a node is on no root-to-sink path. Does nothing if the
@@ -741,7 +1078,7 @@ impl Compiler {
         }
         // The windows of the constraints: which layers each constraint's properties can differ
         // from the seed on, computed from the scope layers the order just gave them.
-        let (top_down_window, bottom_up_window) =
+        let (top_down_window, bottom_up_window, spans) =
             Self::windows(&constraints, &var_order, number_layers);
         // The constraints that can filter each layer, in the order of the windows.
         let filters = |windows: &[Vec<ConstraintIndex>]| -> Vec<Vec<ConstraintIndex>> {
@@ -761,19 +1098,26 @@ impl Compiler {
         };
         let top_down_filters = filters(&top_down_window);
         let bottom_up_filters = filters(&bottom_up_window);
-        // Pair each constraint with its typed property tables: the constraint kind is known from
-        // here on, and the compiler never downcasts again.
-        let constraints = constraints
-            .into_iter()
-            .map(|constraint| Compiled::new(constraint, number_layers))
-            .collect::<Vec<Compiled>>();
+        // Group the constraints by kind, with their property tables: the kind is known from here
+        // on, and the compiler never downcasts again.
+        let (groups, locate) = build_groups(
+            constraints,
+            [
+                &top_down_window,
+                &bottom_up_window,
+                &top_down_filters,
+                &bottom_up_filters,
+            ],
+            &spans,
+            number_layers,
+        );
         let mut compiler = Self {
             mdd: Mdd::with_layers(problem, number_layers),
-            constraints,
+            groups,
+            locate,
+            #[cfg(test)]
             top_down_window,
             bottom_up_window,
-            top_down_filters,
-            bottom_up_filters,
             merge_heuristic,
             select_heuristic,
         };
@@ -821,7 +1165,7 @@ impl Compiler {
         constraints: &[Box<dyn Constraint>],
         var_order: &[VariableIndex],
         number_layers: usize,
-    ) -> (Vec<Vec<ConstraintIndex>>, Vec<Vec<ConstraintIndex>>) {
+    ) -> (Windows, Windows, Vec<Option<(usize, usize)>>) {
         let layer_of: FxHashMap<VariableIndex, usize> = var_order
             .iter()
             .enumerate()
@@ -829,6 +1173,7 @@ impl Compiler {
             .collect();
         let mut top_down_window = vec![Vec::new(); number_layers + 1];
         let mut bottom_up_window = vec![Vec::new(); number_layers + 1];
+        let mut spans = Vec::with_capacity(constraints.len());
         for (position, constraint) in constraints.iter().enumerate() {
             let position = ConstraintIndex(position);
             let scope_layers: Vec<usize> = constraint
@@ -839,6 +1184,7 @@ impl Compiler {
                 scope_layers.iter().min().copied(),
                 scope_layers.iter().max().copied(),
             ) else {
+                spans.push(None);
                 // A constraint without scope is folded on every layer, as before.
                 for layer in 1..=number_layers {
                     top_down_window[layer].push(position);
@@ -846,6 +1192,7 @@ impl Compiler {
                 }
                 continue;
             };
+            spans.push(Some((first, last)));
             // Top-down: every layer after the constraint's first one, the sink included, whose
             // top-down property describes the whole path to it and is still folded.
             for window in &mut top_down_window[first + 1..=number_layers] {
@@ -855,7 +1202,7 @@ impl Compiler {
                 window.push(position);
             }
         }
-        (top_down_window, bottom_up_window)
+        (top_down_window, bottom_up_window, spans)
     }
 
     /// The diagram as it is now. It is a relaxation of the constraints' solutions, tighter after
@@ -876,9 +1223,8 @@ impl Compiler {
     /// found to have no solution.
     fn unsat(&mut self) {
         self.mdd.clear();
-        for constraint_index in 0..self.constraints.len() {
-            compiled!(mut self.constraints, constraint_index, |tables| tables
-                .clear());
+        for kind in &mut self.groups {
+            group!(mut kind, |group| group.clear());
         }
     }
 
@@ -892,25 +1238,9 @@ impl Compiler {
         self.mdd.nodes[layer].push(node);
         self.mdd.active_nodes += 1;
 
-        let is_root = layer == 0;
-        let is_sink = layer == self.mdd.number_layers() - 1;
-        for constraint_index in 0..self.constraints.len() {
-            // Inside a window, a fresh node starts at the identity, which no path reaches, so
-            // its first fold always counts as a change and its edges and children are
-            // propagated. Outside, it starts at the seed, which the skipped folds would compute.
-            let in_top_down_window = self.top_down_window[layer]
-                .binary_search(&ConstraintIndex(constraint_index))
-                .is_ok();
-            let in_bottom_up_window = self.bottom_up_window[layer]
-                .binary_search(&ConstraintIndex(constraint_index))
-                .is_ok();
-            compiled!(mut self.constraints, constraint_index, |tables| tables.push_node(
-                layer,
-                is_root,
-                is_sink,
-                in_top_down_window,
-                in_bottom_up_window,
-            ));
+        let sink_layer = self.mdd.number_layers() - 1;
+        for kind in &mut self.groups {
+            group!(mut kind, |group| group.push_node(layer, sink_layer));
         }
         index
     }
@@ -928,7 +1258,7 @@ impl Compiler {
 
     /// Number of constraints compiled in this diagram.
     pub fn number_constraints(&self) -> usize {
-        self.constraints.len()
+        self.locate.len()
     }
 
     // --- split and refine strategy ---- //
@@ -1162,12 +1492,10 @@ impl Compiler {
             }
             // Nothing is decided after the sink, so the states of its paths do not matter.
             let is_sink = layer == self.mdd.nodes.len() - 1;
-            let mut single_state = true;
-            for constraint_index in 0..self.constraints.len() {
-                compiled!(self.constraints, constraint_index, |tables| {
-                    single_state &= tables.top_down[layer][index].is_single_state();
-                });
-            }
+            let single_state = self
+                .groups
+                .iter()
+                .all(|kind| group!(kind, |group| group.single_state(layer, index)));
             let relaxed = layer != 0
                 && (self.mdd[node]
                     .iter_parents()
@@ -1197,21 +1525,14 @@ impl Compiler {
             if !self.mdd[edge].is_active() {
                 continue;
             }
-            let NodeIndex(source_layer, source_index) = self.mdd[edge].from();
-            let variable = self.mdd.order[source_layer];
-            let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
             let mut differs = false;
-            for &constraint_index in &self.top_down_window[node.0] {
-                compiled!(mut self.constraints, constraint_index, |tables| {
-                    let in_scope = tables.propagator.is_layer_in_scope(source_layer);
-                    let parent_property = &tables.top_down[source_layer][source_index];
+            for kind in &mut self.groups {
+                group!(mut kind, |group| {
                     if !seeded {
-                        tables.propagator.set_identity(&mut tables.split_scratch);
-                        tables.split_scratch.update(parent_property, assignment, in_scope);
+                        group.through_edge(&self.mdd, edge, node.0, true);
                     } else {
-                        tables.propagator.set_identity(&mut tables.scratch);
-                        tables.scratch.update(parent_property, assignment, in_scope);
-                        differs |= tables.scratch != tables.split_scratch;
+                        group.through_edge(&self.mdd, edge, node.0, false);
+                        differs |= !group.scratches_agree(node.0);
                     }
                 });
             }
@@ -1304,20 +1625,11 @@ impl Compiler {
     /// property that the parent edge `edge` (into `layer`) brings to its child, and returns a hash
     /// of them all. Two edges that bring equal properties have equal hashes.
     fn through_edge_hash(&mut self, edge: EdgeIndex, layer: usize) -> u64 {
-        let NodeIndex(source_layer, source_index) = self.mdd[edge].from();
-        let variable = self.mdd.order[source_layer];
-        let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
         let mut hasher = DefaultHasher::new();
-        for &constraint_index in &self.top_down_window[layer] {
-            compiled!(mut self.constraints, constraint_index, |tables| {
-                let in_scope = tables.propagator.is_layer_in_scope(source_layer);
-                tables.propagator.set_identity(&mut tables.scratch);
-                tables.scratch.update(
-                    &tables.top_down[source_layer][source_index],
-                    assignment,
-                    in_scope,
-                );
-                tables.scratch.hash(&mut hasher);
+        for kind in &mut self.groups {
+            group!(mut kind, |group| {
+                group.through_edge(&self.mdd, edge, layer, false);
+                group.hash_scratch(layer, &mut hasher);
             });
         }
         hasher.finish()
@@ -1326,33 +1638,13 @@ impl Compiler {
     /// True if the parent edges `a` and `b` (into `layer`) bring equal properties for every
     /// constraint of the top-down window of `layer`, as `collapse` compares them.
     fn same_through_edge(&mut self, a: EdgeIndex, b: EdgeIndex, layer: usize) -> bool {
-        let through = |mdd: &Mdd, edge: EdgeIndex| {
-            let NodeIndex(source_layer, source_index) = mdd[edge].from();
-            let variable = mdd.order[source_layer];
-            let assignment = mdd.problem[variable].value(mdd[edge].assignment());
-            (source_layer, source_index, assignment)
-        };
-        let (a_layer, a_index, a_value) = through(&self.mdd, a);
-        let (b_layer, b_index, b_value) = through(&self.mdd, b);
-        for &constraint_index in &self.top_down_window[layer] {
-            let equal = compiled!(mut self.constraints, constraint_index, |tables| {
-                tables.propagator.set_identity(&mut tables.split_scratch);
-                let in_scope = tables.propagator.is_layer_in_scope(a_layer);
-                tables
-                    .split_scratch
-                    .update(&tables.top_down[a_layer][a_index], a_value, in_scope);
-                tables.propagator.set_identity(&mut tables.scratch);
-                let in_scope = tables.propagator.is_layer_in_scope(b_layer);
-                tables
-                    .scratch
-                    .update(&tables.top_down[b_layer][b_index], b_value, in_scope);
-                tables.scratch == tables.split_scratch
-            });
-            if !equal {
-                return false;
-            }
-        }
-        true
+        self.groups.iter_mut().all(|kind| {
+            group!(mut kind, |group| {
+                group.through_edge(&self.mdd, a, layer, true);
+                group.through_edge(&self.mdd, b, layer, false);
+                group.scratches_agree(layer)
+            })
+        })
     }
 
     /// Recomputes every node's top-down and bottom-up constraint properties, then removes any
@@ -1389,13 +1681,9 @@ impl Compiler {
                 let mut changed = false;
                 // The constraints out of the top-down window of this layer are folded to their
                 // seed there, which `push_node` already put in the table: skip them.
-                for &constraint_index in &self.top_down_window[layer] {
-                    compiled!(mut self.constraints, constraint_index, |tables| {
-                        tables.fold_parents_into(&self.mdd, target, parent_variable);
-                        if tables.scratch != tables.top_down[layer][index] {
-                            changed = true;
-                        }
-                        std::mem::swap(&mut tables.top_down[layer][index], &mut tables.scratch);
+                for kind in &mut self.groups {
+                    changed |= group!(mut kind, |group| {
+                        group.fold_parents_in_window(&self.mdd, target, parent_variable)
                     });
                 }
                 if !changed {
@@ -1410,16 +1698,14 @@ impl Compiler {
                         .map(|edge| self.mdd[edge].to())
                         .collect();
                     let variable = self.mdd.order[layer];
-                    for &constraint_index in &self.top_down_filters[layer] {
-                        compiled!(self.constraints, constraint_index, |tables| {
-                            filter_invalid_edges(
+                    for kind in &self.groups {
+                        group!(kind, |group| {
+                            group.filter(
                                 &mut self.mdd,
-                                &tables.propagator,
-                                &tables.top_down,
-                                &tables.bottom_up,
                                 target,
                                 variable,
-                            );
+                                &group.top_down_filters[layer],
+                            )
                         });
                     }
                     for child in children_before {
@@ -1458,13 +1744,9 @@ impl Compiler {
                 let mut changed = false;
                 // The constraints out of the bottom-up window of this layer are folded to their
                 // seed there, which `push_node` already put in the table: skip them.
-                for &constraint_index in &self.bottom_up_window[layer] {
-                    compiled!(mut self.constraints, constraint_index, |tables| {
-                        tables.fold_children_into(&self.mdd, target, variable);
-                        if tables.scratch != tables.bottom_up[layer][index] {
-                            changed = true;
-                        }
-                        std::mem::swap(&mut tables.bottom_up[layer][index], &mut tables.scratch);
+                for kind in &mut self.groups {
+                    changed |= group!(mut kind, |group| {
+                        group.fold_children_in_window(&self.mdd, target, variable)
                     });
                 }
                 let parents_before: Vec<NodeIndex> = if layer > 0 {
@@ -1476,16 +1758,14 @@ impl Compiler {
                 } else {
                     Vec::new()
                 };
-                for &constraint_index in &self.bottom_up_filters[layer] {
-                    compiled!(self.constraints, constraint_index, |tables| {
-                        filter_invalid_edges(
+                for kind in &self.groups {
+                    group!(kind, |group| {
+                        group.filter(
                             &mut self.mdd,
-                            &tables.propagator,
-                            &tables.top_down,
-                            &tables.bottom_up,
                             target,
                             variable,
-                        );
+                            &group.bottom_up_filters[layer],
+                        )
                     });
                 }
                 let target_removed = !self.mdd[target].is_active();
@@ -1525,10 +1805,9 @@ impl Compiler {
                     continue;
                 }
                 let target = NodeIndex(layer, i);
-                for &constraint_index in &self.top_down_window[layer] {
-                    compiled!(mut self.constraints, constraint_index, |tables| {
-                        tables.fold_parents_into(&self.mdd, target, variable);
-                        std::mem::swap(&mut tables.top_down[layer][i], &mut tables.scratch);
+                for kind in &mut self.groups {
+                    group!(mut kind, |group| {
+                        group.fold_parents_in_window(&self.mdd, target, variable)
                     });
                 }
             }
@@ -1547,22 +1826,15 @@ impl Compiler {
                 if !self.mdd[target].is_active() {
                     continue;
                 }
-                for &constraint_index in &self.bottom_up_window[layer] {
-                    compiled!(mut self.constraints, constraint_index, |tables| {
-                        tables.fold_children_into(&self.mdd, target, variable);
-                        std::mem::swap(
-                            &mut tables.bottom_up[layer][node_index],
-                            &mut tables.scratch,
-                        );
-                        if tables.propagator.is_layer_in_scope(layer) {
-                            filter_invalid_edges(
-                                &mut self.mdd,
-                                &tables.propagator,
-                                &tables.top_down,
-                                &tables.bottom_up,
-                                target,
-                                variable,
-                            );
+                // Constraint by constraint, in their order: the filtering of one constraint
+                // removes children that the folds of the next ones then no longer see.
+                for position in 0..self.bottom_up_window[layer].len() {
+                    let (group_index, member) =
+                        self.locate[self.bottom_up_window[layer][position].0];
+                    group!(mut &mut self.groups[group_index], |group| {
+                        group.fold_children(&self.mdd, target, variable, &[member]);
+                        if group.in_scope[layer][member] {
+                            group.filter(&mut self.mdd, target, variable, &[member]);
                         }
                     });
                 }
@@ -1691,10 +1963,8 @@ impl Compiler {
                     }
                 }
             }
-            for constraint_index in 0..self.constraints.len() {
-                compiled!(mut self.constraints, constraint_index, |tables| {
-                    tables.merge_nodes(from.0, from.1, into.1);
-                });
+            for kind in &mut self.groups {
+                group!(mut kind, |group| group.merge_nodes(from.0, from.1, into.1));
             }
             self.mdd.deactivate_node(from);
             absorbed.insert(from, into);
@@ -1747,12 +2017,12 @@ impl Compiler {
     /// drops its inactive nodes and the inactive edges that enter or leave it, renumbers the
     /// survivors keeping their order, and releases the spare capacity of the vectors involved.
     ///
-    /// `refine` calls it on the layer it just split and merged. A split pushes one copy of the
-    /// node per parent edge, up to the width times the domain size, into the layer and into the
-    /// layer's vector of every property table; the merges bring the layer back to the width, but
-    /// truncating a vector keeps its capacity. Without this, every per-constraint, per-layer
-    /// vector would keep the capacity of the largest split it ever saw, a multiple of the live
-    /// width. See "Cleaning" in the module documentation.
+    /// `refine` calls it on the layer it just split and merged. A split pushes one new node per
+    /// class of parent edges, up to the width times the domain size, into the layer, and one row
+    /// per new node into the layer's vectors of every group; the merges bring the layer back to
+    /// the width, but truncating a vector keeps its capacity. Without this, every vector would
+    /// keep the capacity of the largest split its layer ever saw, a multiple of the live width.
+    /// See "Cleaning" in the module documentation.
     ///
     /// Only the two edge layers incident to `layer` are touched, so the nodes that list their
     /// edges are those of `layer` and of the layers just above and below it; the renumbering is
@@ -1775,21 +2045,16 @@ impl Compiler {
             for (index, target) in node_remap.iter().enumerate() {
                 if target.is_some() {
                     self.mdd.nodes[layer].swap(next, index);
-                    for constraint_index in 0..self.constraints.len() {
-                        compiled!(mut self.constraints, constraint_index, |tables| {
-                            tables.top_down[layer].swap(next, index);
-                            tables.bottom_up[layer].swap(next, index);
-                        });
-                    }
                     next += 1;
                 }
             }
             self.mdd.nodes[layer].truncate(kept);
-            for constraint_index in 0..self.constraints.len() {
-                compiled!(mut self.constraints, constraint_index, |tables| {
-                    tables.top_down[layer].truncate(kept);
-                    tables.bottom_up[layer].truncate(kept);
-                });
+            for kind in &mut self.groups {
+                group!(mut kind, |group| group.compact_layer(
+                    layer,
+                    &node_remap,
+                    kept
+                ));
             }
             self.mdd.stale_nodes -= removed_nodes;
         }
@@ -1843,25 +2108,23 @@ impl Compiler {
             }
         }
         // Release what the split reserved: once a vector holds less than a quarter of its
-        // capacity, move it to a fresh allocation of twice its length (so a layer split again
-        // soon does not reallocate at once). Not `shrink_to`: the allocator shrinks in place and
+        // capacity, move it to a fresh allocation of its length (the next split of the layer
+        // grows it again in a few doublings). Not `shrink_to`: the allocator shrinks in place and
         // leaves the tail as a hole smaller than what the next split asks for, and the memory
         // keeps growing anyway (1.4 GB instead of 250 MB on gcol100 at width 10).
-        fn release<T>(vector: &mut Vec<T>) {
-            if vector.capacity() > 4 * vector.len().max(4) {
-                let mut fresh = Vec::with_capacity(2 * vector.len());
+        // `unit` is the smallest amount worth keeping: one element, or one row of properties.
+        fn release<T>(vector: &mut Vec<T>, unit: usize) {
+            if vector.capacity() > 4 * vector.len().max(4 * unit) {
+                let mut fresh = Vec::with_capacity(vector.len());
                 fresh.append(vector);
                 *vector = fresh;
             }
         }
-        release(&mut self.mdd.nodes[layer]);
-        release(&mut self.mdd.edges[layer - 1]);
-        release(&mut self.mdd.edges[layer]);
-        for constraint_index in 0..self.constraints.len() {
-            compiled!(mut self.constraints, constraint_index, |tables| {
-                release(&mut tables.top_down[layer]);
-                release(&mut tables.bottom_up[layer]);
-            });
+        release(&mut self.mdd.nodes[layer], 1);
+        release(&mut self.mdd.edges[layer - 1], 1);
+        release(&mut self.mdd.edges[layer], 1);
+        for kind in &mut self.groups {
+            group!(mut kind, |group| group.release_layer(layer, release));
         }
     }
 
@@ -1919,21 +2182,12 @@ impl Compiler {
             for (index, target) in remap.iter().enumerate() {
                 if target.is_some() {
                     self.mdd.nodes[layer].swap(kept, index);
-                    for constraint_index in 0..self.constraints.len() {
-                        compiled!(mut self.constraints, constraint_index, |tables| {
-                            tables.top_down[layer].swap(kept, index);
-                            tables.bottom_up[layer].swap(kept, index);
-                        });
-                    }
                     kept += 1;
                 }
             }
             self.mdd.nodes[layer].truncate(kept);
-            for constraint_index in 0..self.constraints.len() {
-                compiled!(mut self.constraints, constraint_index, |tables| {
-                    tables.top_down[layer].truncate(kept);
-                    tables.bottom_up[layer].truncate(kept);
-                });
+            for kind in &mut self.groups {
+                group!(mut kind, |group| group.compact_layer(layer, remap, kept));
             }
         }
         let mut edge_remap: Vec<Vec<Option<usize>>> = self
@@ -2004,26 +2258,11 @@ impl Compiler {
     /// of each compiled constraint: the keys of its top-down properties, then of its bottom-up
     /// ones, constraint by constraint. Used by `MergeHeuristic::StateSimilarity`.
     pub(crate) fn push_order_keys(&self, node: NodeIndex, out: &mut Vec<f64>) {
-        for constraint_index in 0..self.constraints.len() {
-            compiled!(self.constraints, constraint_index, |tables| tables
-                .push_order_keys(node.0, node.1, out));
+        // In the order of the constraints, which is the order the merge heuristic sorts on.
+        for &(group_index, member) in &self.locate {
+            group!(&self.groups[group_index], |group| group
+                .push_order_keys(node.0, node.1, member, out));
         }
-    }
-}
-
-/// Indexes the compiled constraints by their position in the problem, so the folds and merges can
-/// address a constraint by its [`ConstraintIndex`] as the diagram addresses its nodes and edges.
-impl std::ops::Index<ConstraintIndex> for Vec<Compiled> {
-    type Output = Compiled;
-
-    fn index(&self, index: ConstraintIndex) -> &Compiled {
-        &self[index.0]
-    }
-}
-
-impl std::ops::IndexMut<ConstraintIndex> for Vec<Compiled> {
-    fn index_mut(&mut self, index: ConstraintIndex) -> &mut Compiled {
-        &mut self[index.0]
     }
 }
 
@@ -2723,9 +2962,9 @@ pub mod test_mdd {
         assert!(mdd.nodes.is_empty());
         assert!(mdd.edges.is_empty());
         assert!(mdd.order.is_empty());
-        for constraint_index in 0..compiler.number_constraints() {
-            compiled!(compiler.constraints, constraint_index, |tables| {
-                assert!(tables.top_down.is_empty() && tables.bottom_up.is_empty());
+        for kind in &compiler.groups {
+            group!(kind, |group| {
+                assert!(group.top_down.is_empty() && group.bottom_up.is_empty());
             });
         }
         assert_eq!(mdd.number_layers(), 0);
@@ -2851,11 +3090,11 @@ pub mod test_mdd {
     /// describes less would filter out solutions. With `same`, they must be equal, as when
     /// nothing is left coarse. The stored properties are put back afterwards.
     fn assert_properties_cover_the_paths(compiler: &mut Compiler, same: bool, context: &str) {
-        let number_constraints = compiler.number_constraints();
         let mdd = &compiler.mdd;
-        for constraint_index in 0..number_constraints {
-            compiled!(mut compiler.constraints, constraint_index, |tables| {
-                let mut stored = tables.clone();
+        for kind in &mut compiler.groups {
+            group!(mut kind, |group| {
+                let mut stored = group.clone();
+                let all: Vec<usize> = (0..group.width()).collect();
                 // Recompute the top-down properties of every active node but the root.
                 for layer in 1..mdd.nodes.len() {
                     let variable = mdd.order[layer - 1];
@@ -2863,9 +3102,7 @@ pub mod test_mdd {
                         if !mdd.nodes[layer][index].is_active() {
                             continue;
                         }
-                        let target = NodeIndex(layer, index);
-                        tables.fold_parents_into(mdd, target, variable);
-                        std::mem::swap(&mut tables.top_down[layer][index], &mut tables.scratch);
+                        group.fold_parents(mdd, NodeIndex(layer, index), variable, &all);
                     }
                 }
                 // Recompute the bottom-up properties, from the sink upwards.
@@ -2875,18 +3112,17 @@ pub mod test_mdd {
                         if !mdd.nodes[layer][index].is_active() {
                             continue;
                         }
-                        let node = NodeIndex(layer, index);
-                        tables.fold_children_into(mdd, node, variable);
-                        std::mem::swap(&mut tables.bottom_up[layer][index], &mut tables.scratch);
+                        group.fold_children(mdd, NodeIndex(layer, index), variable, &all);
                     }
                 }
                 // The root's top-down and the sink's bottom-up properties are fixed, and not
                 // recomputed.
                 let layers = stored.top_down.len();
+                let width = group.width();
                 check_tables(
                     mdd,
-                    &stored.top_down,
-                    &tables.top_down,
+                    (&stored.top_down, &group.top_down),
+                    width,
                     1..layers,
                     same,
                     context,
@@ -2894,14 +3130,14 @@ pub mod test_mdd {
                 );
                 check_tables(
                     mdd,
-                    &stored.bottom_up,
-                    &tables.bottom_up,
+                    (&stored.bottom_up, &group.bottom_up),
+                    width,
                     0..layers - 1,
                     same,
                     context,
                     "bottom-up",
                 );
-                std::mem::swap(tables, &mut stored);
+                std::mem::swap(group, &mut stored);
             });
         }
     }
@@ -2911,19 +3147,20 @@ pub mod test_mdd {
     /// describes at least the paths of the node); with `same`, it must be the fresh one.
     fn check_tables<P: Property>(
         mdd: &Mdd,
-        stored: &[Vec<P>],
-        fresh: &[Vec<P>],
+        (stored, fresh): (&[Vec<P>], &[Vec<P>]),
+        width: usize,
         layers: std::ops::Range<usize>,
         same: bool,
         context: &str,
         direction: &str,
     ) {
         for layer in layers {
-            for index in 0..stored[layer].len() {
+            for slot in 0..stored[layer].len() {
+                let index = slot / width;
                 if !mdd[NodeIndex(layer, index)].is_active() {
                     continue;
                 }
-                let (stored, fresh) = (&stored[layer][index], &fresh[layer][index]);
+                let (stored, fresh) = (&stored[layer][slot], &fresh[layer][slot]);
                 let mut joined = stored.clone();
                 joined.merge(fresh);
                 assert!(
@@ -3343,21 +3580,23 @@ pub mod test_mdd {
         for width in [1, 2, 10, usize::MAX] {
             compiler.refine(width, usize::MAX);
             let sink_layer = compiler.mdd.number_layers() - 1;
-            let not_equals = ConstraintIndex(1);
-            compiled!(compiler.constraints, not_equals, |tables| {
-                for index in 0..tables.top_down[1].len() {
+            let (group_index, member) = compiler.locate[1];
+            group!(&compiler.groups[group_index], |group| {
+                let width_of_row = group.width();
+                for index in 0..compiler.mdd.nodes[1].len() {
                     if compiler.mdd[NodeIndex(1, index)].is_active() {
                         assert_eq!(
-                            tables.top_down[1][index], *tables.top_down_seed,
+                            group.top_down[1][index * width_of_row + member],
+                            group.top_down_seed[member],
                             "top-down property of node (1, {index}) left its seed at width {width}"
                         );
                     }
                 }
-                for index in 0..tables.bottom_up[sink_layer - 1].len() {
+                for index in 0..compiler.mdd.nodes[sink_layer - 1].len() {
                     if compiler.mdd[NodeIndex(sink_layer - 1, index)].is_active() {
                         assert_eq!(
-                            tables.bottom_up[sink_layer - 1][index],
-                            tables.bottom_up_seed.as_ref().clone(),
+                            group.bottom_up[sink_layer - 1][index * width_of_row + member],
+                            group.bottom_up_seed[member],
                             "bottom-up property of node ({}, {index}) left its seed at width {width}",
                             sink_layer - 1
                         );
@@ -3386,13 +3625,13 @@ pub mod test_mdd {
             &constraints,
         );
         compiler.refine(3, usize::MAX);
-        for constraint_index in 0..compiler.constraints.len() {
-            compiled!(compiler.constraints, constraint_index, |tables| {
-                for (layer, vector) in tables.top_down.iter().chain(&tables.bottom_up).enumerate() {
+        for kind in &compiler.groups {
+            group!(kind, |group| {
+                for (layer, vector) in group.top_down.iter().chain(&group.bottom_up).enumerate() {
                     assert!(
-                        vector.capacity() <= 4 * vector.len().max(4),
+                        vector.capacity() <= 4 * vector.len().max(4 * group.width()),
                         "a vector of layer {} holds {} properties in a capacity of {}",
-                        layer % tables.top_down.len(),
+                        layer % group.top_down.len(),
                         vector.len(),
                         vector.capacity()
                     );
