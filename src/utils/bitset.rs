@@ -79,14 +79,46 @@ impl Bitset {
     /// Whether `element` is in the set. Panics if it is beyond the capacity (rounded up to a
     /// multiple of 64).
     pub(crate) fn contains(&self, element: usize) -> bool {
+        // The inline case first: one word, no slice to build. Same panics as the general case.
+        if let Bitset::Inline(word) = self {
+            assert!(
+                element < 64,
+                "element {element} beyond the capacity of the set"
+            );
+            return *word & (1 << element) != 0;
+        }
         let word = element / 64;
         let shift = element % 64;
         self.words()[word] & (1 << shift) != 0
     }
 
+    /// Whether the set is exactly `{element}`. For an inline set this is one comparison, where
+    /// `contains(element) && size() == 1` is a test and a popcount.
+    pub(crate) fn is_singleton(&self, element: usize) -> bool {
+        match self {
+            Bitset::Inline(word) => element < 64 && *word == 1 << element,
+            Bitset::Heap(words) => {
+                let (index, shift) = (element / 64, element % 64);
+                index < words.len()
+                    && words
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &word)| word == if i == index { 1 << shift } else { 0 })
+            }
+        }
+    }
+
     /// Adds `element` to the set. Panics if it is beyond the capacity (rounded up to a multiple of
     /// 64).
     pub(crate) fn insert(&mut self, element: usize) {
+        if let Bitset::Inline(word) = self {
+            assert!(
+                element < 64,
+                "element {element} beyond the capacity of the set"
+            );
+            *word |= 1 << element;
+            return;
+        }
         let word = element / 64;
         let shift = element % 64;
         self.words_mut()[word] |= 1 << shift;
@@ -94,6 +126,9 @@ impl Bitset {
 
     /// The number of elements in the set.
     pub(crate) fn size(&self) -> usize {
+        if let Bitset::Inline(word) = self {
+            return word.count_ones() as usize;
+        }
         self.words()
             .iter()
             .map(|word| word.count_ones())
@@ -176,6 +211,12 @@ impl Bitset {
     /// Makes the set able to hold the elements `0..n`, as [`Bitset::new`] would, then sets every
     /// word to `value`. Keeps the allocation when the number of words is already right.
     pub(crate) fn reset_for(&mut self, n: usize, value: u64) {
+        if let Bitset::Inline(word) = self
+            && n <= 64
+        {
+            *word = value;
+            return;
+        }
         if self.words().len() != n.div_ceil(64).max(1) {
             *self = Self::new(n);
         }
@@ -184,6 +225,11 @@ impl Bitset {
 
     /// Sets every word to `value`: 0 empties the set, `u64::MAX` fills every bit of its words.
     pub(crate) fn reset(&mut self, value: u64) {
+        // A single word is a store, not a call to `memset`.
+        if let Bitset::Inline(word) = self {
+            *word = value;
+            return;
+        }
         for word in self.words_mut().iter_mut() {
             *word = value;
         }
@@ -302,6 +348,37 @@ mod test_bitset {
         b.insert(5);
         b.insert(7);
         assert_eq!(b.size(), 3);
+    }
+
+    #[test]
+    fn is_singleton_is_contains_and_size_one() {
+        for n in [10, 64, 200] {
+            let sets: Vec<Vec<usize>> = vec![
+                vec![],
+                vec![3],
+                vec![63],
+                vec![3, 9],
+                vec![70],
+                vec![0, 150],
+                vec![199],
+            ];
+            for elements in sets {
+                if elements.iter().any(|&e| e >= n) {
+                    continue;
+                }
+                let mut b = Bitset::new(n);
+                for &e in &elements {
+                    b.insert(e);
+                }
+                for probe in [0, 3, 9, 63, 70, 150, 199].into_iter().filter(|&p| p < n) {
+                    assert_eq!(
+                        b.is_singleton(probe),
+                        b.contains(probe) && b.size() == 1,
+                        "capacity {n}, set {elements:?}, element {probe}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

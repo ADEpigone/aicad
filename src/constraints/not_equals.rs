@@ -257,8 +257,7 @@ impl Propagator for NotEquals {
         // assigned below), so only the parent set matters: does every path above give x this
         // very value? The test is the same in both cases, and the ordering of x and y needs no
         // special handling.
-        (parent.set.contains(bit) && parent.set.size() == 1)
-            || (child.set.contains(bit) && child.set.size() == 1)
+        parent.set.is_singleton(bit) || child.set.is_singleton(bit)
     }
 }
 
