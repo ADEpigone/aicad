@@ -1,0 +1,1483 @@
+//! Helpers that compile and inspect diagrams in tests, here and in the constraints' modules,
+//! and the tests of the compiler.
+
+use crate::mdd::heuristics::*;
+use crate::mdd::*;
+use crate::modelling::*;
+use num_bigint::BigUint;
+use std::sync::Arc;
+
+pub fn get_all_solutions(mdd: &Mdd) -> Vec<Vec<isize>> {
+    let mut solutions: Vec<Vec<isize>> = vec![];
+    let mut current_solution: Vec<isize> = vec![0; mdd.number_layers() - 1];
+    let root = NodeIndex(0, 0);
+    _get_all_solutions(mdd, root, &mut solutions, &mut current_solution);
+    solutions
+}
+
+fn _get_all_solutions(
+    mdd: &Mdd,
+    node: NodeIndex,
+    solutions: &mut Vec<Vec<isize>>,
+    current_solution: &mut Vec<isize>,
+) {
+    let NodeIndex(layer, _) = node;
+    if layer == mdd.number_layers() - 1 {
+        solutions.push(current_solution.clone());
+        return;
+    }
+    let variable = mdd.decision_at_layer(layer);
+    for edge in mdd[node].iter_children() {
+        if mdd[edge].is_active() {
+            let child = mdd[edge].to();
+            let assignment = mdd.problem[variable].value(mdd[edge].assignment());
+            current_solution[*variable] = assignment;
+            _get_all_solutions(mdd, child, solutions, current_solution);
+        }
+    }
+}
+
+pub fn is_solution(solution: Vec<isize>, all_solutions: &[Vec<isize>]) -> bool {
+    for sol in all_solutions.iter() {
+        let mut eq = true;
+        for i in 0..sol.len() {
+            if sol[i] != solution[i] {
+                eq = false;
+                break;
+            }
+        }
+        if eq {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+pub fn mdd_creation() {
+    let mut problem = Problem::default();
+    let x = problem.add_variable(vec![0, 1]);
+    let y = problem.add_variable(vec![0, 1]);
+    let z = problem.add_variable(vec![0, 1, 2]);
+    // Mdd::new's scope is the union of the *given* constraints' scopes, so an MDD covering
+    // all 3 (otherwise free) variables needs a constraint that pulls them into scope. An
+    // unbounded gcc (no value bounds at all) imposes no actual restriction - see
+    // `test_no_bound_restriction` in gcc.rs for the same pattern - so it's a stand-in for
+    // "no real constraint" that still lets every variable enumerate its full domain.
+    gcc(&mut problem, vec![x, y, z], vec![]);
+
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let compiler = Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+    let solutions = get_all_solutions(compiler.mdd());
+    assert_eq!(solutions.len(), 2 * 2 * 3);
+    assert!(is_solution(vec![0, 0, 0], &solutions));
+    assert!(is_solution(vec![0, 0, 1], &solutions));
+    assert!(is_solution(vec![0, 0, 2], &solutions));
+    assert!(is_solution(vec![0, 1, 0], &solutions));
+    assert!(is_solution(vec![0, 1, 1], &solutions));
+    assert!(is_solution(vec![0, 1, 2], &solutions));
+    assert!(is_solution(vec![1, 0, 0], &solutions));
+    assert!(is_solution(vec![1, 0, 1], &solutions));
+    assert!(is_solution(vec![1, 0, 2], &solutions));
+    assert!(is_solution(vec![1, 1, 0], &solutions));
+    assert!(is_solution(vec![1, 1, 1], &solutions));
+    assert!(is_solution(vec![1, 1, 2], &solutions));
+}
+
+/// Regression test for `enforce_precedence_order`: `MinDomMaxLinked` has no notion of
+/// `Regular`'s required scope order, so without the repair pass in `Mdd::new`, a `Regular`
+/// constraint whose scope isn't the one `MinDomMaxLinked` would naturally pick first panics
+/// in `Regular::update_variable_ordering`. This inflates `vars[3]`'s constraint degree well
+/// above `vars[0..3]`'s so `MinDomMaxLinked`'s greedy score/tie-break picks `vars[3]` FIRST
+/// -- directly ahead of `vars[0]`, which the trivial automaton below requires to be branched
+/// before `vars[1]`, `vars[2]`, and `vars[3]`.
+#[test]
+pub fn min_dom_max_linked_repairs_order_for_regular_constraints() {
+    let mut problem = Problem::default();
+    let vars: Vec<VariableIndex> = (0..4).map(|_| problem.add_variable(vec![0, 1])).collect();
+    // One state, self-loop on every value, always accepting: imposes no restriction on
+    // solutions, only exercises the ordering requirement (vars[0] < vars[1] < vars[2] <
+    // vars[3]).
+    regular(
+        &mut problem,
+        vars.clone(),
+        vec![vec![Some(0), Some(0)]],
+        0,
+        vec![0],
+    );
+    for _ in 0..3 {
+        let dummy = problem.add_variable(vec![0, 1]);
+        not_equals(&mut problem, dummy, vars[3]);
+    }
+
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    // Should not panic -- see the doc above.
+    let compiler = Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+
+    let positions: Vec<usize> = (0..compiler.mdd().number_layers() - 1)
+        .map(|layer| (compiler.mdd().decision_at_layer(layer), layer))
+        .filter(|(v, _)| vars.contains(v))
+        .map(|(_, layer)| layer)
+        .collect();
+    assert_eq!(positions.len(), vars.len());
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "Regular's declared scope order was not respected: layers {positions:?}"
+    );
+}
+
+/// Two `Regular` constraints declaring contradictory sequences over the same 2 variables
+/// (v0 before v1, and v1 before v0) is a genuine modelling conflict no variable ordering can
+/// satisfy -- `enforce_precedence_order` should detect the cycle and panic with a clear
+/// message rather than silently picking one order and violating the other constraint.
+#[test]
+#[should_panic(expected = "conflicting precedence requirements")]
+pub fn conflicting_regular_orderings_panics_with_a_clear_message() {
+    let mut problem = Problem::default();
+    let v0 = problem.add_variable(vec![0, 1]);
+    let v1 = problem.add_variable(vec![0, 1]);
+    let trivial = vec![vec![Some(0), Some(0)]];
+    regular(&mut problem, vec![v0, v1], trivial.clone(), 0, vec![0]);
+    regular(&mut problem, vec![v1, v0], trivial, 0, vec![0]);
+
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let _ = Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+}
+
+#[test]
+pub fn merge_nodes_merges_children_that_collide_on_the_same_label() {
+    let mut problem = Problem::default();
+    let x = problem.add_variable(vec![0, 1]);
+    let y = problem.add_variable(vec![0, 1]);
+    gcc(&mut problem, vec![x, y], vec![]);
+
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let mut compiler = Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+
+    let into = NodeIndex(1, 0);
+    let c1 = NodeIndex(2, 0);
+    let from = compiler.add_node(1);
+    let c2 = compiler.add_node(2);
+    let shared_assignment = ValueIndex(0);
+    compiler.add_edge(1, from, c2, shared_assignment);
+
+    compiler.merge_nodes(from, into);
+
+    assert!(!compiler.mdd()[from].is_active());
+    assert!(compiler.mdd()[into].is_active());
+    assert!(compiler.mdd()[c1].is_active());
+    assert!(!compiler.mdd()[c2].is_active());
+
+    let mut seen_assignments = std::collections::HashSet::new();
+    for edge in compiler.mdd()[into].iter_children() {
+        if !compiler.mdd()[edge].is_active() {
+            continue;
+        }
+        assert!(seen_assignments.insert(compiler.mdd()[edge].assignment()));
+    }
+    assert_eq!(seen_assignments.len(), 2);
+}
+
+#[test]
+pub fn incremental_refine_matches_full_recompute_on_all_different() {
+    for n in 3..=7 {
+        let mut problem = Problem::default();
+        let vars: Vec<_> = (0..n)
+            .map(|_| problem.add_variable((0..n as isize).collect()))
+            .collect();
+        all_different(&mut problem, vars);
+        let problem = Arc::new(problem);
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        let mut compiler = Compiler::new(
+            problem,
+            CompilationHeuristic {
+                ordering: OrderingHeuristic::MinDomMaxLinked,
+                merge: MergeHeuristic::LessRelaxed,
+                selection: SelectHeuristic::Greedy,
+            },
+            &constraints,
+        );
+        compiler.refine(usize::MAX, usize::MAX);
+        let solutions = get_all_solutions(compiler.mdd());
+        let mut factorial = 1usize;
+        for k in 1..=n {
+            factorial *= k;
+        }
+        assert_eq!(
+            solutions.len(),
+            factorial,
+            "n={} produced {} solutions, expected {} (all permutations)",
+            n,
+            solutions.len(),
+            factorial
+        );
+        let mut seen = std::collections::HashSet::new();
+        for s in &solutions {
+            assert!(
+                seen.insert(s.clone()),
+                "duplicate solution {:?} for n={}",
+                s,
+                n
+            );
+        }
+    }
+}
+
+/// Regression test: a merge cascade can name a node that an earlier entry of the same cascade
+/// already absorbed. Merging into that dead node lost its paths: with `StateSimilarity`, six
+/// `AllDifferent` variables of six values and a width of 4 kept only 289 of the 720 solutions.
+#[test]
+pub fn merging_follows_nodes_absorbed_earlier_in_the_same_cascade() {
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(6, (0..6).collect());
+    all_different(&mut problem, vars);
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let mut compiler = Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::StateSimilarity,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+    compiler.refine(4, usize::MAX);
+    assert!(compiler.mdd().count_solutions() >= BigUint::from(720u32));
+}
+
+fn permutations_of(n: usize) -> Vec<Vec<isize>> {
+    fn go(n: usize, used: &mut Vec<bool>, current: &mut Vec<isize>, all: &mut Vec<Vec<isize>>) {
+        if current.len() == n {
+            all.push(current.clone());
+            return;
+        }
+        for value in 0..n {
+            if !used[value] {
+                used[value] = true;
+                current.push(value as isize);
+                go(n, used, current, all);
+                current.pop();
+                used[value] = false;
+            }
+        }
+    }
+    let mut used = vec![false; n];
+    let mut current = vec![];
+    let mut all = vec![];
+    go(n, &mut used, &mut current, &mut all);
+    all
+}
+
+#[test]
+pub fn merged_relaxed_mdd_still_contains_every_true_all_different_solution() {
+    for n in 4..=6 {
+        for max_width in [1usize, 2, 3] {
+            let mut problem = Problem::default();
+            let vars: Vec<_> = (0..n)
+                .map(|_| problem.add_variable((0..n as isize).collect()))
+                .collect();
+            all_different(&mut problem, vars.clone());
+            let problem = Arc::new(problem);
+            let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+            let mut compiler = Compiler::new(
+                problem,
+                CompilationHeuristic {
+                    ordering: OrderingHeuristic::MinDomMaxLinked,
+                    merge: MergeHeuristic::LessRelaxed,
+                    selection: SelectHeuristic::Greedy,
+                },
+                &constraints,
+            );
+            compiler.refine(max_width, usize::MAX);
+            let candidate_solutions = get_all_solutions(compiler.mdd());
+            for solution in permutations_of(n) {
+                assert!(
+                    is_solution(solution.clone(), &candidate_solutions),
+                    "n={} max_width={} true all-different solution {:?} missing from relaxed mdd -- unsound property merge",
+                    n,
+                    max_width,
+                    solution
+                );
+            }
+        }
+    }
+}
+
+fn all_assignments(n: usize, domain_size: usize) -> Vec<Vec<isize>> {
+    let mut all = vec![vec![]];
+    for _ in 0..n {
+        let mut next = vec![];
+        for prefix in all.iter() {
+            for v in 0..domain_size as isize {
+                let mut extended = prefix.clone();
+                extended.push(v);
+                next.push(extended);
+            }
+        }
+        all = next;
+    }
+    all
+}
+
+#[test]
+pub fn state_similarity_merge_caps_width_and_stays_sound_for_gcc() {
+    // Gcc's order_key is the richest of the six (one axis per bounded value), so it
+    // exercises the lexicographic multi-key sort the most; forcing max_width well below the
+    // natural node count means merge_layer's bucket path must actually run.
+    let n = 5;
+    let candidates = all_assignments(n, n);
+    for max_width in [1usize, 2, 3] {
+        let mut problem = Problem::default();
+        let vars: Vec<_> = (0..n)
+            .map(|_| problem.add_variable((0..n as isize).collect()))
+            .collect();
+        // Every value can appear at most twice among the 5 variables.
+        let bounds: Vec<(isize, usize, usize)> = (0..n as isize).map(|v| (v, 0, 2)).collect();
+        gcc(&mut problem, vars.clone(), bounds);
+        let problem = Arc::new(problem);
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        let mut compiler = Compiler::new(
+            Arc::clone(&problem),
+            CompilationHeuristic {
+                ordering: OrderingHeuristic::MinDomMaxLinked,
+                merge: MergeHeuristic::StateSimilarity,
+                selection: SelectHeuristic::Greedy,
+            },
+            &constraints,
+        );
+        compiler.refine(max_width, usize::MAX);
+
+        for layer in 1..compiler.mdd().number_layers() {
+            assert!(
+                compiler.mdd().number_nodes_in_layer(layer) <= max_width,
+                "layer {} has {} nodes, exceeding max_width={}",
+                layer,
+                compiler.mdd().number_nodes_in_layer(layer),
+                max_width
+            );
+        }
+
+        let candidate_solutions = get_all_solutions(compiler.mdd());
+        for assignment in candidates.iter() {
+            if problem.is_solution(assignment) {
+                assert!(
+                    is_solution(assignment.clone(), &candidate_solutions),
+                    "max_width={} true gcc solution {:?} missing from relaxed mdd -- unsound state-similarity merge",
+                    max_width,
+                    assignment
+                );
+            }
+        }
+    }
+}
+
+#[test]
+pub fn count_solutions_matches_brute_force_when_exact() {
+    let n = 5;
+    let candidates = all_assignments(n, n);
+    let mut problem = Problem::default();
+    let vars: Vec<_> = (0..n)
+        .map(|_| problem.add_variable((0..n as isize).collect()))
+        .collect();
+    let bounds: Vec<(isize, usize, usize)> = (0..n as isize).map(|v| (v, 0, 2)).collect();
+    gcc(&mut problem, vars.clone(), bounds);
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let mut compiler = Compiler::new(
+        Arc::clone(&problem),
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+    compiler.refine(usize::MAX, usize::MAX);
+
+    let true_count = candidates
+        .iter()
+        .filter(|assignment| problem.is_solution(assignment))
+        .count();
+    let path_count = get_all_solutions(compiler.mdd()).len();
+    assert_eq!(
+        path_count, true_count,
+        "get_all_solutions found {} but brute force found {}",
+        path_count, true_count
+    );
+    assert_eq!(
+        compiler.mdd().count_solutions(),
+        BigUint::from(true_count),
+        "count_solutions() should exactly match the brute-force count once compiled exactly \
+         (no merging means the diagram is tree-shaped: every path is a distinct assignment)"
+    );
+}
+
+#[test]
+pub fn count_solutions_is_zero_when_unsat() {
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(2, vec![1]);
+    gcc(&mut problem, vars, vec![(1, 0, 1)]); // both forced to 1, but at most one allowed
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let compiler = Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+    assert!(compiler.mdd().is_unsat());
+    assert_eq!(compiler.mdd().count_solutions(), BigUint::from(0u32));
+}
+
+#[test]
+pub fn count_solutions_upper_bounds_the_true_count_under_relaxed_width() {
+    // A relaxed diagram over-approximates: it should never encode *fewer* paths than there
+    // are true solutions, since every true solution must still be present (soundness).
+    let n = 5;
+    let candidates = all_assignments(n, n);
+    for max_width in [1usize, 2, 3] {
+        let mut problem = Problem::default();
+        let vars: Vec<_> = (0..n)
+            .map(|_| problem.add_variable((0..n as isize).collect()))
+            .collect();
+        let bounds: Vec<(isize, usize, usize)> = (0..n as isize).map(|v| (v, 0, 2)).collect();
+        gcc(&mut problem, vars.clone(), bounds);
+        let problem = Arc::new(problem);
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        let mut compiler = Compiler::new(
+            Arc::clone(&problem),
+            CompilationHeuristic {
+                ordering: OrderingHeuristic::MinDomMaxLinked,
+                merge: MergeHeuristic::StateSimilarity,
+                selection: SelectHeuristic::Greedy,
+            },
+            &constraints,
+        );
+        compiler.refine(max_width, usize::MAX);
+        let true_count = candidates
+            .iter()
+            .filter(|assignment| problem.is_solution(assignment))
+            .count();
+        assert!(
+            compiler.mdd().count_solutions() >= BigUint::from(true_count),
+            "max_width={} count_solutions()={} is less than the true count {} -- unsound relaxation",
+            max_width,
+            compiler.mdd().count_solutions(),
+            true_count
+        );
+    }
+}
+
+/// The compiler of the tests of the iteration limit of `refine`: an all-different of `n`
+/// variables over `n` values.
+fn all_different_compiler(n: usize) -> Compiler {
+    let mut problem = Problem::default();
+    let vars: Vec<_> = (0..n)
+        .map(|_| problem.add_variable((0..n as isize).collect()))
+        .collect();
+    all_different(&mut problem, vars);
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::StateSimilarity,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    )
+}
+
+/// Paths of the all-different of 7 variables refined to `width` nodes per layer, with at most
+/// `max_iterations` passes.
+fn paths_after(width: usize, max_iterations: usize) -> BigUint {
+    let mut compiler = all_different_compiler(7);
+    compiler.refine(width, max_iterations);
+    compiler.mdd().count_solutions()
+}
+
+#[test]
+fn a_generous_iteration_limit_changes_nothing() {
+    let mut unlimited = all_different_compiler(7);
+    unlimited.refine(6, usize::MAX);
+    let mut generous = all_different_compiler(7);
+    generous.refine(6, 1_000_000);
+    assert_eq!(unlimited.fingerprint(), generous.fingerprint());
+}
+
+#[test]
+fn a_limited_refine_is_a_looser_but_sound_diagram_that_more_passes_tighten() {
+    // Every solution stays a path whatever the limit; the later passes remove some of the
+    // other paths, never add any.
+    let solutions = BigUint::from(5040u32);
+    let mut previous = None;
+    for limit in [1, 2, 3, usize::MAX] {
+        let paths = paths_after(6, limit);
+        assert!(
+            paths >= solutions,
+            "limit {}: {} paths is fewer than the {} solutions: unsound",
+            limit,
+            paths,
+            solutions
+        );
+        if let Some(previous) = &previous {
+            assert!(
+                paths <= *previous,
+                "limit {}: more passes gave a looser diagram",
+                limit
+            );
+        }
+        previous = Some(paths);
+    }
+    assert!(
+        paths_after(6, 1) > paths_after(6, usize::MAX),
+        "a single pass should leave paths that the fix-point removes"
+    );
+}
+
+#[test]
+fn the_limit_is_chosen_at_each_call() {
+    // A few passes to a small width, then the rest without width limit: each call has its
+    // own limit, and the second continues from the diagram the first one left. The limited
+    // call leaves a relaxation (more paths than the 5040 solutions), which the unlimited
+    // call then compiles exactly.
+    let mut compiler = all_different_compiler(7);
+    compiler.refine(6, 1);
+    let after_one = compiler.mdd().count_solutions();
+    compiler.refine(usize::MAX, usize::MAX);
+    let after_all = compiler.mdd().count_solutions();
+    assert!(after_one > BigUint::from(5040u32));
+    assert_eq!(after_all, BigUint::from(5040u32));
+}
+
+#[test]
+#[should_panic(expected = "max_iterations must be at least 1")]
+fn a_zero_iteration_limit_is_refused() {
+    all_different_compiler(3).refine(usize::MAX, 0);
+}
+
+#[test]
+fn merging_does_not_read_removed_edges() {
+    // Three variables with the domain {0, 1, 2}, and at least two of them take a value in
+    // {0, 1}. With the order [2, 1, 0] and no width limit, `merge_nodes` used to
+    // take the edges that a split had removed for live ones of the node it merged into,
+    // and the solutions [2, 0, 0] and [2, 0, 1] disappeared from the MDD.
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(3, vec![0, 1, 2]);
+    at_least(&mut problem, vars, vec![0, 1], 2);
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let mut compiler = Compiler::new(
+        Arc::clone(&problem),
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::Custom(vec![2, 1, 0]),
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+    compiler.refine(usize::MAX, usize::MAX);
+    let solutions = get_all_solutions(compiler.mdd());
+    for x in 0..3 {
+        for y in 0..3 {
+            for z in 0..3 {
+                let assignment = vec![x, y, z];
+                let satisfied = assignment.iter().filter(|&&v| v < 2).count() >= 2;
+                assert_eq!(
+                    is_solution(assignment.clone(), &solutions),
+                    satisfied,
+                    "{assignment:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn refining_leaves_the_edge_counts_equal_to_the_listed_edges() {
+    // Unlinking only deactivates edges and updates the active counts; `clean` drops the
+    // deactivated entries. After `refine` (which ends on a clean), every node must count
+    // exactly the active edges its lists hold: a drifted count would make the emptiness
+    // cascades and the split heuristic read a diagram that is not there.
+    for (max_width, passes) in [(1, 1), (3, 1), (usize::MAX, 1), (4, 3)] {
+        let mut compiler = all_different_compiler(6);
+        compiler.refine(max_width, passes);
+        let mdd = compiler.mdd();
+        for layer in 0..mdd.number_layers() {
+            for index in 0..mdd.number_nodes_in_layer(layer) {
+                let node = NodeIndex(layer, index);
+                assert_eq!(
+                    mdd[node].number_parents(),
+                    mdd[node]
+                        .iter_parents()
+                        .filter(|&edge| mdd[edge].is_active())
+                        .count(),
+                    "parents of {node:?} at width {max_width}"
+                );
+                assert_eq!(
+                    mdd[node].number_children(),
+                    mdd[node]
+                        .iter_children()
+                        .filter(|&edge| mdd[edge].is_active())
+                        .count(),
+                    "children of {node:?} at width {max_width}"
+                );
+            }
+        }
+    }
+}
+
+/// An all-different over three variables of two values: no solution.
+fn unsatisfiable() -> Compiler {
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(3, vec![0, 1]);
+    all_different(&mut problem, vars);
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    )
+}
+
+#[test]
+fn an_unsatisfiable_diagram_holds_nothing() {
+    let compiler = unsatisfiable();
+    let mdd = compiler.mdd();
+    assert!(mdd.is_unsat());
+    assert!(mdd.nodes.is_empty());
+    assert!(mdd.edges.is_empty());
+    assert!(mdd.order.is_empty());
+    for kind in &compiler.groups {
+        group!(kind, |group| {
+            assert!(group.top_down.is_empty() && group.bottom_up.is_empty());
+        });
+    }
+    assert_eq!(mdd.number_layers(), 0);
+    assert_eq!(mdd.get_solution(), None);
+    assert_eq!(format!("{mdd:?}"), "UNSAT");
+}
+
+#[test]
+fn refining_an_unsatisfiable_diagram_changes_nothing() {
+    let mut compiler = unsatisfiable();
+    compiler.refine(usize::MAX, usize::MAX);
+    compiler.refine(2, usize::MAX);
+    assert!(compiler.mdd().is_unsat());
+    assert!(compiler.mdd().nodes.is_empty());
+}
+
+#[test]
+fn the_root_and_the_sink_stay_alone_in_their_layer_at_every_width() {
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(4, vec![0, 1, 2, 3]);
+    all_different(&mut problem, vars);
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    for width in [1, 2, 3, usize::MAX] {
+        let mut compiler = Compiler::new(
+            Arc::clone(&problem),
+            CompilationHeuristic {
+                ordering: OrderingHeuristic::MinDomMaxLinked,
+                merge: MergeHeuristic::LessRelaxed,
+                selection: SelectHeuristic::Greedy,
+            },
+            &constraints,
+        );
+        compiler.refine(width, usize::MAX);
+        compiler.mdd().debug_assert_root_and_sink();
+        let last_layer = compiler.mdd().number_layers() - 1;
+        assert_eq!(compiler.mdd().root(), NodeIndex(0, 0), "width {width}");
+        assert_eq!(
+            compiler.mdd().sink(),
+            NodeIndex(last_layer, 0),
+            "width {width}"
+        );
+        assert_eq!(compiler.mdd().number_nodes_in_layer(0), 1, "width {width}");
+        assert_eq!(
+            compiler.mdd().number_nodes_in_layer(last_layer),
+            1,
+            "width {width}"
+        );
+    }
+}
+
+/// Five variables that must all differ, compiled but not refined.
+fn five_different_variables() -> Compiler {
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(5, vec![0, 1, 2, 3, 4]);
+    let constraint = crate::constraints::all_different(&mut problem, vars);
+    Compiler::new(
+        Arc::new(problem),
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &[constraint],
+    )
+}
+
+#[test]
+fn refining_with_growing_widths_keeps_every_solution_and_respects_the_width() {
+    let mut compiler = five_different_variables();
+    assert!(compiler.mdd().count_solutions() >= 120u32.into());
+    for width in [1, 2, 4, 8, 16] {
+        compiler.refine(width, usize::MAX);
+        let mdd = compiler.mdd();
+        let layers = mdd.number_layers();
+        assert!((0..layers).all(|layer| mdd.number_nodes_in_layer(layer) <= width));
+        // Relaxing never loses a solution: the 120 permutations stay in the diagram.
+        assert!(mdd.count_solutions() >= 120u32.into());
+    }
+}
+
+/// Whether `assignment` (one value per variable) is a path of `mdd`.
+fn is_a_path(mdd: &Mdd, assignment: &[isize]) -> bool {
+    let mut node = mdd.root();
+    for layer in 0..mdd.number_layers() - 1 {
+        let variable = mdd.decision_at_layer(layer);
+        let next = mdd[node].iter_children().find(|&edge| {
+            mdd[edge].is_active()
+                && mdd.problem()[variable].value(mdd[edge].assignment()) == assignment[variable.0]
+        });
+        match next {
+            Some(edge) => node = mdd[edge].to(),
+            None => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn a_solution_names_the_variables_in_the_branching_order() {
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(4, vec![0, 1, 2]);
+    let constraint = not_equals(&mut problem, vars[3], vars[1]);
+    let mut compiler = Compiler::new(
+        Arc::new(problem),
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::Custom(vec![3, 1]),
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &[constraint],
+    );
+    compiler.refine(usize::MAX, usize::MAX);
+    let (values, variables) = compiler.mdd().get_solution().expect("satisfiable");
+    assert_eq!(variables, vec![VariableIndex(3), VariableIndex(1)]);
+    assert_eq!(values.len(), 2);
+    assert_ne!(values[0], values[1]);
+}
+
+/// Checks that the stored properties describe at least the paths of the diagram: each one
+/// joined with the property recomputed from the neighbouring nodes is itself. A property that
+/// describes less would filter out solutions. With `same`, they must be equal, as when
+/// nothing is left coarse. The stored properties are put back afterwards.
+fn assert_properties_cover_the_paths(compiler: &mut Compiler, same: bool, context: &str) {
+    let mdd = &compiler.mdd;
+    for kind in &mut compiler.groups {
+        group!(mut kind, |group| {
+            let mut stored = group.clone();
+            // Recompute the top-down properties of every active node but the root.
+            for layer in 1..mdd.nodes.len() {
+                for index in 0..mdd.nodes[layer].len() {
+                    if !mdd.nodes[layer][index].is_active() {
+                        continue;
+                    }
+                    group.fold_parents(mdd, NodeIndex(layer, index));
+                }
+            }
+            // Recompute the bottom-up properties, from the sink upwards.
+            for layer in (0..mdd.nodes.len() - 1).rev() {
+                for index in 0..mdd.nodes[layer].len() {
+                    if !mdd.nodes[layer][index].is_active() {
+                        continue;
+                    }
+                    group.fold_children(mdd, NodeIndex(layer, index));
+                }
+            }
+            // The root's top-down and the sink's bottom-up properties are fixed, and not
+            // recomputed.
+            let layers = stored.top_down.len();
+            check_tables(
+                mdd,
+                (&stored.top_down, &group.top_down),
+                &group.propagators,
+                1..layers,
+                same,
+                context,
+                "top-down",
+            );
+            check_tables(
+                mdd,
+                (&stored.bottom_up, &group.bottom_up),
+                &group.propagators,
+                0..layers - 1,
+                same,
+                context,
+                "bottom-up",
+            );
+            std::mem::swap(group, &mut stored);
+        });
+    }
+}
+
+/// Checks one table of properties against a freshly recomputed one, active nodes only. Each
+/// stored property, joined with the fresh one, must give itself back (the stored property
+/// describes at least the paths of the node); with `same`, it must be the fresh one.
+/// A table of properties, `[layer][slot]`.
+type PropertyTable<'a, C> = &'a [Vec<<C as Propagator>::Property>];
+
+fn check_tables<C: Propagator>(
+    mdd: &Mdd,
+    (stored, fresh): (PropertyTable<'_, C>, PropertyTable<'_, C>),
+    propagators: &[C],
+    layers: std::ops::Range<usize>,
+    same: bool,
+    context: &str,
+    direction: &str,
+) {
+    for layer in layers {
+        for slot in 0..stored[layer].len() {
+            let width = propagators.len();
+            let index = slot / width;
+            if !mdd[NodeIndex(layer, index)].is_active() {
+                continue;
+            }
+            let (stored, fresh) = (&stored[layer][slot], &fresh[layer][slot]);
+            let mut joined = stored.clone();
+            propagators[slot % width].merge(&mut joined, fresh);
+            assert!(
+                joined == *stored,
+                "{context}: a {direction} property of node ({layer}, {index}) \
+                 describes fewer paths than the node holds"
+            );
+            assert!(
+                !same || stored == fresh,
+                "{context}: a {direction} property of node ({layer}, {index}) is \
+                 coarser than the node's paths"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_schedule_of_refinements_loses_a_solution() {
+    use crate::constraints::{all_different, among, at_least, gcc, not_equals, sum};
+    let variables = 5;
+    let domain: Vec<isize> = (0..5).collect();
+    for case in 0..5 {
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(variables, domain.clone());
+        let constraints = match case {
+            0 => vec![gcc(
+                &mut problem,
+                vars,
+                vec![(0, 1, 2), (1, 0, 2), (2, 1, 3)],
+            )],
+            1 => vec![sum(&mut problem, vars, 9)],
+            2 => vec![all_different(&mut problem, vars)],
+            3 => vec![
+                all_different(&mut problem, vars[..3].to_vec()),
+                not_equals(&mut problem, vars[3], vars[4]),
+            ],
+            _ => vec![
+                at_least(&mut problem, vars.clone(), vec![2], 2),
+                among(&mut problem, vars, vec![0, 1], 2, 4),
+            ],
+        };
+        let problem = Arc::new(problem);
+        // The solutions, by brute force.
+        let mut solutions: Vec<Vec<isize>> = vec![];
+        let mut assignment = vec![0isize; variables];
+        loop {
+            if constraints
+                .iter()
+                .all(|&constraint| problem[constraint].is_satisfied(&assignment))
+            {
+                solutions.push(assignment.clone());
+            }
+            let mut position = 0;
+            while position < variables {
+                assignment[position] += 1;
+                if assignment[position] < 5 {
+                    break;
+                }
+                assignment[position] = 0;
+                position += 1;
+            }
+            if position == variables {
+                break;
+            }
+        }
+        let mut seed = 7u64;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % bound
+        };
+        let mut schedules: Vec<Vec<usize>> =
+            vec![vec![1, 10], vec![5, 9], vec![6, 9], vec![3, 3, 7, 7]];
+        for _ in 0..25 {
+            let calls = 2 + next(3) as usize;
+            schedules.push((0..calls).map(|_| 1 + next(12) as usize).collect());
+        }
+        for merge in [MergeHeuristic::LessRelaxed, MergeHeuristic::StateSimilarity] {
+            for schedule in &schedules {
+                let mut compiler = Compiler::new(
+                    Arc::clone(&problem),
+                    CompilationHeuristic {
+                        ordering: OrderingHeuristic::MinDomMaxLinked,
+                        merge: merge.clone(),
+                        selection: SelectHeuristic::Greedy,
+                    },
+                    &constraints,
+                );
+                for &width in schedule.iter().chain(&[usize::MAX]) {
+                    compiler.refine(width, usize::MAX);
+                    let mdd = compiler.mdd();
+                    assert!(
+                        solutions.iter().all(|solution| is_a_path(mdd, solution)),
+                        "case {case}, {merge:?}, widths {schedule:?} then {width}: a solution was lost"
+                    );
+                    assert_properties_cover_the_paths(
+                        &mut compiler,
+                        width == usize::MAX,
+                        &format!("case {case}, {merge:?}, widths {schedule:?} then {width}"),
+                    );
+                }
+                assert_eq!(
+                    compiler.mdd().count_solutions(),
+                    solutions.len().into(),
+                    "case {case}, {merge:?}, widths {schedule:?} then MAX: not exact"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn refining_in_several_calls_ends_as_exact_as_refining_once() {
+    let exact = {
+        let mut compiler = five_different_variables();
+        compiler.refine(usize::MAX, usize::MAX);
+        compiler.into_mdd()
+    };
+    let widths = |mdd: &Mdd| -> Vec<usize> {
+        (0..mdd.number_layers())
+            .map(|l| mdd.number_nodes_in_layer(l))
+            .collect()
+    };
+    for schedule in [
+        vec![1, usize::MAX],
+        vec![2, usize::MAX],
+        vec![4, usize::MAX],
+        vec![1, 10, usize::MAX],
+        vec![2, 4, 8, usize::MAX],
+        vec![3, 3, 7, 7, usize::MAX],
+        vec![2, usize::MAX, usize::MAX],
+    ] {
+        let mut compiler = five_different_variables();
+        for &width in &schedule {
+            compiler.refine(width, usize::MAX);
+        }
+        let mdd = compiler.into_mdd();
+        assert_eq!(
+            mdd.count_solutions(),
+            120u32.into(),
+            "schedule {schedule:?}"
+        );
+        assert!(
+            (0..mdd.number_layers())
+                .flat_map(|layer| mdd.nodes_in_layer(layer))
+                .all(|node| !mdd[node].is_relaxed()),
+            "schedule {schedule:?}"
+        );
+        assert!(
+            widths(&mdd)
+                .iter()
+                .zip(widths(&exact))
+                .all(|(w, e)| *w >= e)
+        );
+    }
+}
+
+#[test]
+fn the_diagram_can_be_read_between_refinements_and_taken_at_the_end() {
+    let mut compiler = five_different_variables();
+    compiler.refine(16, usize::MAX);
+    let coarse_layers = compiler.mdd().number_layers();
+    compiler.refine(usize::MAX, usize::MAX);
+    let mdd = compiler.into_mdd();
+    assert_eq!(mdd.number_layers(), coarse_layers);
+    assert_eq!(mdd.count_solutions(), 120u32.into());
+    let (mut solution, _) = mdd.get_solution().expect("the diagram is satisfiable");
+    solution.sort();
+    assert_eq!(solution, vec![0, 1, 2, 3, 4]);
+}
+
+/// A compiler of two different variables, the merge heuristic being `merge`.
+fn two_variables_with(merge: MergeHeuristic) -> Compiler {
+    let mut problem = Problem::default();
+    let x = problem.add_variable(vec![0, 1, 2]);
+    let y = problem.add_variable(vec![0, 1, 2]);
+    not_equals(&mut problem, x, y);
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::MinDomMaxLinked,
+            merge,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    )
+}
+
+#[test]
+fn most_likely_takes_the_probabilities_it_is_given() {
+    let probabilities = vec![vec![0.2, 0.3, 0.5], vec![1.0, 0.0, 0.0]];
+    let mut compiler = two_variables_with(MergeHeuristic::MostLikely(probabilities));
+    compiler.refine(1, usize::MAX);
+    assert!(!compiler.mdd().is_unsat());
+}
+
+#[test]
+#[should_panic(expected = "one row of probabilities per variable")]
+fn most_likely_needs_a_row_per_variable() {
+    two_variables_with(MergeHeuristic::MostLikely(vec![vec![0.2, 0.3, 0.5]]));
+}
+
+#[test]
+#[should_panic(expected = "they sum to")]
+fn most_likely_needs_distributions() {
+    two_variables_with(MergeHeuristic::MostLikely(vec![
+        vec![0.2, 0.3, 0.5],
+        vec![0.5, 0.5, 0.5],
+    ]));
+}
+
+#[test]
+#[should_panic(expected = "2 probabilities were given for a domain of 3 values")]
+fn most_likely_needs_a_probability_per_value() {
+    two_variables_with(MergeHeuristic::MostLikely(vec![
+        vec![0.5, 0.5],
+        vec![0.2, 0.3, 0.5],
+    ]));
+}
+
+#[test]
+fn refining_in_several_calls_gives_the_solutions_of_a_single_refinement_for_every_constraint() {
+    use crate::constraints::{among, at_least, gcc, not_equals, sum};
+    for case in 0..4 {
+        let build = || {
+            let mut problem = Problem::default();
+            let vars = problem.add_variables(6, vec![0, 1, 2, 3]);
+            let constraints = match case {
+                0 => vec![gcc(
+                    &mut problem,
+                    vars,
+                    vec![(0, 1, 2), (1, 0, 2), (2, 1, 3)],
+                )],
+                1 => vec![sum(&mut problem, vars, 9)],
+                2 => vec![
+                    crate::constraints::all_different(&mut problem, vars[..4].to_vec()),
+                    not_equals(&mut problem, vars[4], vars[5]),
+                ],
+                _ => vec![
+                    at_least(&mut problem, vars.clone(), vec![2], 2),
+                    among(&mut problem, vars, vec![0, 1], 2, 4),
+                ],
+            };
+            Compiler::new(
+                Arc::new(problem),
+                CompilationHeuristic {
+                    ordering: OrderingHeuristic::MinDomMaxLinked,
+                    merge: MergeHeuristic::LessRelaxed,
+                    selection: SelectHeuristic::Greedy,
+                },
+                &constraints,
+            )
+        };
+        let mut once = build();
+        once.refine(usize::MAX, usize::MAX);
+        let expected = once.mdd().count_solutions();
+        for schedule in [
+            vec![1, usize::MAX],
+            vec![3, usize::MAX],
+            vec![2, 5, usize::MAX],
+        ] {
+            let mut compiler = build();
+            for &width in &schedule {
+                compiler.refine(width, usize::MAX);
+            }
+            assert_eq!(
+                compiler.mdd().count_solutions(),
+                expected,
+                "case {case}, schedule {schedule:?}"
+            );
+        }
+    }
+}
+
+/// For each node, the distinct sets of values on the paths from the root to it.
+fn value_sets_of_paths(mdd: &Mdd) -> Vec<Vec<std::collections::BTreeSet<Vec<usize>>>> {
+    let mut sets: Vec<Vec<std::collections::BTreeSet<Vec<usize>>>> = (0..mdd.number_layers())
+        .map(|layer| vec![Default::default(); mdd.number_nodes_in_layer(layer)])
+        .collect();
+    sets[0][0].insert(vec![]);
+    for layer in 0..mdd.number_layers() - 1 {
+        for node in mdd.nodes_in_layer(layer) {
+            let here = sets[layer][node.1].clone();
+            for edge in mdd[node].iter_children() {
+                let NodeIndex(to_layer, to_position) = mdd[edge].to();
+                for set in &here {
+                    let mut set = set.clone();
+                    set.push(mdd[edge].assignment().0);
+                    set.sort();
+                    sets[to_layer][to_position].insert(set);
+                }
+            }
+        }
+    }
+    sets
+}
+
+#[test]
+fn a_node_is_relaxed_exactly_when_its_paths_differ_or_a_parent_is_relaxed() {
+    // The definition of an exact node: every path to it leads to the same state (for
+    // `AllDifferent`, takes the same set of values) and its parents are exact.
+    for width in [1, 2, 3, 4, 5, 6, 8, 12, 16, usize::MAX] {
+        let mut compiler = five_different_variables();
+        compiler.refine(width, usize::MAX);
+        let mdd = compiler.mdd();
+        let sets = value_sets_of_paths(mdd);
+        let mut expected: Vec<Vec<bool>> = vec![];
+        for layer in 0..mdd.number_layers() {
+            let relaxed = mdd
+                .nodes_in_layer(layer)
+                .map(|node| {
+                    layer != 0
+                        && (sets[layer][node.1].len() > 1
+                            || mdd[node]
+                                .iter_parents()
+                                .any(|edge| expected[layer - 1][mdd[edge].from().1]))
+                })
+                .collect();
+            expected.push(relaxed);
+        }
+        for (layer, expected_in_layer) in expected.iter().enumerate() {
+            for node in mdd.nodes_in_layer(layer) {
+                assert_eq!(
+                    mdd[node].is_relaxed(),
+                    expected_in_layer[node.1],
+                    "width {width}, node {node:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_handed_over_diagram_is_compacted() {
+    // The readers of a finished diagram walk the listed nodes and edges: whatever `clean`
+    // skipped during the refinement, the end of it must compact everything.
+    for width in [1, 3, usize::MAX] {
+        let mut compiler = five_different_variables();
+        compiler.refine(width, 2);
+        let mdd = &compiler.mdd;
+        assert_eq!(mdd.stale_nodes, 0, "width {width}");
+        assert_eq!(mdd.stale_edges, 0, "width {width}");
+        assert_eq!(
+            mdd.active_nodes,
+            mdd.nodes.iter().map(|layer| layer.len()).sum::<usize>()
+        );
+        assert_eq!(
+            mdd.active_edges,
+            mdd.edges.iter().map(|layer| layer.len()).sum::<usize>()
+        );
+    }
+}
+
+#[test]
+fn an_exact_diagram_has_no_relaxed_node() {
+    let mut compiler = five_different_variables();
+    compiler.refine(usize::MAX, usize::MAX);
+    let mdd = compiler.mdd();
+    assert!(
+        (0..mdd.number_layers())
+            .flat_map(|layer| mdd.nodes_in_layer(layer))
+            .all(|node| !mdd[node].is_relaxed())
+    );
+}
+
+/// A diagram of two `NotEquals`, refined: several nodes per layer.
+fn small_compiler() -> Compiler {
+    use crate::constraints::not_equals;
+    let mut problem = Problem::default();
+    let x = problem.add_variables(3, vec![0, 1, 2]);
+    not_equals(&mut problem, x[0], x[1]);
+    not_equals(&mut problem, x[1], x[2]);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let mut compiler = Compiler::new(
+        Arc::new(problem),
+        CompilationHeuristic::default(),
+        &constraints,
+    );
+    compiler.refine(usize::MAX, usize::MAX);
+    compiler
+}
+
+#[test]
+fn the_invariants_hold_after_refining() {
+    small_compiler().check_invariants();
+}
+
+#[test]
+#[should_panic(expected = "node counters")]
+fn the_invariant_check_notices_a_wrong_count() {
+    let mut compiler = small_compiler();
+    compiler.mdd.active_nodes += 1;
+    compiler.check_invariants();
+}
+
+#[test]
+#[should_panic(expected = "stale row hash")]
+fn the_invariant_check_notices_a_stale_row_hash() {
+    let mut compiler = small_compiler();
+    compiler.row_hashes[1][0] = 12345;
+    compiler.check_invariants();
+}
+
+#[test]
+#[should_panic(expected = "max_width must be at least 1")]
+fn refining_to_a_width_of_zero_is_refused() {
+    small_compiler().refine(0, 1);
+}
+
+#[test]
+fn every_kind_of_constraint_has_its_own_number() {
+    use crate::constraints::*;
+    // One constraint of each kind; `kind_number` must tell them all apart, and count them.
+    let mut problem = Problem::default();
+    let x = problem.add_variables(3, vec![0, 1, 2]);
+    all_different(&mut problem, x.clone());
+    among(&mut problem, x.clone(), vec![0], 0, 2);
+    at_least(&mut problem, x.clone(), vec![0], 1);
+    disjunctive(
+        &mut problem,
+        x.clone(),
+        vec![0; 3],
+        vec![9; 3],
+        vec![1; 3],
+        None,
+        None,
+        false,
+    );
+    gcc(&mut problem, x.clone(), vec![(0, 0, 1)]);
+    not_equals(&mut problem, x[0], x[1]);
+    regular(&mut problem, x.clone(), vec![vec![Some(0); 3]], 0, vec![0]);
+    sum(&mut problem, x.clone(), 3);
+    table(&mut problem, x.clone(), vec![vec![0, 1, 2]]);
+    let mut numbers: Vec<usize> = problem
+        .iter_constraints()
+        .map(|c| super::kind_number(problem[c].as_ref()).expect("a known kind"))
+        .collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, (0..super::NUMBER_KINDS).collect::<Vec<_>>());
+}
+
+#[test]
+fn refining_goes_on_when_settling_only_tightens_properties() {
+    // Found by `tests/brute_force.rs` (regular, seed 187); order [1, 3, 4, 5, 0, 6, 2]. Settling
+    // tightened the properties without removing a node or an edge, so `refine` stopped,
+    // leaving a node that mixes x4 = 0 and x4 = 1 although they allow different values of x2:
+    // the exact diagram had 10 paths for 8 solutions.
+    use crate::constraints::regular;
+    let mut problem = Problem::default();
+    let v = problem.add_variables(7, vec![0, 1, 2]);
+    let automaton = vec![
+        vec![Some(1), Some(0), Some(2)],
+        vec![Some(1), None, Some(2)],
+        vec![Some(3), None, Some(0)],
+        vec![Some(0), Some(2), Some(3)],
+    ];
+    regular(&mut problem, vec![v[3], v[5], v[0]], automaton, 0, vec![0]);
+    let automaton = vec![vec![Some(1), None, None], vec![Some(1), Some(0), Some(0)]];
+    regular(
+        &mut problem,
+        vec![v[1], v[3], v[0], v[6], v[2]],
+        automaton,
+        0,
+        vec![0],
+    );
+    let automaton = vec![
+        vec![Some(1), Some(0), None],
+        vec![Some(0), Some(1), Some(1)],
+    ];
+    regular(
+        &mut problem,
+        vec![v[1], v[4], v[6], v[2]],
+        automaton,
+        0,
+        vec![0, 1],
+    );
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let mut compiler = Compiler::new(
+        Arc::new(problem),
+        CompilationHeuristic::default(),
+        &constraints,
+    );
+    compiler.refine(usize::MAX, usize::MAX);
+    assert_eq!(compiler.mdd().count_solutions(), BigUint::from(8u32));
+}
+
+#[test]
+fn the_live_layers_follow_the_scope_layers_of_the_order() {
+    // `NotEquals(vars[3], vars[1])`, branched in the order [3, 1]: the constraint is in scope
+    // at layers 0 and 1, so its properties are live at layer 1 only (a scope layer above,
+    // and one at or below), and the full bottom-up pass visits it at layers 0 and 1.
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(4, vec![0, 1, 2]);
+    let constraint = not_equals(&mut problem, vars[3], vars[1]);
+    let compiler = Compiler::new(
+        Arc::new(problem),
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::Custom(vec![3, 1]),
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &[constraint],
+    );
+    let position = ConstraintIndex(0);
+    let live: Vec<_> = (0..3)
+        .map(|layer| compiler.live_constraints(layer))
+        .collect();
+    assert_eq!(live, vec![vec![], vec![position], vec![]]);
+    assert_eq!(
+        compiler.full_pass,
+        vec![vec![position], vec![position], vec![]]
+    );
+}
+
+#[test]
+fn only_the_live_properties_are_stored() {
+    // `AllDifferent` over all the variables (layers 0 to 5) and `NotEquals(vars[1],
+    // vars[4])`. The latter is live at layers 2 to 4 only: above, nothing of it is assigned
+    // yet; below, it is settled. Its rows are empty elsewhere, at every width, and the
+    // diagram is still exact once fully refined.
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(6, vec![0, 1, 2, 3, 4, 5]);
+    let all_different_constraint = all_different(&mut problem, vars.clone());
+    let not_equals_constraint = not_equals(&mut problem, vars[1], vars[4]);
+    let mut compiler = Compiler::new(
+        Arc::new(problem),
+        CompilationHeuristic {
+            ordering: OrderingHeuristic::Custom(vec![0, 1, 2, 3, 4, 5]),
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &[all_different_constraint, not_equals_constraint],
+    );
+    for width in [1, 2, 10, usize::MAX] {
+        compiler.refine(width, usize::MAX);
+        let (group_index, _) = compiler.locate[1];
+        group!(&compiler.groups[group_index], |group| {
+            for layer in 0..compiler.mdd.number_layers() {
+                let live = (2..=4).contains(&layer);
+                assert_eq!(group.width(layer), usize::from(live), "layer {layer}");
+                let stored = compiler.mdd.nodes[layer].len() * usize::from(live);
+                assert_eq!(group.top_down[layer].len(), stored, "layer {layer}");
+                assert_eq!(group.bottom_up[layer].len(), stored, "layer {layer}");
+            }
+        });
+    }
+    // 6! permutations, of which those with vars[1] != vars[4]: all of them.
+    assert_eq!(compiler.mdd().count_solutions().to_string(), "720");
+}
+
+#[test]
+fn splitting_does_not_leave_the_property_tables_oversized() {
+    // A 6-colouring of a 12-cycle with chords: at width 3, nodes with up to 18 parent
+    // edges are split, so every split pushes several copies into each table. Once a layer
+    // is merged back, its vectors must not keep the capacity of the split (see
+    // `compact_around`).
+    let mut problem = Problem::default();
+    let vars = problem.add_variables(12, (0..6).collect());
+    for i in 0..12 {
+        not_equals(&mut problem, vars[i], vars[(i + 1) % 12]);
+        not_equals(&mut problem, vars[i], vars[(i + 5) % 12]);
+    }
+    let constraints: Vec<_> = problem.iter_constraints().collect();
+    let mut compiler = Compiler::new(
+        Arc::new(problem),
+        CompilationHeuristic::default(),
+        &constraints,
+    );
+    compiler.refine(3, usize::MAX);
+    for kind in &compiler.groups {
+        group!(kind, |group| {
+            for (layer, vector) in group.top_down.iter().chain(&group.bottom_up).enumerate() {
+                assert!(
+                    vector.capacity()
+                        <= 4 * vector
+                            .len()
+                            .max(4 * group.width(layer % group.top_down.len()).max(1)),
+                    "a vector of layer {} holds {} properties in a capacity of {}",
+                    layer % group.top_down.len(),
+                    vector.len(),
+                    vector.capacity()
+                );
+            }
+        });
+    }
+}
