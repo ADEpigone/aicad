@@ -24,8 +24,9 @@
 //!   are always `NodeIndex(0, 0)` and `NodeIndex(last_layer, 0)`;
 //! - an unsatisfiable diagram holds nothing: it has no layer at all, and has neither root nor sink;
 //! - every node and edge present is active (the diagram has been cleaned), and an edge goes from
-//!   a layer to the next one. It means that the compiler *must* clean the diagram at some point
-//!   during the compilation process.
+//!   a layer to the next one. While the compiler works, deactivated ones may wait for `clean`
+//!   (see `Compiler::clean`), but the compiler *must* clean before the diagram is read outside
+//!   of it.
 
 use super::*;
 use crate::modelling::*;
@@ -44,6 +45,15 @@ pub struct Mdd {
     pub(super) edges: Vec<Vec<Edge>>,
     /// Variable branched on at each layer.
     pub(super) order: Vec<VariableIndex>,
+    /// Active and stale (deactivated, waiting for `clean`) nodes. The compiler compacts only
+    /// when the stale ones pay for it; see `Compiler::clean`.
+    pub(super) active_nodes: usize,
+    /// Deactivated nodes not yet dropped by a clean.
+    pub(super) stale_nodes: usize,
+    /// Active edges; same purpose as the node counters.
+    pub(super) active_edges: usize,
+    /// Deactivated edges not yet dropped by a clean; the walks of the folds pay for these.
+    pub(super) stale_edges: usize,
 }
 
 impl Mdd {
@@ -55,6 +65,10 @@ impl Mdd {
             nodes: vec![vec![]; number_layers + 1],
             edges: vec![vec![]; number_layers],
             order: vec![],
+            active_nodes: 0,
+            stale_nodes: 0,
+            active_edges: 0,
+            stale_edges: 0,
         }
     }
 
@@ -62,11 +76,17 @@ impl Mdd {
     /// the code that reads diagrams on shapes that the compiler never produces.
     #[cfg(test)]
     pub(crate) fn from_parts(nodes: Vec<Vec<Node>>, edges: Vec<Vec<Edge>>) -> Self {
+        let active_nodes = nodes.iter().map(|layer| layer.len()).sum();
+        let active_edges = edges.iter().map(|layer| layer.len()).sum();
         Self {
             problem: Arc::new(Problem::default()),
             nodes,
             edges,
             order: vec![],
+            active_nodes,
+            stale_nodes: 0,
+            active_edges,
+            stale_edges: 0,
         }
     }
 
@@ -87,6 +107,10 @@ impl Mdd {
         self.nodes.clear();
         self.edges.clear();
         self.order.clear();
+        self.active_nodes = 0;
+        self.stale_nodes = 0;
+        self.active_edges = 0;
+        self.stale_edges = 0;
     }
 
     /// Number of layers, the sink's included; 0 for an unsatisfiable diagram.
@@ -234,6 +258,7 @@ impl Mdd {
     /// stays listed by its endpoints until `Compiler::clean` drops it, so unlinking costs O(1);
     /// traversals that must see only live edges filter on `is_active`. Does nothing if the edge
     /// is already deactivated.
+    /// Deactivates `edge`, moving one edge from the active to the stale counter.
     pub(crate) fn deactivate_edge(&mut self, edge: EdgeIndex) {
         if !self[edge].is_active() {
             return;
@@ -242,6 +267,18 @@ impl Mdd {
         self[edge].deactivate();
         self[from].lose_child_edge();
         self[to].lose_parent_edge();
+        self.active_edges -= 1;
+        self.stale_edges += 1;
+    }
+
+    /// Deactivates `node`, moving one node from the active to the stale counter.
+    pub(crate) fn deactivate_node(&mut self, node: NodeIndex) {
+        if !self[node].is_active() {
+            return;
+        }
+        self[node].deactivate();
+        self.active_nodes -= 1;
+        self.stale_nodes += 1;
     }
 }
 
@@ -432,6 +469,20 @@ mod tests {
             edges[from.0].push(Edge::new(from, to, ValueIndex(value)));
         }
         Mdd::from_parts(nodes, edges)
+    }
+
+    #[test]
+    fn the_counters_follow_the_deactivations() {
+        let mut mdd = fork([[false; 2]; 2]);
+        assert_eq!((mdd.active_nodes, mdd.stale_nodes), (6, 0));
+        assert_eq!((mdd.active_edges, mdd.stale_edges), (6, 0));
+        mdd.deactivate_edge(EdgeIndex(0, 0));
+        mdd.deactivate_edge(EdgeIndex(0, 0)); // idempotent
+        assert_eq!((mdd.active_nodes, mdd.stale_nodes), (6, 0));
+        assert_eq!((mdd.active_edges, mdd.stale_edges), (5, 1));
+        mdd.deactivate_node(NodeIndex(1, 0));
+        assert_eq!((mdd.active_nodes, mdd.stale_nodes), (5, 1));
+        assert_eq!((mdd.active_edges, mdd.stale_edges), (5, 1));
     }
 
     #[test]

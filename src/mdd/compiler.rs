@@ -142,6 +142,12 @@
 //! the properties and the edges, then rewrites every `NodeIndex` and `EdgeIndex` stored in
 //! nodes and edges with the new positions.
 //!
+//! `clean` runs on pressure, not on a schedule: it compacts only once the stale nodes or edges
+//! exceed a fraction of the active ones (`CLEAN_FRACTION`, as CUDD collects only past a dead
+//! fraction of its node table). Everything skips the stale entries, so leaving them costs walks,
+//! not correctness. The points that hand a diagram to readers that walk the listed nodes and
+//! edges (`Compiler::new`, the end of `refine`) compact unconditionally.
+//!
 //! ## Unsatisfiability
 //!
 //! If propagation removes the root or the sink, the constraints have no solution. `Compiler::unsat`
@@ -175,9 +181,9 @@ use crate::modelling::*;
 
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::BinaryHeap;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -446,6 +452,12 @@ macro_rules! compiled {
     };
 }
 
+/// `clean` compacts once the stale nodes or edges exceed 1/2 of the active ones. A pressure
+/// threshold, as the decision-diagram packages use (CUDD collects only past a dead fraction of
+/// its node table): the cost of a collection must buy a proportional reduction of the walks that
+/// pay for the stale entries. Tuned on the gcol instances: 1/2 beat 1/4 and 1/8 there.
+const CLEAN_FRACTION: usize = 2;
+
 /// What makes two nodes of a layer interchangeable: all their top-down and bottom-up properties
 /// are equal. `Compiler::collapse` merges the nodes that share a key, which does not relax the
 /// diagram. The key does not own the properties: it names a node of a layer of the compiler it
@@ -586,7 +598,7 @@ fn remove_node(mdd: &mut Mdd, node: NodeIndex) {
     if !mdd[node].is_active() {
         return;
     }
-    mdd[node].deactivate();
+    mdd.deactivate_node(node);
     for i in 0..mdd[node].number_listed_parents() {
         let edge = mdd[node].parent_edge_at(i);
         let parent = mdd[edge].from();
@@ -756,7 +768,7 @@ impl Compiler {
             compiler.unsat();
             return compiler;
         }
-        compiler.clean();
+        compiler.force_clean();
         for layer in 0..compiler.mdd.number_layers() {
             compiler.update_exactness(layer);
         }
@@ -844,6 +856,7 @@ impl Compiler {
         let node = Node::new(layer, index_in_layer, false);
         let index = NodeIndex(layer, index_in_layer);
         self.mdd.nodes[layer].push(node);
+        self.mdd.active_nodes += 1;
 
         let is_root = layer == 0;
         let is_sink = layer == self.mdd.number_layers() - 1;
@@ -862,6 +875,7 @@ impl Compiler {
         self.mdd[to].add_parent_edge(edge_index);
         let edge = Edge::new(from, to, assignment);
         self.mdd.edges[layer].push(edge);
+        self.mdd.active_edges += 1;
     }
 
     /// Number of constraints compiled in this diagram.
@@ -974,6 +988,8 @@ impl Compiler {
                 }
             }
         }
+        // Handover: the readers of a finished diagram walk its listed nodes and edges.
+        self.force_clean();
     }
 
     /// Recompute every properties based on the actual paths encoded in the MDD and tightens it.
@@ -1520,7 +1536,7 @@ impl Compiler {
                     tables.merge_nodes(from.0, from.1, into.1);
                 });
             }
-            self.mdd[from].deactivate();
+            self.mdd.deactivate_node(from);
             absorbed.insert(from, into);
         }
         took_over
@@ -1571,10 +1587,28 @@ impl Compiler {
     /// vector (nodes, edges, properties), and rewrites the indices stored in the nodes and edges.
     /// The root and the sink are kept even if inactive. See the module documentation.
     ///
+    /// The renumbering is a full pass over the diagram, so it only pays for itself when enough
+    /// has accumulated: `clean` compacts only when the stale nodes or edges exceed
+    /// [`CLEAN_FRACTION`] of the active ones, and does nothing otherwise. The call sites that
+    /// hand a diagram to its readers use [`Compiler::force_clean`], which always compacts.
+    ///
     /// Renumbering is layer-local and dense (survivors keep their relative order), so the
     /// old-to-new positions are held as a vector of optional positions per layer rather than a
     /// hash map: one indexed read per rewritten index instead of a hashed lookup.
     fn clean(&mut self) {
+        // Everything skips the stale entries, so leaving them in place costs walks, not
+        // correctness; collect once they are a sizeable part of the diagram.
+        if self.mdd.stale_edges * CLEAN_FRACTION <= self.mdd.active_edges
+            && self.mdd.stale_nodes * CLEAN_FRACTION <= self.mdd.active_nodes
+        {
+            return;
+        }
+        self.force_clean();
+    }
+
+    /// [`Compiler::clean`], without the threshold: for the points where a diagram is handed to
+    /// readers that walk the listed nodes and edges (`Compiler::new`, the end of `refine`).
+    fn force_clean(&mut self) {
         let mut node_remap: Vec<Vec<Option<usize>>> = self
             .mdd
             .nodes
@@ -1678,6 +1712,10 @@ impl Compiler {
                 }
             }
         }
+        self.mdd.active_nodes = self.mdd.nodes.iter().map(|layer| layer.len()).sum();
+        self.mdd.stale_nodes = 0;
+        self.mdd.active_edges = self.mdd.edges.iter().map(|layer| layer.len()).sum();
+        self.mdd.stale_edges = 0;
     }
 
     /// Appends to `out` the coordinates that place the properties of `node` in the state space
@@ -2753,10 +2791,12 @@ pub mod test_mdd {
                     .all(|node| !mdd[node].is_relaxed()),
                 "schedule {schedule:?}"
             );
-            assert!(widths(&mdd)
-                .iter()
-                .zip(widths(&exact))
-                .all(|(w, e)| *w >= e));
+            assert!(
+                widths(&mdd)
+                    .iter()
+                    .zip(widths(&exact))
+                    .all(|(w, e)| *w >= e)
+            );
         }
     }
 
@@ -2938,13 +2978,36 @@ pub mod test_mdd {
     }
 
     #[test]
+    fn the_handed_over_diagram_is_compacted() {
+        // The readers of a finished diagram walk the listed nodes and edges: whatever `clean`
+        // skipped during the refinement, the end of it must compact everything.
+        for width in [1, 3, usize::MAX] {
+            let mut compiler = five_different_variables();
+            compiler.refine(width, 2);
+            let mdd = &compiler.mdd;
+            assert_eq!(mdd.stale_nodes, 0, "width {width}");
+            assert_eq!(mdd.stale_edges, 0, "width {width}");
+            assert_eq!(
+                mdd.active_nodes,
+                mdd.nodes.iter().map(|layer| layer.len()).sum::<usize>()
+            );
+            assert_eq!(
+                mdd.active_edges,
+                mdd.edges.iter().map(|layer| layer.len()).sum::<usize>()
+            );
+        }
+    }
+
+    #[test]
     fn an_exact_diagram_has_no_relaxed_node() {
         let mut compiler = five_different_variables();
         compiler.refine(usize::MAX, usize::MAX);
         let mdd = compiler.mdd();
-        assert!((0..mdd.number_layers())
-            .flat_map(|layer| mdd.nodes_in_layer(layer))
-            .all(|node| !mdd[node].is_relaxed()));
+        assert!(
+            (0..mdd.number_layers())
+                .flat_map(|layer| mdd.nodes_in_layer(layer))
+                .all(|node| !mdd[node].is_relaxed())
+        );
     }
 
     #[test]
