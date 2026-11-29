@@ -133,18 +133,14 @@ impl Node {
         self.active_parents -= 1;
     }
 
-    /// Rewrites the parent list to list only `edge`, which must be active and listed. Used by
-    /// `split_node`: the node keeps its first active parent edge, and the others have been
-    /// deactivated (so the count is already down to one) but still wait in the list.
-    pub(crate) fn keep_only_parent_edge(&mut self, edge: EdgeIndex) {
-        let position = self
-            .parents_edges
-            .iter()
-            .position(|&e| e == edge)
-            .expect("the kept parent edge is listed");
-        self.parents_edges.swap(0, position);
-        self.parents_edges.truncate(1);
-        debug_assert_eq!(self.active_parents, 1);
+    /// Rewrites the parent list to list exactly `edges`, in that order: they must be the node's
+    /// active parent edges. Used by `split_node`, whose deactivated parent edges still wait in the
+    /// list (the count is already down to the active ones).
+    pub(crate) fn keep_only_parent_edges(&mut self, edges: &[EdgeIndex]) {
+        debug_assert!(edges.iter().all(|edge| self.parents_edges.contains(edge)));
+        debug_assert_eq!(self.active_parents as usize, edges.len());
+        self.parents_edges.clear();
+        self.parents_edges.extend_from_slice(edges);
     }
 
     /// Marks the node as removed. It stays in its layer until `Mdd::clean`.
@@ -303,7 +299,7 @@ mod tests {
         let mut node = node_with(&[e(0, 1), e(0, 2), e(0, 3)], &[]);
         node.lose_parent_edge();
         node.lose_parent_edge();
-        node.keep_only_parent_edge(e(0, 3));
+        node.keep_only_parent_edges(&[e(0, 3)]);
         assert_eq!(node.number_parents(), 1);
         assert_eq!(node.iter_parents().collect::<Vec<_>>(), vec![e(0, 3)]);
     }

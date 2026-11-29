@@ -1195,12 +1195,24 @@ impl Compiler {
         false
     }
 
-    /// Splits `node` into one node per active parent edge, and returns them (the original first).
-    /// The original keeps its first active parent edge, and each other active parent edge is
-    /// deactivated and replaced by a new edge, with the same value, into a new node that has a
-    /// copy of every active child edge of the original. The properties of the new nodes
-    /// are not computed here: they start at the identity, and the caller must flag them and
-    /// propagate.
+    /// Splits `node` by the top-down property its parent edges bring, and returns the nodes it
+    /// leaves (the original first). Parent edges that bring the same property, for every
+    /// constraint of the node's top-down window, form a class; the class of the first active
+    /// parent edge stays on the original node, and every other class gets one new node with a copy
+    /// of every active child edge of the original. Each parent edge but the first is deactivated
+    /// and replaced by a new edge, with the same value, into its class's node. The properties of
+    /// the new nodes are not computed here: they start at the identity, and the caller must flag
+    /// them and propagate.
+    ///
+    /// One node per class rather than per parent edge: the copies of a class would get equal
+    /// top-down properties, and the same children so equal bottom-up ones, so `collapse` would
+    /// merge them right back, but only after each had been pushed into the table of every
+    /// constraint, propagated and merged. The diagram is the same as with one copy per parent
+    /// edge followed by `collapse`: the class nodes come in the order the first copy of each
+    /// class would have, and every node lists its edges in the order the merges would have
+    /// left them (see "Refinement" in the module documentation). This follows the refinement of
+    /// Hadžić et al. (CP 2008), which splits a node by the equivalence classes of its incoming
+    /// partial assignments.
     fn split_node(&mut self, node: NodeIndex) -> Vec<NodeIndex> {
         let mut nodes = vec![node];
         let NodeIndex(layer, _) = node;
@@ -1210,27 +1222,109 @@ impl Compiler {
             .map(|i| self.mdd[node].parent_edge_at(i))
             .filter(|&edge| self.mdd[edge].is_active())
             .collect::<Vec<EdgeIndex>>();
+        let Some(&first) = parent_edges.first() else {
+            return nodes;
+        };
         let outgoing_assignments = self.mdd[node]
             .iter_children()
             .filter(|&edge| self.mdd[edge].is_active())
             .map(|edge| (self.mdd[edge].to(), self.mdd[edge].assignment()))
             .collect::<Vec<(NodeIndex, ValueIndex)>>();
-        // Same order as before: the copies are created from the last parent edge to the second.
+        // The classes found so far: the hash of the property their edges bring, an edge of the
+        // class to compare with, and the node that receives them. The first is the original's.
+        let mut classes: Vec<(u64, EdgeIndex, NodeIndex)> =
+            vec![(self.through_edge_hash(first, layer), first, node)];
+        let mut by_hash = FxHashMap::<u64, Vec<usize>>::default();
+        by_hash.entry(classes[0].0).or_default().push(0);
+        // Same order as one copy per edge: from the last parent edge to the second.
         for &edge in parent_edges.iter().skip(1).rev() {
-            let new_node = self.add_node(layer);
-            nodes.push(new_node);
+            let hash = self.through_edge_hash(edge, layer);
+            let candidates = by_hash.get(&hash).cloned().unwrap_or_default();
+            let existing = candidates
+                .into_iter()
+                .find(|&class| self.same_through_edge(classes[class].1, edge, layer));
+            let target = match existing {
+                Some(class) => classes[class].2,
+                None => {
+                    let new_node = self.add_node(layer);
+                    nodes.push(new_node);
+                    for (child, outgoing_assignment) in outgoing_assignments.iter().copied() {
+                        self.add_edge(layer, new_node, child, outgoing_assignment);
+                    }
+                    by_hash.entry(hash).or_default().push(classes.len());
+                    classes.push((hash, edge, new_node));
+                    new_node
+                }
+            };
             let from = self.mdd[edge].from();
             let assignment = self.mdd[edge].assignment();
-            self.add_edge(layer - 1, from, new_node, assignment);
-            for (child, outgoing_assignment) in outgoing_assignments.iter().copied() {
-                self.add_edge(layer, new_node, child, outgoing_assignment);
-            }
+            self.add_edge(layer - 1, from, target, assignment);
             self.mdd.deactivate_edge(edge);
         }
-        if let Some(&first) = parent_edges.first() {
-            self.mdd[node].keep_only_parent_edge(first);
-        }
+        // The original keeps its first parent edge, then the new edges of its class in the order
+        // they were made (the deactivated ones are dropped from its list).
+        let kept: Vec<EdgeIndex> = (0..self.mdd[node].number_listed_parents())
+            .map(|i| self.mdd[node].parent_edge_at(i))
+            .filter(|&edge| self.mdd[edge].is_active())
+            .collect();
+        debug_assert_eq!(kept.first(), Some(&first));
+        self.mdd[node].keep_only_parent_edges(&kept);
         nodes
+    }
+
+    /// Writes into the scratch property of each constraint of the top-down window of `layer` the
+    /// property that the parent edge `edge` (into `layer`) brings to its child, and returns a hash
+    /// of them all. Two edges that bring equal properties have equal hashes.
+    fn through_edge_hash(&mut self, edge: EdgeIndex, layer: usize) -> u64 {
+        let NodeIndex(source_layer, source_index) = self.mdd[edge].from();
+        let variable = self.mdd.order[source_layer];
+        let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
+        let mut hasher = DefaultHasher::new();
+        for &constraint_index in &self.top_down_window[layer] {
+            compiled!(mut self.constraints, constraint_index, |tables| {
+                let in_scope = tables.propagator.is_layer_in_scope(source_layer);
+                tables.propagator.set_identity(&mut tables.scratch);
+                tables.scratch.update(
+                    &tables.top_down[source_layer][source_index],
+                    assignment,
+                    in_scope,
+                );
+                tables.scratch.hash(&mut hasher);
+            });
+        }
+        hasher.finish()
+    }
+
+    /// True if the parent edges `a` and `b` (into `layer`) bring equal properties for every
+    /// constraint of the top-down window of `layer`, as `collapse` compares them.
+    fn same_through_edge(&mut self, a: EdgeIndex, b: EdgeIndex, layer: usize) -> bool {
+        let through = |mdd: &Mdd, edge: EdgeIndex| {
+            let NodeIndex(source_layer, source_index) = mdd[edge].from();
+            let variable = mdd.order[source_layer];
+            let assignment = mdd.problem[variable].value(mdd[edge].assignment());
+            (source_layer, source_index, assignment)
+        };
+        let (a_layer, a_index, a_value) = through(&self.mdd, a);
+        let (b_layer, b_index, b_value) = through(&self.mdd, b);
+        for &constraint_index in &self.top_down_window[layer] {
+            let equal = compiled!(mut self.constraints, constraint_index, |tables| {
+                tables.propagator.set_identity(&mut tables.split_scratch);
+                let in_scope = tables.propagator.is_layer_in_scope(a_layer);
+                tables
+                    .split_scratch
+                    .update(&tables.top_down[a_layer][a_index], a_value, in_scope);
+                tables.propagator.set_identity(&mut tables.scratch);
+                let in_scope = tables.propagator.is_layer_in_scope(b_layer);
+                tables
+                    .scratch
+                    .update(&tables.top_down[b_layer][b_index], b_value, in_scope);
+                tables.scratch == tables.split_scratch
+            });
+            if !equal {
+                return false;
+            }
+        }
+        true
     }
 
     /// Recomputes every node's top-down and bottom-up constraint properties, then removes any
