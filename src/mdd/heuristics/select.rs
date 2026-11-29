@@ -19,13 +19,12 @@ pub enum SelectHeuristic {
 
 impl SelectHeuristic {
     /// The node of `layer` to split next, or `None` if the layer has no splittable node.
-    pub(crate) fn select_node(&self, compiler: &Compiler, layer: usize) -> Option<NodeIndex> {
-        let mdd = compiler.mdd();
+    pub(crate) fn select_node(&self, compiler: &mut Compiler, layer: usize) -> Option<NodeIndex> {
         match self {
             Self::Greedy => {
-                for index in 0..mdd.number_nodes_in_layer(layer) {
+                for index in 0..compiler.mdd().number_nodes_in_layer(layer) {
                     let node = NodeIndex(layer, index);
-                    if mdd[node].is_active() && compiler.is_splittable(node) {
+                    if compiler.mdd()[node].is_active() && compiler.is_splittable(node) {
                         return Some(node);
                     }
                 }
@@ -61,16 +60,16 @@ mod tests {
 
     #[test]
     fn it_names_a_splittable_node_of_the_layer_while_the_diagram_is_coarse() {
-        let compiler = all_different_mdd();
-        let mdd = compiler.mdd();
-        let selected: Vec<_> = (1..mdd.number_layers() - 1)
-            .filter_map(|layer| SelectHeuristic::Greedy.select_node(&compiler, layer))
+        let mut compiler = all_different_mdd();
+        let number_layers = compiler.mdd().number_layers();
+        let selected: Vec<_> = (1..number_layers - 1)
+            .filter_map(|layer| SelectHeuristic::Greedy.select_node(&mut compiler, layer))
             .collect();
         assert!(!selected.is_empty());
         for node in selected {
-            assert!(compiler.is_splittable(node) && mdd[node].is_active());
+            assert!(compiler.is_splittable(node) && compiler.mdd()[node].is_active());
             // A node that mixes states is relaxed.
-            assert!(mdd[node].is_relaxed());
+            assert!(compiler.mdd()[node].is_relaxed());
         }
     }
 
@@ -78,19 +77,20 @@ mod tests {
     fn it_finds_nothing_to_split_once_the_diagram_is_exact() {
         let mut compiler = all_different_mdd();
         compiler.refine(usize::MAX, usize::MAX);
-        let mdd = compiler.mdd();
-        for layer in 0..mdd.number_layers() {
-            assert_eq!(SelectHeuristic::Greedy.select_node(&compiler, layer), None);
+        for layer in 0..compiler.mdd().number_layers() {
+            assert_eq!(
+                SelectHeuristic::Greedy.select_node(&mut compiler, layer),
+                None
+            );
         }
     }
 
     #[test]
     fn it_takes_the_first_splittable_node_by_position() {
-        let compiler = all_different_mdd();
-        let mdd = compiler.mdd();
-        for layer in 1..mdd.number_layers() - 1 {
+        let mut compiler = all_different_mdd();
+        for layer in 1..compiler.mdd().number_layers() - 1 {
             if let Some(NodeIndex(_, position)) =
-                SelectHeuristic::Greedy.select_node(&compiler, layer)
+                SelectHeuristic::Greedy.select_node(&mut compiler, layer)
             {
                 assert!((0..position).all(|p| !compiler.is_splittable(NodeIndex(layer, p))));
             }

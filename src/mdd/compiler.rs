@@ -306,6 +306,9 @@ struct Tables<C: Propagator> {
     bottom_up: Vec<Vec<C::Property>>,
     /// Spare property the folds are computed into.
     scratch: C::Property,
+    /// Second spare property `is_splittable` compares the parents into: the first parent's
+    /// through-edge property, against which the others are checked.
+    split_scratch: C::Property,
     /// The property every node starts with below the constraint's window (see
     /// [`Compiler::top_down_window`]): the identity updated once with the empty path, which is what
     /// folding the empty path through out-of-scope edges computes, at every such layer. Boxed to
@@ -328,11 +331,13 @@ impl<C: Propagator> Tables<C> {
         top_down_seed.update(&propagator.empty_property(), 0, false);
         let mut bottom_up_seed = propagator.identity_property();
         bottom_up_seed.update_backward(&propagator.empty_property_backward(), 0, false);
+        let split_scratch = propagator.identity_property();
         Self {
             propagator,
             top_down: vec![Vec::new(); number_layers + 1],
             bottom_up: vec![Vec::new(); number_layers + 1],
             scratch,
+            split_scratch,
             top_down_seed: Box::new(top_down_seed),
             bottom_up_seed: Box::new(bottom_up_seed),
         }
@@ -569,26 +574,6 @@ fn filter_invalid_edges<C: Propagator>(
             remove_node(mdd, child);
         }
     }
-}
-
-/// Folds into `scratch` the top-down property that the parent edge `edge` brings to its child:
-/// the identity of the constraint updated with the parent's own top-down property and the edge's
-/// value. Folding the properties of all the parent edges of a node gives its property. Used by
-/// `is_splittable`, which only reads the tables.
-fn property_through_edge<C: Propagator>(
-    propagator: &C,
-    top_down: &[Vec<C::Property>],
-    mdd: &Mdd,
-    edge: EdgeIndex,
-    scratch: &mut C::Property,
-) {
-    let NodeIndex(source_layer, source_index) = mdd[edge].from();
-    let variable = mdd.order[source_layer];
-    let assignment = mdd.problem[variable].value(mdd[edge].assignment());
-    let in_scope = propagator.is_layer_in_scope(source_layer);
-    propagator.set_identity(scratch);
-    let parent_property = &top_down[source_layer][source_index];
-    scratch.update(parent_property, assignment, in_scope);
 }
 
 /// Deactivates `node` and all its listed edges, then removes in turn every neighbour left without
@@ -1113,42 +1098,42 @@ impl Compiler {
     /// The heuristic that selects the node to split only chooses among these. A node whose
     /// parents agree, or that has a single parent, gains nothing from a split: its copies would
     /// have the same properties, and `collapse` would merge them back.
-    pub(crate) fn is_splittable(&self, node: NodeIndex) -> bool {
+    pub(crate) fn is_splittable(&mut self, node: NodeIndex) -> bool {
         if self.mdd[node].number_parents() < 2 {
             return false;
         }
         // Out of a constraint's window, every parent brings the same seed-derived property, so
-        // the constraint cannot make the node splittable: only its window matters here.
-        for &constraint_index in &self.top_down_window[node.0] {
-            let splittable = compiled!(self.constraints, constraint_index, |tables| {
-                let mut scratch = tables.propagator.identity_property();
-                let mut parents = self.mdd[node]
-                    .iter_parents()
-                    .filter(|&edge| self.mdd[edge].is_active());
-                property_through_edge(
-                    &tables.propagator,
-                    &tables.top_down,
-                    &self.mdd,
-                    parents
-                        .next()
-                        .expect("a node with two parents has a first one"),
-                    &mut scratch,
-                );
-                let first = scratch.clone();
-                parents.any(|edge| {
-                    property_through_edge(
-                        &tables.propagator,
-                        &tables.top_down,
-                        &self.mdd,
-                        edge,
-                        &mut scratch,
-                    );
-                    scratch != first
-                })
-            });
-            if splittable {
+        // the constraint cannot make the node splittable: only its window matters here. The
+        // first active parent seeds the constraint's comparison buffer, the others are compared
+        // against it through the tables' two scratch properties: this allocates nothing.
+        let mut seeded = false;
+        for i in 0..self.mdd[node].number_listed_parents() {
+            let edge = self.mdd[node].parent_edge_at(i);
+            if !self.mdd[edge].is_active() {
+                continue;
+            }
+            let NodeIndex(source_layer, source_index) = self.mdd[edge].from();
+            let variable = self.mdd.order[source_layer];
+            let assignment = self.mdd.problem[variable].value(self.mdd[edge].assignment());
+            let mut differs = false;
+            for &constraint_index in &self.top_down_window[node.0] {
+                compiled!(mut self.constraints, constraint_index, |tables| {
+                    let in_scope = tables.propagator.is_layer_in_scope(source_layer);
+                    let parent_property = &tables.top_down[source_layer][source_index];
+                    if !seeded {
+                        tables.propagator.set_identity(&mut tables.split_scratch);
+                        tables.split_scratch.update(parent_property, assignment, in_scope);
+                    } else {
+                        tables.propagator.set_identity(&mut tables.scratch);
+                        tables.scratch.update(parent_property, assignment, in_scope);
+                        differs |= tables.scratch != tables.split_scratch;
+                    }
+                });
+            }
+            if seeded && differs {
                 return true;
             }
+            seeded = true;
         }
         false
     }
