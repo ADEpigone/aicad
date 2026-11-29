@@ -1590,17 +1590,15 @@ impl Compiler {
             if !any_split || cycled {
                 // Nothing more to split, or going in circles: tighten what the updates left
                 // coarse. Finer properties can allow more splits, so go on if that changed the
-                // diagram. Not after a lossy merge, which keeps the diagram moving without
-                // settling, nor if it was going in circles or the result was seen before.
-                let changed = self.settle();
+                // diagram or only its properties (the fingerprint hashes both: settling can make a
+                // node splittable without removing anything). Not after a lossy merge, which keeps
+                // the diagram moving without settling, nor if it was going in circles or the
+                // result was seen before.
+                self.settle();
                 if self.mdd.nodes.is_empty() {
                     return;
                 }
-                if cycled
-                    || !changed
-                    || merged_lossily
-                    || !seen_fingerprints.insert(self.fingerprint())
-                {
+                if cycled || merged_lossily || !seen_fingerprints.insert(self.fingerprint()) {
                     break;
                 }
             }
@@ -1615,36 +1613,29 @@ impl Compiler {
     /// handle many of these cases by iterating over the diagram anyway.
     /// Hence, some properties may be more relaxed than possible, leading to sub-optimal
     /// propagation and the MDD could still be tighten.
-    /// Returns whethe the diagram changed. If the MDD becomes UNSAT, clears it.
-    fn settle(&mut self) -> bool {
-        // Computes the number of nodes and edges in the MDD.
-        let size = |compiler: &Self| -> (usize, usize) {
-            (
-                compiler
-                    .mdd
-                    .nodes
-                    .iter()
-                    .flatten()
-                    .filter(|node| node.is_active())
-                    .count(),
-                compiler
-                    .mdd
-                    .edges
-                    .iter()
-                    .flatten()
-                    .filter(|edge| edge.is_active())
-                    .count(),
-            )
+    /// If the MDD becomes UNSAT, clears it.
+    ///
+    /// It may tighten properties without removing a node or an edge, and tighter properties can
+    /// make a node splittable again; so `refine` does not judge by the size of the diagram whether
+    /// settling changed something, but by its fingerprint, which hashes the properties too.
+    fn settle(&mut self) {
+        let active_edges = |compiler: &Self| -> usize {
+            compiler
+                .mdd
+                .edges
+                .iter()
+                .flatten()
+                .filter(|edge| edge.is_active())
+                .count()
         };
-        let before = size(self);
         loop {
-            let edges = size(self).1;
+            let edges = active_edges(self);
             self.propagate_constraints();
             if !self.mdd[self.mdd.root()].is_active() || !self.mdd[self.mdd.sink()].is_active() {
                 self.unsat();
-                return true;
+                return;
             }
-            if size(self).1 == edges {
+            if active_edges(self) == edges {
                 break;
             }
         }
@@ -1655,13 +1646,12 @@ impl Compiler {
         }
         if !self.mdd[self.mdd.root()].is_active() || !self.mdd[self.mdd.sink()].is_active() {
             self.unsat();
-            return true;
+            return;
         }
         self.clean();
         for layer in 0..self.mdd.nodes.len() {
             self.update_exactness(layer);
         }
-        size(self) != before
     }
 
     /// A hash of the diagram: for each layer, the hashes of the `MergeKey` of its active nodes,
@@ -3734,6 +3724,51 @@ pub mod test_mdd {
                 .flat_map(|layer| mdd.nodes_in_layer(layer))
                 .all(|node| !mdd[node].is_relaxed())
         );
+    }
+
+    #[test]
+    fn refining_goes_on_when_settling_only_tightens_properties() {
+        // Found by `tests/brute_force.rs` (regular, seed 187); order [1, 3, 4, 5, 0, 6, 2]. Settling
+        // tightened the properties without removing a node or an edge, so `refine` stopped,
+        // leaving a node that mixes x4 = 0 and x4 = 1 although they allow different values of x2:
+        // the exact diagram had 10 paths for 8 solutions.
+        use crate::constraints::regular;
+        let mut problem = Problem::default();
+        let v = problem.add_variables(7, vec![0, 1, 2]);
+        let automaton = vec![
+            vec![Some(1), Some(0), Some(2)],
+            vec![Some(1), None, Some(2)],
+            vec![Some(3), None, Some(0)],
+            vec![Some(0), Some(2), Some(3)],
+        ];
+        regular(&mut problem, vec![v[3], v[5], v[0]], automaton, 0, vec![0]);
+        let automaton = vec![vec![Some(1), None, None], vec![Some(1), Some(0), Some(0)]];
+        regular(
+            &mut problem,
+            vec![v[1], v[3], v[0], v[6], v[2]],
+            automaton,
+            0,
+            vec![0],
+        );
+        let automaton = vec![
+            vec![Some(1), Some(0), None],
+            vec![Some(0), Some(1), Some(1)],
+        ];
+        regular(
+            &mut problem,
+            vec![v[1], v[4], v[6], v[2]],
+            automaton,
+            0,
+            vec![0, 1],
+        );
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        let mut compiler = Compiler::new(
+            Arc::new(problem),
+            CompilationHeuristic::default(),
+            &constraints,
+        );
+        compiler.refine(usize::MAX, usize::MAX);
+        assert_eq!(compiler.mdd().count_solutions(), BigUint::from(8u32));
     }
 
     #[test]

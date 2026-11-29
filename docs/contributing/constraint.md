@@ -167,7 +167,11 @@ Python validates the shape of the input (`distinct=True` rejects a repeated vari
 ## Tests
 
 - The compiled MDD must contain every solution at every width and be exact once fully refined,
-  compared with `is_satisfied` and a brute-force enumeration on small instances.
+  compared with `is_satisfied` and a brute-force enumeration on small instances. Add the
+  constraint to `tests/brute_force.rs` (a variant of `Kind` and its generator in `Builder::add`,
+  and a test of its own), which checks this under every ordering, merge heuristic, width and
+  number of passes. `cargo test` runs 30 problems per family; for a longer search run
+  `AICAD_BRUTE_SEEDS=1000 cargo test --release --test brute_force`.
 - Add an instance of the constraint to `test_contract` at the end of `src/constraints/mod.rs`,
   which checks the laws of the contract (identity, merge, update direction).
 - Add it to the oracle in `tests/oracle.py`, so that the Python tests compare compiled solution

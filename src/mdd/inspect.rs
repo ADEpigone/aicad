@@ -51,6 +51,78 @@ impl Mdd {
             .unzip()
     }
 
+    /// True if the diagram has a path from the root to the sink for `assignment`, which is given
+    /// as [`Problem::is_solution`](crate::modelling::Problem::is_solution) takes it: one value per
+    /// variable of the problem, in the order the variables were declared. Only the variables
+    /// branched on are read: the others have no layer and are free in the diagram.
+    ///
+    /// An exact diagram accepts exactly the assignments that satisfy the constraints it was
+    /// compiled from; a relaxed one accepts all of them, and possibly others. An unsatisfiable
+    /// diagram accepts nothing, and neither does any diagram when a value read is not in the
+    /// domain of its variable.
+    ///
+    /// It follows the edges labelled by the assignment from the root, one layer at a time, and
+    /// keeps every node reached (a set, not a single node, so that it does not rely on a node
+    /// having at most one edge per value). It runs in O(nodes + edges) at worst.
+    ///
+    /// Panics if `assignment` does not have one value per variable of the problem.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use aicad::constraints::not_equals;
+    /// use aicad::mdd::Compiler;
+    /// use aicad::mdd::heuristics::CompilationHeuristic;
+    /// use aicad::modelling::Problem;
+    ///
+    /// let mut problem = Problem::default();
+    /// let x = problem.add_variables(2, vec![0, 1]);
+    /// not_equals(&mut problem, x[0], x[1]);
+    /// let constraints: Vec<_> = problem.iter_constraints().collect();
+    /// let problem = Arc::new(problem);
+    /// let mut compiler = Compiler::new(problem, CompilationHeuristic::default(), &constraints);
+    /// compiler.refine(usize::MAX, usize::MAX);
+    /// assert!(compiler.mdd().accepts(&[0, 1]));
+    /// assert!(!compiler.mdd().accepts(&[1, 1]));
+    /// assert!(!compiler.mdd().accepts(&[0, 7]));
+    /// ```
+    pub fn accepts(&self, assignment: &[isize]) -> bool {
+        assert_eq!(
+            assignment.len(),
+            self.problem.number_variables(),
+            "an assignment needs a value for each of the {} variables of the problem",
+            self.problem.number_variables()
+        );
+        if self.is_unsat() {
+            return false;
+        }
+        let mut reached = vec![self.root()];
+        for (layer, &variable) in self.order.iter().enumerate() {
+            let value = assignment[variable.0];
+            let Some(value) = self.problem[variable]
+                .iter_domain()
+                .position(|v| v == value)
+            else {
+                return false;
+            };
+            let mut seen = vec![false; self.number_nodes_in_layer(layer + 1)];
+            let mut next = vec![];
+            for &node in &reached {
+                for edge in self[node].iter_children() {
+                    let to = self[edge].to();
+                    if self[edge].assignment().0 == value && !seen[to.1] {
+                        seen[to.1] = true;
+                        next.push(to);
+                    }
+                }
+            }
+            if next.is_empty() {
+                return false;
+            }
+            reached = next;
+        }
+        true
+    }
+
     /// The diagram in Graphviz's DOT format: one point per node, one labelled edge per value.
     pub fn as_graphviz(&self) -> String {
         let mut out = String::new();
