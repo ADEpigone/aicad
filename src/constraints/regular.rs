@@ -343,10 +343,8 @@ impl Propagator for Regular {
             return;
         }
         let symbol = symbol as usize;
-        for state in 0..self.num_states {
-            if !parent.states.contains(state) {
-                continue;
-            }
+        // The states of the parent only: a sparse set costs its size, not the automaton's.
+        for state in parent.states.ones() {
             if let Some(next) = self.transitions[state][symbol] {
                 property.states.insert(next);
             }
@@ -397,10 +395,7 @@ impl Propagator for Regular {
             return true;
         }
         let symbol = symbol as usize;
-        for state in 0..self.num_states {
-            if !parent.states.contains(state) {
-                continue;
-            }
+        for state in parent.states.ones() {
             if let Some(next) = self.transitions[state][symbol]
                 && child.states.contains(next)
             {

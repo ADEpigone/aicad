@@ -193,6 +193,23 @@ impl Bitset {
     pub(crate) fn iter(&self) -> impl Iterator<Item = u64> {
         self.words().iter().copied()
     }
+
+    /// The elements of the set, in increasing order. Costs one step per element and one per
+    /// word, not one per possible element: each step reads the lowest set bit of the word
+    /// (`trailing_zeros`) and clears it.
+    pub(crate) fn ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words().iter().enumerate().flat_map(|(index, &word)| {
+            let mut rest = word;
+            std::iter::from_fn(move || {
+                if rest == 0 {
+                    return None;
+                }
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                Some(index * 64 + bit)
+            })
+        })
+    }
 }
 
 impl std::fmt::Display for Bitset {
@@ -285,6 +302,22 @@ mod test_bitset {
         b.insert(5);
         b.insert(7);
         assert_eq!(b.size(), 3);
+    }
+
+    #[test]
+    fn ones_lists_the_elements_in_order() {
+        for n in [10, 64, 200] {
+            let mut b = Bitset::new(n);
+            assert_eq!(b.ones().count(), 0);
+            let elements: Vec<usize> = [0, 3, 9, 63, 64, 150, 199]
+                .into_iter()
+                .filter(|&e| e < n)
+                .collect();
+            for &e in &elements {
+                b.insert(e);
+            }
+            assert_eq!(b.ones().collect::<Vec<_>>(), elements, "capacity {n}");
+        }
     }
 
     #[test]
