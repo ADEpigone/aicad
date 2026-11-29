@@ -220,6 +220,14 @@ pub struct Compiler {
     /// That is, bottom_up_window[i] includes all constraint whose bottom-up window includes i (see
     /// module documentation for window definition)
     bottom_up_window: Vec<Vec<ConstraintIndex>>,
+    /// Layer-wise constraints that filter the edges of the layer in `update_top_down`: those in
+    /// scope at the layer and in its top-down window. Filtering only ever involves the constraints
+    /// in scope at a layer, a handful against the whole window (see "Windows" in the module
+    /// documentation).
+    top_down_filters: Vec<Vec<ConstraintIndex>>,
+    /// Layer-wise constraints that filter the edges of the layer in `update_bottom_up`: those in
+    /// scope at the layer (all of them are in its bottom-up window).
+    bottom_up_filters: Vec<Vec<ConstraintIndex>>,
     /// Heuristic used to score nodes during merging operation
     merge_heuristic: MergeHeuristic,
     /// Heuristic to select nodes to split
@@ -735,6 +743,24 @@ impl Compiler {
         // from the seed on, computed from the scope layers the order just gave them.
         let (top_down_window, bottom_up_window) =
             Self::windows(&constraints, &var_order, number_layers);
+        // The constraints that can filter each layer, in the order of the windows.
+        let filters = |windows: &[Vec<ConstraintIndex>]| -> Vec<Vec<ConstraintIndex>> {
+            windows
+                .iter()
+                .enumerate()
+                .map(|(layer, window)| {
+                    window
+                        .iter()
+                        .copied()
+                        .filter(|&c| {
+                            layer < number_layers && constraints[c.0].is_layer_in_scope(layer)
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let top_down_filters = filters(&top_down_window);
+        let bottom_up_filters = filters(&bottom_up_window);
         // Pair each constraint with its typed property tables: the constraint kind is known from
         // here on, and the compiler never downcasts again.
         let constraints = constraints
@@ -746,6 +772,8 @@ impl Compiler {
             constraints,
             top_down_window,
             bottom_up_window,
+            top_down_filters,
+            bottom_up_filters,
             merge_heuristic,
             select_heuristic,
         };
@@ -1382,18 +1410,16 @@ impl Compiler {
                         .map(|edge| self.mdd[edge].to())
                         .collect();
                     let variable = self.mdd.order[layer];
-                    for &constraint_index in &self.top_down_window[layer] {
+                    for &constraint_index in &self.top_down_filters[layer] {
                         compiled!(self.constraints, constraint_index, |tables| {
-                            if tables.propagator.is_layer_in_scope(layer) {
-                                filter_invalid_edges(
-                                    &mut self.mdd,
-                                    &tables.propagator,
-                                    &tables.top_down,
-                                    &tables.bottom_up,
-                                    target,
-                                    variable,
-                                );
-                            }
+                            filter_invalid_edges(
+                                &mut self.mdd,
+                                &tables.propagator,
+                                &tables.top_down,
+                                &tables.bottom_up,
+                                target,
+                                variable,
+                            );
                         });
                     }
                     for child in children_before {
@@ -1450,18 +1476,16 @@ impl Compiler {
                 } else {
                     Vec::new()
                 };
-                for &constraint_index in &self.bottom_up_window[layer] {
+                for &constraint_index in &self.bottom_up_filters[layer] {
                     compiled!(self.constraints, constraint_index, |tables| {
-                        if tables.propagator.is_layer_in_scope(layer) {
-                            filter_invalid_edges(
-                                &mut self.mdd,
-                                &tables.propagator,
-                                &tables.top_down,
-                                &tables.bottom_up,
-                                target,
-                                variable,
-                            );
-                        }
+                        filter_invalid_edges(
+                            &mut self.mdd,
+                            &tables.propagator,
+                            &tables.top_down,
+                            &tables.bottom_up,
+                            target,
+                            variable,
+                        );
                     });
                 }
                 let target_removed = !self.mdd[target].is_active();
