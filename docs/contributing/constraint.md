@@ -32,7 +32,7 @@ therefore has to be added to this crate; it cannot be plugged in from another on
 5. **Rebuild it in the arena**: add the case to `instantiate_constraint` in `src/mdd/arena.rs`. The
    match is exhaustive, so the compiler points at it.
 6. **Wire it into the compiler**: add the name of its type to the list of `for_each_kind!` in
-   `src/mdd/compiler.rs`. Everything the compiler needs per kind (the variant of `Kind`, the arms
+   `src/mdd/compiler/kinds.rs`. Everything the compiler needs per kind (the variant of `Kind`, the arms
    of `group!`, the downcast that sorts constraints into groups) is generated from that list.
    The property type must be `Clone + PartialEq + Eq + Hash + Debug`; equality and hashing compare
    the state, and the property holds nothing else.

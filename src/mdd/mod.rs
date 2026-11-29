@@ -75,10 +75,41 @@ pub(crate) use node::Node;
 #[cfg(test)]
 use crate::constraints::*;
 
-/// Address of a node: its layer, then its position in the layer.
+/// Address of a node: its layer, then its position in the layer. Read it with
+/// [`NodeIndex::layer`] and [`NodeIndex::position`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 pub struct NodeIndex(pub usize, pub usize);
 
-/// Address of an edge: the layer it leaves, then its position among the edges of that layer.
+impl NodeIndex {
+    /// The layer of the node: 0 for the root, the number of variables for the sink.
+    #[inline]
+    pub fn layer(self) -> usize {
+        self.0
+    }
+
+    /// The position of the node in its layer. It changes when the layer is compacted.
+    #[inline]
+    pub fn position(self) -> usize {
+        self.1
+    }
+}
+
+/// Address of an edge: the layer it leaves, then its position among the edges of that layer. Read
+/// it with [`EdgeIndex::layer`] and [`EdgeIndex::position`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct EdgeIndex(pub usize, pub usize);
+
+impl EdgeIndex {
+    /// The layer the edge leaves, which is also the layer of the variable it assigns.
+    #[inline]
+    pub fn layer(self) -> usize {
+        self.0
+    }
+
+    /// The position of the edge among the edges of its layer. It changes when the layer is
+    /// compacted.
+    #[inline]
+    pub fn position(self) -> usize {
+        self.1
+    }
+}

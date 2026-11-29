@@ -109,8 +109,8 @@ impl Mdd {
             for &node in &reached {
                 for edge in self[node].iter_children() {
                     let to = self[edge].to();
-                    if self[edge].assignment().0 == value && !seen[to.1] {
-                        seen[to.1] = true;
+                    if self[edge].assignment().0 == value && !seen[to.position()] {
+                        seen[to.position()] = true;
                         next.push(to);
                     }
                 }

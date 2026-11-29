@@ -198,7 +198,7 @@
 //! 5. **Rebuild it in the arena**: add the case to `instantiate_constraint` in `mdd/arena.rs`;
 //!    the compiler points at it, since the match is exhaustive.
 //! 6. **Wire it into the compiler**: its type in the list of `for_each_kind!` in
-//!    `mdd/compiler.rs`, from which the compiler's `Kind` variants and dispatch are generated.
+//!    `mdd/compiler/kinds.rs`, from which the compiler's `Kind` variants and dispatch are generated.
 //! 7. **Expose it**: a function in `modelling`, and the Python binding in `pyaicad` if it is
 //!    part of the Python model.
 //! 8. **Test it** against `is_satisfied` and a brute-force oracle: the compiled MDD must contain

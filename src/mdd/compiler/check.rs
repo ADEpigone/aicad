@@ -89,7 +89,7 @@ impl Compiler {
                 assert!(edge.is_active(), "{id:?} is listed but inactive");
                 let (from, to) = (edge.from(), edge.to());
                 assert_eq!(
-                    (from.0, to.0),
+                    (from.layer(), to.layer()),
                     (layer, layer + 1),
                     "{id:?} does not join layer {layer} to the next"
                 );

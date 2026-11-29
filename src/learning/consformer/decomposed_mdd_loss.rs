@@ -749,7 +749,7 @@ impl DecomposedMddLoss {
         Self {
             compilation: MddCompilationConfig {
                 max_width: usize::MAX,
-                max_iterations: usize::MAX,
+                max_passes: usize::MAX,
                 ..compilation
             },
             domain_size,

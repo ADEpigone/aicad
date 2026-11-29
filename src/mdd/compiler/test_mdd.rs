@@ -508,7 +508,7 @@ pub fn count_solutions_upper_bounds_the_true_count_under_relaxed_width() {
     }
 }
 
-/// The compiler of the tests of the iteration limit of `refine`: an all-different of `n`
+/// The compiler of the tests of the pass limit of `refine`: an all-different of `n`
 /// variables over `n` values.
 fn all_different_compiler(n: usize) -> Compiler {
     let mut problem = Problem::default();
@@ -530,15 +530,15 @@ fn all_different_compiler(n: usize) -> Compiler {
 }
 
 /// Paths of the all-different of 7 variables refined to `width` nodes per layer, with at most
-/// `max_iterations` passes.
-fn paths_after(width: usize, max_iterations: usize) -> BigUint {
+/// `max_passes` passes.
+fn paths_after(width: usize, max_passes: usize) -> BigUint {
     let mut compiler = all_different_compiler(7);
-    compiler.refine(width, max_iterations);
+    compiler.refine(width, max_passes);
     compiler.mdd().count_solutions()
 }
 
 #[test]
-fn a_generous_iteration_limit_changes_nothing() {
+fn a_generous_pass_limit_changes_nothing() {
     let mut unlimited = all_different_compiler(7);
     unlimited.refine(6, usize::MAX);
     let mut generous = all_different_compiler(7);
@@ -592,8 +592,8 @@ fn the_limit_is_chosen_at_each_call() {
 }
 
 #[test]
-#[should_panic(expected = "max_iterations must be at least 1")]
-fn a_zero_iteration_limit_is_refused() {
+#[should_panic(expected = "max_passes must be at least 1")]
+fn a_zero_pass_limit_is_refused() {
     all_different_compiler(3).refine(usize::MAX, 0);
 }
 
@@ -1177,7 +1177,7 @@ fn value_sets_of_paths(mdd: &Mdd) -> Vec<Vec<std::collections::BTreeSet<Vec<usiz
     sets[0][0].insert(vec![]);
     for layer in 0..mdd.number_layers() - 1 {
         for node in mdd.nodes_in_layer(layer) {
-            let here = sets[layer][node.1].clone();
+            let here = sets[layer][node.position()].clone();
             for edge in mdd[node].iter_children() {
                 let NodeIndex(to_layer, to_position) = mdd[edge].to();
                 for set in &here {
@@ -1207,10 +1207,10 @@ fn a_node_is_relaxed_exactly_when_its_paths_differ_or_a_parent_is_relaxed() {
                 .nodes_in_layer(layer)
                 .map(|node| {
                     layer != 0
-                        && (sets[layer][node.1].len() > 1
+                        && (sets[layer][node.position()].len() > 1
                             || mdd[node]
                                 .iter_parents()
-                                .any(|edge| expected[layer - 1][mdd[edge].from().1]))
+                                .any(|edge| expected[layer - 1][mdd[edge].from().position()]))
                 })
                 .collect();
             expected.push(relaxed);
@@ -1219,7 +1219,7 @@ fn a_node_is_relaxed_exactly_when_its_paths_differ_or_a_parent_is_relaxed() {
             for node in mdd.nodes_in_layer(layer) {
                 assert_eq!(
                     mdd[node].is_relaxed(),
-                    expected_in_layer[node.1],
+                    expected_in_layer[node.position()],
                     "width {width}, node {node:?}"
                 );
             }
@@ -1480,4 +1480,176 @@ fn splitting_does_not_leave_the_property_tables_oversized() {
             }
         });
     }
+}
+
+/// The running example of `docs/contributing/data-structures.md`: a, b, c, d over {0, 1, 2},
+/// with c0 = NotEquals(a, b), c1 = AllDifferent(b, c, d) and c2 = NotEquals(a, d), refined to a
+/// width of 2 in the branching order a, b, c, d.
+fn running_example() -> Compiler {
+    let mut problem = Problem::default();
+    let x = problem.add_variables(4, vec![0, 1, 2]);
+    not_equals(&mut problem, x[0], x[1]);
+    all_different(&mut problem, vec![x[1], x[2], x[3]]);
+    not_equals(&mut problem, x[0], x[3]);
+    let constraints: Vec<_> = problem.iter_constraints().collect();
+    let heuristic = CompilationHeuristic {
+        ordering: OrderingHeuristic::Custom(vec![0, 1, 2, 3]),
+        ..CompilationHeuristic::default()
+    };
+    let mut compiler = Compiler::new(Arc::new(problem), heuristic, &constraints);
+    compiler.refine(2, usize::MAX);
+    compiler
+}
+
+/// The literal assigned to `name` at the top level of a Python script, without whitespace or
+/// comments: from `name = ` to the bracket that closes the value.
+fn python_literal(script: &str, name: &str) -> String {
+    let start = script
+        .find(&format!("\n{name} = "))
+        .unwrap_or_else(|| panic!("the figure script defines no {name}"))
+        + name.len()
+        + 4;
+    let (mut out, mut depth, mut in_string, mut in_comment) = (String::new(), 0, false, false);
+    for c in script[start..].chars() {
+        if in_comment {
+            in_comment = c != '\n';
+            continue;
+        }
+        match c {
+            '"' => in_string = !in_string,
+            '#' if !in_string => {
+                in_comment = true;
+                continue;
+            }
+            '[' | '{' | '(' if !in_string => depth += 1,
+            ']' | '}' | ')' if !in_string => depth -= 1,
+            c if c.is_whitespace() && !in_string => continue,
+            _ => {}
+        }
+        out.push(c);
+        if depth == 0 && !in_string {
+            return out;
+        }
+    }
+    panic!("the value of {name} is not closed");
+}
+
+/// A property of the running example as the figures write it, read from its `Debug` text: a
+/// `NotEquals` set as `{0,2}`, an `AllDifferent` pair (values on all paths | on some path) as
+/// `∅ | 12`.
+fn figure_property(debug: &str) -> String {
+    let words: Vec<u64> = debug
+        .split("Inline(")
+        .skip(1)
+        .map(|rest| rest[..rest.find(')').unwrap()].parse().unwrap())
+        .collect();
+    let bits = |word: u64| (0..64).filter(move |b| word >> b & 1 == 1);
+    if debug.starts_with("NotEqualsProperty") {
+        let values: Vec<String> = bits(words[0]).map(|b| b.to_string()).collect();
+        format!("{{{}}}", values.join(","))
+    } else if debug.starts_with("AllDifferentProperty") {
+        let digits = |word: u64| match bits(word).map(|b| b.to_string()).collect::<String>() {
+            empty if empty.is_empty() => "∅".to_string(),
+            digits => digits,
+        };
+        format!("{} | {}", digits(words[0]), digits(words[1]))
+    } else {
+        panic!("no figure notation for {debug}")
+    }
+}
+
+/// The figures of the data-structure chapter draw the running example as the compiler holds it.
+/// If this fails after a change to the compiler, update the constants of the figure script with
+/// the values in the message, run the script, and check the text of the chapter.
+#[test]
+fn the_figures_of_the_data_structure_chapter_match_the_compiler() {
+    let script = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/contributing/figures/data_structures.py"
+    ));
+    let compiler = running_example();
+    let mdd = compiler.mdd();
+    let layers = 0..mdd.number_layers();
+
+    let nodes: Vec<String> = layers
+        .clone()
+        .map(|layer| mdd.number_nodes_in_layer(layer).to_string())
+        .collect();
+    let nodes = format!("[{}]", nodes.join(","));
+    let edges: String = (0..mdd.number_layers() - 1)
+        .map(|layer| {
+            let edges: Vec<String> = (0..mdd.edges[layer].len())
+                .map(|position| {
+                    let edge = &mdd[EdgeIndex(layer, position)];
+                    let value =
+                        mdd.problem()[mdd.decision_at_layer(layer)].value(edge.assignment());
+                    format!(
+                        "({},{},{value})",
+                        edge.from().position(),
+                        edge.to().position()
+                    )
+                })
+                .collect();
+            format!("[{}],", edges.join(","))
+        })
+        .collect();
+    let edges = format!("[{edges}]");
+
+    // Each group's members are named after the constraint they are, `c0` to `c2`.
+    let mut names = vec![vec![]; compiler.groups.len()];
+    for (constraint, &(group, member)) in compiler.locate.iter().enumerate() {
+        names[group].push((member, format!("\"c{constraint}\"")));
+    }
+    let mut rows = std::collections::BTreeMap::new();
+    for (index, kind) in compiler.groups.iter().enumerate() {
+        names[index].sort();
+        let (name, literal) = group!(kind, |group| {
+            let name = if format!("{:?}", group.entry[0]).starts_with("NotEquals") {
+                "NE_ROWS"
+            } else {
+                "AD_ROWS"
+            };
+            let table = |properties: &[_], layer: usize| {
+                let width = group.live[layer].len();
+                let rows: Vec<String> = (0..mdd.number_nodes_in_layer(layer))
+                    .map(|position| {
+                        let row: Vec<String> = super::row_of(properties, position, width)
+                            .iter()
+                            .map(|p| format!("\"{}\"", figure_property(&format!("{p:?}"))))
+                            .collect();
+                        format!("[{}]", row.join(","))
+                    })
+                    .collect();
+                format!("[{}]", rows.join(","))
+            };
+            let literal: String = (1..mdd.number_layers() - 1)
+                .map(|layer| {
+                    let live: Vec<&str> = group.live[layer]
+                        .iter()
+                        .map(|&member| names[index][member as usize].1.as_str())
+                        .collect();
+                    format!(
+                        "{layer}:([{}],{},{}),",
+                        live.join(","),
+                        table(&group.top_down[layer], layer),
+                        table(&group.bottom_up[layer], layer)
+                    )
+                })
+                .collect();
+            (name, format!("{{{literal}}}"))
+        });
+        rows.insert(name, literal);
+    }
+
+    let expected = [("NODES", nodes), ("EDGES", edges)].into_iter().chain(rows);
+    let stale: Vec<String> = expected
+        .filter(|(name, compiled)| python_literal(script, name) != *compiled)
+        .map(|(name, compiled)| format!("{name} = {compiled}"))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "docs/contributing/figures/data_structures.py does not hold what the compiler builds; \
+         it should read (whitespace aside):\n{}",
+        stale.join("\n")
+    );
 }

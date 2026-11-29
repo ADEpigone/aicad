@@ -160,9 +160,13 @@ impl Compiler {
                 }
             }
             for kind in &mut self.groups {
-                group!(mut kind, |group| group.merge_nodes(from.0, from.1, into.1));
+                group!(mut kind, |group| group.merge_nodes(
+                    from.layer(),
+                    from.position(),
+                    into.position()
+                ));
             }
-            self.row_hashes[into.0][into.1] = UNKNOWN_HASH;
+            self.row_hashes[into.layer()][into.position()] = UNKNOWN_HASH;
             self.mdd.deactivate_node(from);
             absorbed.insert(from, into);
         }
@@ -174,9 +178,13 @@ impl Compiler {
     /// ones, constraint by constraint. Used by `MergeHeuristic::StateSimilarity`.
     pub(crate) fn push_order_keys(&self, node: NodeIndex, out: &mut Vec<f64>) {
         // In the order of the constraints, which is the order the merge heuristic sorts on.
-        for &(group_index, column) in &self.order_keys[node.0] {
-            group!(&self.groups[group_index], |group| group
-                .push_order_keys(node.0, node.1, column, out));
+        for &(group_index, column) in &self.order_keys[node.layer()] {
+            group!(&self.groups[group_index], |group| group.push_order_keys(
+                node.layer(),
+                node.position(),
+                column,
+                out
+            ));
         }
     }
 }

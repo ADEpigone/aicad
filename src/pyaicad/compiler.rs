@@ -28,13 +28,13 @@ impl PyCompiler {
     /// Compiles a fresh `Mdd`. `constraints` selects, by index, the subset of the problem's
     /// constraints to compile over; when omitted, all constraints are used. If `max_width` is
     /// given, the returned `Mdd` is immediately refined to that width; otherwise it is returned
-    /// as the universe MDD with constraint propagation applied. `max_iterations` limits the passes
+    /// as the universe MDD with constraint propagation applied. `max_passes` limits the passes
     /// of the fix-point loop of that refinement; it must be at least 1 and defaults to no limit.
     #[pyo3(signature = (constraints=None, max_width=None,
             pyordering=PyOrderingHeuristic::MinDomMaxLinked(),
             pymerge=PyMergeHeuristic::StateSimilarity,
             pyselect=PySelectHeuristic::Greedy,
-            max_iterations=None))]
+            max_passes=None))]
     fn compile(
         &self,
         constraints: Option<Vec<usize>>,
@@ -42,11 +42,11 @@ impl PyCompiler {
         pyordering: PyOrderingHeuristic,
         pymerge: PyMergeHeuristic,
         pyselect: PySelectHeuristic,
-        max_iterations: Option<usize>,
+        max_passes: Option<usize>,
     ) -> PyResult<PyMdd> {
-        if max_iterations == Some(0) {
+        if max_passes == Some(0) {
             return Err(PyValueError::new_err(
-                "max_iterations must be at least 1: with 0 passes the refinement would do nothing",
+                "max_passes must be at least 1: with 0 passes the refinement would do nothing",
             ));
         }
         let ordering: OrderingHeuristic = pyordering.into();
@@ -67,7 +67,7 @@ impl PyCompiler {
             &constraints,
         );
         if let Some(width) = max_width {
-            compiler.refine(width, max_iterations.unwrap_or(usize::MAX));
+            compiler.refine(width, max_passes.unwrap_or(usize::MAX));
         }
         Ok(PyMdd {
             held: Held::Compiling(Box::new(compiler)),
@@ -133,16 +133,16 @@ impl PyMdd {
 #[pymethods]
 impl PyMdd {
     /// Refines this Mdd in place, allowing up to `max_width` nodes per layer and at most
-    /// `max_iterations` passes of the fix-point loop (at least 1). Fails on a frozen Mdd.
-    fn refine(&mut self, max_width: usize, max_iterations: usize) -> PyResult<()> {
-        if max_iterations == 0 {
+    /// `max_passes` passes of the fix-point loop (at least 1). Fails on a frozen Mdd.
+    fn refine(&mut self, max_width: usize, max_passes: usize) -> PyResult<()> {
+        if max_passes == 0 {
             return Err(PyValueError::new_err(
-                "max_iterations must be at least 1: with 0 passes the refinement would do nothing",
+                "max_passes must be at least 1: with 0 passes the refinement would do nothing",
             ));
         }
         match &mut self.held {
             Held::Compiling(compiler) => {
-                compiler.refine(max_width, max_iterations);
+                compiler.refine(max_width, max_passes);
                 Ok(())
             }
             _ => Err(PyRuntimeError::new_err(

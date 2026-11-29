@@ -207,7 +207,7 @@ pub(super) fn absorb_row<C: Propagator>(
 /// Swaps the scratch column of each member of `folds` into `row`, and returns whether any of them
 /// differs from what `row` held: the end of a fold.
 #[inline]
-pub(super) fn settle<P: PartialEq>(folds: &[Fold], scratch: &mut [P], row: &mut [P]) -> bool {
+pub(super) fn finish_fold<P: PartialEq>(folds: &[Fold], scratch: &mut [P], row: &mut [P]) -> bool {
     let mut changed = false;
     for fold in folds {
         let column = fold.column as usize;
@@ -229,11 +229,11 @@ pub(super) fn distinct_neighbours(
     match direction {
         Down => out.extend(
             mdd.active_parents(node)
-                .map(|edge| mdd[edge].from().1 as u32),
+                .map(|edge| mdd[edge].from().position() as u32),
         ),
         Up => out.extend(
             mdd.active_children(node)
-                .map(|edge| mdd[edge].to().1 as u32),
+                .map(|edge| mdd[edge].to().position() as u32),
         ),
     }
     out.sort_unstable();
@@ -537,7 +537,7 @@ impl<C: Propagator> Group<C> {
         let copy = C::ABSORB_COPIES && first.is_some() && active.next().is_none();
         if copy {
             // A single parent: the absorbing members copy its properties.
-            let parent = row_of(parents, mdd[first.unwrap()].from().1, parent_width);
+            let parent = row_of(parents, mdd[first.unwrap()].from().position(), parent_width);
             for fold in absorbed {
                 let (column, source) = (fold.column as usize, fold.source as usize);
                 if row[column] != parent[source] {
@@ -554,7 +554,7 @@ impl<C: Propagator> Group<C> {
             if !mdd[edge].is_active() {
                 continue;
             }
-            let parent = row_of(parents, mdd[edge].from().1, parent_width);
+            let parent = row_of(parents, mdd[edge].from().position(), parent_width);
             let edge_symbols = (&symbols[parent_layer], mdd[edge].assignment().0);
             fold_edge(
                 Down,
@@ -573,9 +573,9 @@ impl<C: Propagator> Group<C> {
                 absorb_row(Down, propagators, absorbed, parent, scratch);
             }
         }
-        changed |= settle(folded, scratch, row);
+        changed |= finish_fold(folded, scratch, row);
         if !copy {
-            changed |= settle(absorbed, scratch, row);
+            changed |= finish_fold(absorbed, scratch, row);
         }
         changed
     }
@@ -613,7 +613,7 @@ impl<C: Propagator> Group<C> {
             if !mdd[edge].is_active() {
                 continue;
             }
-            let child = row_of(children, mdd[edge].to().1, child_width);
+            let child = row_of(children, mdd[edge].to().position(), child_width);
             let edge_symbols = (&symbols[layer], mdd[edge].assignment().0);
             fold_edge(Up, propagators, folded, exit, child, edge_symbols, scratch);
         }
@@ -624,7 +624,7 @@ impl<C: Propagator> Group<C> {
                 absorb_row(Up, propagators, absorbed, child, scratch);
             }
         }
-        settle(folded, scratch, row) | settle(absorbed, scratch, row)
+        finish_fold(folded, scratch, row) | finish_fold(absorbed, scratch, row)
     }
 
     /// The step of the full bottom-up pass for `member` at `target`: recomputes its bottom-up
@@ -661,7 +661,7 @@ impl<C: Propagator> Group<C> {
                 if !mdd[edge].is_active() {
                     continue;
                 }
-                let child = row_of(children, mdd[edge].to().1, child_width);
+                let child = row_of(children, mdd[edge].to().position(), child_width);
                 if fold[0].scope == NONE {
                     absorb_row(Up, propagators, fold, child, scratch);
                 } else {
@@ -669,7 +669,7 @@ impl<C: Propagator> Group<C> {
                     fold_edge(Up, propagators, fold, exit, child, edge_symbols, scratch);
                 }
             }
-            settle(fold, scratch, row_mut(&mut here[layer], index, width));
+            finish_fold(fold, scratch, row_mut(&mut here[layer], index, width));
         }
         if let Ok(position) = self.scope[layer].binary_search(&member) {
             let filter = self.bottom_up_filters[layer][position];
@@ -703,7 +703,7 @@ impl<C: Propagator> Group<C> {
                 let child_property = if filter.bottom_up == NONE {
                     &self.exit[member]
                 } else {
-                    &row_of(children, child.1, child_width)[filter.bottom_up as usize]
+                    &row_of(children, child.position(), child_width)[filter.bottom_up as usize]
                 };
                 let symbol = self.symbols[layer].of(filter.scope, mdd[edge].assignment().0);
                 let invalid = self.propagators[member].is_assignment_invalid(

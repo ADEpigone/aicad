@@ -27,8 +27,8 @@ the order of the layers):
 ## Compiling
 
 `Compiler::new` takes the problem (as an `Arc`, since compilation shares it), the heuristics and the
-constraints to compile. It starts from the loosest diagram; `refine(width, max_iterations)` tightens it up to
-`width` nodes per layer in at most `max_iterations` passes. `usize::MAX` lifts a limit: with both
+constraints to compile. It starts from the loosest diagram; `refine(width, max_passes)` tightens it up to
+`width` nodes per layer in at most `max_passes` passes. `usize::MAX` lifts a limit: with both
 lifted the diagram is as exact as the propagation allows.
 
 ```{literalinclude} ../../tests/rust_guide/compiling.rs

@@ -217,8 +217,8 @@ impl Compiler {
             .filter(|&node| self.mdd[node].is_active())
             .collect();
         let (Some(first), Some(last)) = (
-            took_over.iter().map(|node| node.0).min(),
-            took_over.iter().map(|node| node.0).max(),
+            took_over.iter().map(|node| node.layer()).min(),
+            took_over.iter().map(|node| node.layer()).max(),
         ) else {
             return;
         };

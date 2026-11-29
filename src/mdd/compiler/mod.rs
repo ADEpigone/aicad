@@ -95,7 +95,8 @@
 //!
 //! [`Compiler::refine`] splits nodes whose parents bring different properties (see "Exact and
 //! relaxed nodes" below) until none is left or the layers are full. For a fixed `max_width` it is
-//! a fix-point loop (one pass of the loop is one iteration; the caller can limit their number):
+//! a fix-point loop; one run of its body is a *pass* (a sweep over the layers), and `max_passes`
+//! bounds their number:
 //!
 //! ```text
 //! repeat
@@ -214,6 +215,27 @@
 //! If propagation removes the root or the sink, the constraints have no solution. `Compiler::unsat`
 //! then clears every structure, so that an unsatisfiable diagram has no layer at all and
 //! `is_unsat` is `number_layers() == 0`.
+//!
+//! # Layout of the module
+//!
+//! | File | What it holds |
+//! |---|---|
+//! | `mod.rs` | this documentation, [`Compiler`], its construction (`new`) and the small accessors |
+//! | `kinds.rs` | `for_each_kind!`, from which the `Kind` enum and the `group!` dispatch are generated |
+//! | `group.rs` | `Group`: the rows of one kind of constraint, the folds and the filters |
+//! | `refinement.rs` | `refine` and its sweeps, splitting, the exactness flags |
+//! | `propagation.rs` | the incremental propagation and the full passes |
+//! | `merging.rs` | `collapse` and `merge_layer` |
+//! | `hashes.rs` | the row hashes and the fingerprint of the diagram |
+//! | `compaction.rs` | `clean`, `compact_around`, and the renumbering they share |
+//! | `order.rs` | the repair of the branching order for `Regular` |
+//! | `check.rs` | `check_invariants`, run after `new` and `refine` in debug builds |
+//! | `test_mdd.rs` | the tests of the compiler |
+//!
+//! The memory these algorithms work on (the nodes and edges, the rows of the groups, the per-layer
+//! tables), with figures and a glossary of the words used here (pass, member, column, live,
+//! scope, position), is described in the contributors' chapter
+//! `docs/contributing/data-structures.md`.
 //!
 //! # Design notes
 //!

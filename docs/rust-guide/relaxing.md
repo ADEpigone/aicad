@@ -23,7 +23,7 @@ Compilers are independent: make as many as you need for the same problem.
 
 ## Refinement
 
-A diagram can be tightened in place instead of compiled again: `refine(width, max_iterations)`
+A diagram can be tightened in place instead of compiled again: `refine(width, max_passes)`
 raises the budget and splits nodes where the relaxation lost information. The path count only goes
 down, and never below the number of solutions. `refine(usize::MAX, usize::MAX)` goes on until the
 diagram is as exact as the propagation allows.

@@ -71,7 +71,7 @@ use crate::mdd::{Compiler, Mdd};
 use crate::modelling::{ConstraintIndex, Problem, VariableIndex};
 
 /// Everything the compiled structure of a constraint depends on: its shape, the domain of its
-/// variables and the width and iteration limits. Two constraints with the same key share one structure,
+/// variables and the width and pass limits. Two constraints with the same key share one structure,
 /// whichever variables and problem they belong to.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct ConstraintCompileKey {
@@ -82,7 +82,7 @@ pub(crate) struct ConstraintCompileKey {
     /// Width limit the template is refined to (`usize::MAX` for an exact structure).
     max_width: usize,
     /// Most passes the refinement of the template is allowed (`usize::MAX` for no limit).
-    max_iterations: usize,
+    max_passes: usize,
 }
 
 /// The nominal domain `0..domain_size`, for variables that take the values
@@ -100,7 +100,7 @@ fn constraint_shape_key(
     order: &[VariableIndex],
     domain: &[isize],
     max_width: usize,
-    max_iterations: usize,
+    max_passes: usize,
 ) -> ConstraintCompileKey {
     // The key is read from a constraint that knows its order, as in a compilation, because the
     // shape of a constraint that is not symmetric in its scope depends on it.
@@ -110,7 +110,7 @@ fn constraint_shape_key(
         shape: constraint.structural_key(problem),
         domain: domain.to_vec(),
         max_width,
-        max_iterations,
+        max_passes,
     }
 }
 
@@ -243,7 +243,7 @@ fn compile_template(key: &ConstraintCompileKey) -> Mdd {
         },
         &constraints,
     );
-    compiler.refine(key.max_width, key.max_iterations);
+    compiler.refine(key.max_width, key.max_passes);
     compiler.into_mdd()
 }
 
@@ -352,7 +352,7 @@ fn compute_constraint_order(
 ///
 /// `domain` is the nominal domain of the variables (`nominal_domain(n)` for the values
 /// `0..n`). `max_width` is the width the structure is refined to, `usize::MAX` for an
-/// exact one. The refinement stops after `max_iterations` passes of its fix-point loop (see
+/// exact one. The refinement stops after `max_passes` passes of its fix-point loop (see
 /// [`Compiler::refine`], `usize::MAX` for no limit): a structure compiled with
 /// another limit is another structure of the arena.
 pub(crate) fn compile_constraint(
@@ -362,17 +362,10 @@ pub(crate) fn compile_constraint(
     ordering: &OrderingHeuristic,
     domain: &[isize],
     max_width: usize,
-    max_iterations: usize,
+    max_passes: usize,
 ) -> CompiledConstraint {
     let order = compute_constraint_order(problem, constraint, ordering);
-    let key = constraint_shape_key(
-        problem,
-        constraint,
-        &order,
-        domain,
-        max_width,
-        max_iterations,
-    );
+    let key = constraint_shape_key(problem, constraint, &order, domain, max_width, max_passes);
     let structure = arena.structure_for(&key);
     // An unsatisfiable structure has no layer at all, whatever the scope.
     debug_assert!(
@@ -402,7 +395,7 @@ pub struct MddCompilationConfig {
     /// limit. The later passes tighten a structure little for what they cost; with a limit a
     /// structure can be left looser than the width allows, still a valid relaxation (see
     /// [`Compiler::refine`]). Must be at least 1.
-    pub max_iterations: usize,
+    pub max_passes: usize,
 }
 
 impl Default for MddCompilationConfig {
@@ -412,7 +405,7 @@ impl Default for MddCompilationConfig {
             merge: MergeHeuristic::default(),
             select: SelectHeuristic::Greedy,
             max_width: usize::MAX,
-            max_iterations: usize::MAX,
+            max_passes: usize::MAX,
         }
     }
 }
@@ -458,7 +451,7 @@ pub fn compile_constraints(
                 &config.ordering,
                 &domain,
                 config.max_width,
-                config.max_iterations,
+                config.max_passes,
             );
 
             if compiled.structure.is_unsat() {
@@ -725,12 +718,12 @@ mod tests {
     }
 
     #[test]
-    fn the_iteration_limit_is_part_of_the_key() {
+    fn the_pass_limit_is_part_of_the_key() {
         let mut problem = Problem::default();
         let v = problem.add_variables(4, (0..4isize).collect());
         let c = all_different(&mut problem, v);
         let arena = MddArena::new();
-        let compile = |max_iterations: usize| {
+        let compile = |max_passes: usize| {
             compile_constraint(
                 &arena,
                 &problem,
@@ -738,7 +731,7 @@ mod tests {
                 &OrderingHeuristic::MinDomMaxLinked,
                 &nominal_domain(4),
                 usize::MAX,
-                max_iterations,
+                max_passes,
             )
         };
         let unlimited = compile(usize::MAX);

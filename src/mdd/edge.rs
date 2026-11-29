@@ -19,7 +19,7 @@
 //!   the parent's child list and in the child's parent list until the next compaction; only the
 //!   endpoints' active counts drop. Code that walks a node's edges must therefore test
 //!   [`Edge::is_active`] (reading dead entries made merging lose solutions; see
-//!   `merging_does_not_read_removed_edges` in `compiler.rs`).
+//!   `merging_does_not_read_removed_edges` in `compiler/test_mdd.rs`).
 
 use super::*;
 use crate::modelling::*;
@@ -90,24 +90,24 @@ impl Edge {
     ///
     /// If `from` was removed: only active edges are renumbered, and their endpoints are active.
     pub(crate) fn renumber_from(&mut self, remap: &[Option<usize>]) {
-        let position = remap[self.from.1].unwrap_or_else(|| {
+        let position = remap[self.from.position()].unwrap_or_else(|| {
             panic!(
                 "cannot renumber an edge from {:?}: that node was removed",
                 self.from
             )
         });
-        self.from = NodeIndex(self.from.0, position);
+        self.from = NodeIndex(self.from.layer(), position);
     }
 
     /// Renames the endpoint `to` through `remap`; see [`Edge::renumber_from`].
     pub(crate) fn renumber_to(&mut self, remap: &[Option<usize>]) {
-        let position = remap[self.to.1].unwrap_or_else(|| {
+        let position = remap[self.to.position()].unwrap_or_else(|| {
             panic!(
                 "cannot renumber an edge towards {:?}: that node was removed",
                 self.to
             )
         });
-        self.to = NodeIndex(self.to.0, position);
+        self.to = NodeIndex(self.to.layer(), position);
     }
 
     /// Renames both endpoints through `node_remap`, the per-layer old-to-new node numbering
@@ -120,14 +120,14 @@ impl Edge {
     /// removed node.
     pub(crate) fn update_node_indices(&mut self, node_remap: &[Vec<Option<usize>>]) {
         let rename = |node: NodeIndex| {
-            let new_position = node_remap[node.0]
-                .get(node.1)
+            let new_position = node_remap[node.layer()]
+                .get(node.position())
                 .copied()
                 .flatten()
                 .unwrap_or_else(|| {
                     panic!("cannot renumber an edge towards {node:?}: that node was removed")
                 });
-            NodeIndex(node.0, new_position)
+            NodeIndex(node.layer(), new_position)
         };
         self.from = rename(self.from);
         self.to = rename(self.to);

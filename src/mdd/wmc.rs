@@ -189,7 +189,7 @@ impl Scaled {
 /// passes rely on (see the module documentation). Walks the whole diagram, so it only runs in
 /// debug builds.
 fn assert_well_formed(mdd: &Mdd) {
-    let last_layer = mdd.sink().0;
+    let last_layer = mdd.sink().layer();
     assert_eq!(
         last_layer + 1,
         mdd.number_layers(),
@@ -225,7 +225,7 @@ fn assert_well_formed(mdd: &Mdd) {
                     "node {node:?} lists the deactivated edge {edge:?}: the diagram was not cleaned"
                 );
                 assert_eq!(
-                    mdd[edge].to().0,
+                    mdd[edge].to().layer(),
                     layer + 1,
                     "edge {edge:?} leaves layer {layer} but does not enter layer {}",
                     layer + 1
@@ -240,7 +240,7 @@ fn scaled_forward_backward(mdd: &Mdd, weights: &[Vec<f64>]) -> Scaled {
     if cfg!(debug_assertions) {
         assert_well_formed(mdd);
     }
-    let last_layer = mdd.sink().0;
+    let last_layer = mdd.sink().layer();
     if last_layer != weights.len() {
         panic!(
             "Calling the passes on an MDD structure with {} layers and {} layer's weights",
@@ -256,7 +256,7 @@ fn scaled_forward_backward(mdd: &Mdd, weights: &[Vec<f64>]) -> Scaled {
     for layer in 0..last_layer {
         let mut next_alpha = vec![0.0; mdd.number_nodes_in_layer(layer + 1)];
         for node in mdd.nodes_in_layer(layer) {
-            let mass = alpha[layer][node.1];
+            let mass = alpha[layer][node.position()];
             // No mass can go through this node.
             if mass == 0.0 {
                 continue;
@@ -264,7 +264,7 @@ fn scaled_forward_backward(mdd: &Mdd, weights: &[Vec<f64>]) -> Scaled {
             for edge in mdd[node].iter_children() {
                 let value = mdd[edge].assignment();
                 let weight = weights[layer][value.0];
-                next_alpha[mdd[edge].to().1] += mass * weight;
+                next_alpha[mdd[edge].to().position()] += mass * weight;
             }
         }
         let total: f64 = next_alpha.iter().sum();
@@ -288,9 +288,9 @@ fn scaled_forward_backward(mdd: &Mdd, weights: &[Vec<f64>]) -> Scaled {
                 for edge in mdd[node].iter_children() {
                     let value = mdd[edge].assignment();
                     let weight = weights[layer][value.0];
-                    mass += weight * beta[layer + 1][mdd[edge].to().1];
+                    mass += weight * beta[layer + 1][mdd[edge].to().position()];
                 }
-                layer_beta[node.1] = mass / scale[layer + 1];
+                layer_beta[node.position()] = mass / scale[layer + 1];
             }
         }
         beta[layer] = layer_beta;
@@ -347,7 +347,7 @@ pub fn log_wmc_and_gradient(mdd: &Mdd, weights: &[Vec<f64>]) -> (f64, Vec<Vec<f6
     }
     let scaled = scaled_forward_backward(mdd, weights);
     let log_count = scaled.log_wmc();
-    let last_layer = mdd.sink().0;
+    let last_layer = mdd.sink().layer();
     if log_count == f64::NEG_INFINITY {
         return (log_count, gradient);
     }
@@ -355,13 +355,13 @@ pub fn log_wmc_and_gradient(mdd: &Mdd, weights: &[Vec<f64>]) -> (f64, Vec<Vec<f6
     for (layer, row) in gradient.iter_mut().enumerate().take(last_layer) {
         let factor = 1.0 / scaled.scale[layer + 1];
         for node in mdd.nodes_in_layer(layer) {
-            let alpha = scaled.alpha[layer][node.1];
+            let alpha = scaled.alpha[layer][node.position()];
             if alpha == 0.0 {
                 continue;
             }
             for edge in mdd[node].iter_children() {
                 let value = mdd[edge].assignment();
-                row[value.0] += factor * alpha * scaled.beta[layer + 1][mdd[edge].to().1];
+                row[value.0] += factor * alpha * scaled.beta[layer + 1][mdd[edge].to().position()];
             }
         }
     }
@@ -488,7 +488,7 @@ mod tests {
     fn add_edge(diagram: &mut Mdd, layer: usize, from: NodeIndex, to: NodeIndex, value: usize) {
         let index = EdgeIndex(layer, diagram.edges[layer].len());
         diagram.edges[layer].push(Edge::new(from, to, ValueIndex(value)));
-        diagram.nodes[from.0][from.1].add_child_edge(index);
+        diagram.nodes[from.layer()][from.position()].add_child_edge(index);
     }
 
     /// A second node in `layer`.

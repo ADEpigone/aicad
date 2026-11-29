@@ -6,8 +6,10 @@ writes one SVG per figure next to this script. The figures follow one running ex
 variables a, b, c, d with the values {0, 1, 2}, the constraints c0 = NotEquals(a, b),
 c1 = AllDifferent(b, c, d) and c2 = NotEquals(a, d), branched in the order a, b, c, d, and the
 diagram that `Compiler::refine(2, usize::MAX)` leaves. The node and edge positions and the
-properties drawn are the ones the compiler holds for it (dumped from a test); change them here if
-the compiler changes what it builds.
+properties drawn are the ones the compiler holds for it: the test
+`the_figures_of_the_data_structure_chapter_match_the_compiler` (in `src/mdd/compiler/test_mdd.rs`)
+compares `NODES`, `EDGES`, `NE_ROWS` and `AD_ROWS` with what the compiler builds, and prints the
+values to put here when they differ.
 """
 
 from __future__ import annotations

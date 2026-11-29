@@ -24,7 +24,7 @@ use crate::modelling::{Problem, VariableIndex};
 /// layer in `compiler`.
 fn edge_probability(compiler: &Compiler, probabilities: &[Vec<f64>], edge: EdgeIndex) -> f64 {
     let mdd = compiler.mdd();
-    let variable = mdd.decision_at_layer(edge.0);
+    let variable = mdd.decision_at_layer(edge.layer());
     probabilities[variable.0][mdd[edge].assignment().0]
 }
 

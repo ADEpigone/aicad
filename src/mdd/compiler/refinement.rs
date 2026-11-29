@@ -23,9 +23,9 @@ pub(super) enum AfterSweep {
 
 impl Compiler {
     /// Tightens the diagram by splitting the nodes that mix paths of different states, with at
-    /// most `max_width` nodes per layer and in at most `max_iterations` passes of the fix-point
+    /// most `max_width` nodes per layer and in at most `max_passes` passes of the fix-point
     /// loop (a pass visits every layer once, see "Refinement" in the module documentation).
-    /// `usize::MAX` for `max_iterations` runs the loop until nothing more can be split.
+    /// `usize::MAX` for `max_passes` runs the loop until nothing more can be split.
     ///
     /// The later passes tighten the diagram little for what they cost, so a limit trades a looser
     /// diagram, still a valid relaxation, for time. It is chosen at each call: a solver can refine
@@ -34,12 +34,12 @@ impl Compiler {
     ///
     /// # Panics
     ///
-    /// - If `max_iterations` is 0, which would make the call do nothing: do not call it instead.
+    /// - If `max_passes` is 0, which would make the call do nothing: do not call it instead.
     /// - If `max_width` is 0: a layer cannot be merged down to no node.
-    pub fn refine(&mut self, max_width: usize, max_iterations: usize) {
+    pub fn refine(&mut self, max_width: usize, max_passes: usize) {
         assert!(
-            max_iterations >= 1,
-            "max_iterations must be at least 1: with 0 passes `refine` would do nothing"
+            max_passes >= 1,
+            "max_passes must be at least 1: with 0 passes `refine` would do nothing"
         );
         assert!(
             max_width >= 1,
@@ -51,7 +51,7 @@ impl Compiler {
         let mut merged_lossily = false;
         let mut seen_fingerprints: HashSet<u64> = HashSet::default();
         seen_fingerprints.insert(self.fingerprint());
-        for _ in 0..max_iterations {
+        for _ in 0..max_passes {
             let Some(sweep) = self.sweep(max_width) else {
                 return; // Unsatisfiable: the diagram has been cleared.
             };
@@ -101,7 +101,7 @@ impl Compiler {
     /// `max_width` nodes, then compacts the layer. Returns whether a lossy merge was needed, or
     /// `None` if the diagram turned out to be unsatisfiable (it is then cleared).
     pub(super) fn refine_layer(&mut self, node: NodeIndex, max_width: usize) -> Option<bool> {
-        let layer = node.0;
+        let layer = node.layer();
         let new_nodes = self.split_node(node);
         for &new_node in &new_nodes {
             self.mdd[new_node].set_property_flag();
@@ -256,10 +256,10 @@ impl Compiler {
             for kind in &mut self.groups {
                 group!(mut kind, |group| {
                     if !seeded {
-                        group.through_edge(&self.mdd, edge, node.0, true);
+                        group.through_edge(&self.mdd, edge, node.layer(), true);
                     } else {
-                        group.through_edge(&self.mdd, edge, node.0, false);
-                        differs |= !group.scratches_agree(node.0);
+                        group.through_edge(&self.mdd, edge, node.layer(), false);
+                        differs |= !group.scratches_agree(node.layer());
                     }
                 });
             }

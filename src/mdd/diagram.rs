@@ -189,7 +189,7 @@ impl Mdd {
                     let NodeIndex(to_layer, to_index) = self[edge].to();
                     total += &counts[to_layer][to_index];
                 }
-                counts[layer][node.1] = total;
+                counts[layer][node.position()] = total;
             }
         }
         counts[0][0].clone()
@@ -222,7 +222,7 @@ impl Mdd {
                 if self[node].is_relaxed() {
                     continue;
                 }
-                way_on[layer][node.1] = self[node].iter_children().find(|&edge| {
+                way_on[layer][node.position()] = self[node].iter_children().find(|&edge| {
                     let NodeIndex(child_layer, child_position) = self[edge].to();
                     child_layer == sink_layer || way_on[child_layer][child_position].is_some()
                 });
@@ -230,8 +230,8 @@ impl Mdd {
         }
         let mut path = Vec::with_capacity(sink_layer);
         let mut node = self.root();
-        while node.0 < sink_layer {
-            let edge = way_on[node.0][node.1]?;
+        while node.layer() < sink_layer {
+            let edge = way_on[node.layer()][node.position()]?;
             path.push(self[edge].assignment());
             node = self[edge].to();
         }
@@ -308,13 +308,13 @@ impl std::ops::Index<EdgeIndex> for Mdd {
     type Output = Edge;
 
     fn index(&self, index: EdgeIndex) -> &Self::Output {
-        &self.edges[index.0][index.1]
+        &self.edges[index.layer()][index.position()]
     }
 }
 
 impl std::ops::IndexMut<EdgeIndex> for Mdd {
     fn index_mut(&mut self, index: EdgeIndex) -> &mut Self::Output {
-        &mut self.edges[index.0][index.1]
+        &mut self.edges[index.layer()][index.position()]
     }
 }
 
@@ -322,13 +322,13 @@ impl std::ops::Index<NodeIndex> for Mdd {
     type Output = Node;
 
     fn index(&self, index: NodeIndex) -> &Self::Output {
-        &self.nodes[index.0][index.1]
+        &self.nodes[index.layer()][index.position()]
     }
 }
 
 impl std::ops::IndexMut<NodeIndex> for Mdd {
     fn index_mut(&mut self, index: NodeIndex) -> &mut Self::Output {
-        &mut self.nodes[index.0][index.1]
+        &mut self.nodes[index.layer()][index.position()]
     }
 }
 
@@ -384,7 +384,7 @@ mod tests {
         let mdd = compiled(false);
         assert_eq!(mdd.root(), NodeIndex(0, 0));
         assert_eq!(mdd.number_layers(), 4);
-        assert_eq!(mdd.sink().0, mdd.number_layers() - 1);
+        assert_eq!(mdd.sink().layer(), mdd.number_layers() - 1);
         assert_eq!(mdd.number_nodes_in_layer(0), 1);
         assert_eq!(mdd.number_nodes_in_layer(3), 1);
         assert!(!mdd.is_unsat());
@@ -485,10 +485,10 @@ mod tests {
         ];
         let mut edges: Vec<Vec<Edge>> = vec![vec![]; 3];
         for (from, to, value) in links {
-            let edge_index = EdgeIndex(from.0, edges[from.0].len());
-            nodes[from.0][from.1].add_child_edge(edge_index);
-            nodes[to.0][to.1].add_parent_edge(edge_index);
-            edges[from.0].push(Edge::new(from, to, ValueIndex(value)));
+            let edge_index = EdgeIndex(from.layer(), edges[from.layer()].len());
+            nodes[from.layer()][from.position()].add_child_edge(edge_index);
+            nodes[to.layer()][to.position()].add_parent_edge(edge_index);
+            edges[from.layer()].push(Edge::new(from, to, ValueIndex(value)));
         }
         Mdd::from_parts(nodes, edges)
     }

@@ -207,7 +207,7 @@ impl Node {
     fn renumber_edges(edges: &mut Vec<EdgeIndex>, layer: usize, remap: &[Option<usize>]) {
         // Order-preserving, so that the order of the lists (which `split_node` follows) does not
         // depend on when `clean` runs.
-        edges.retain_mut(|edge| match remap[edge.1] {
+        edges.retain_mut(|edge| match remap[edge.position()] {
             Some(new_position) => {
                 *edge = EdgeIndex(layer, new_position);
                 true
