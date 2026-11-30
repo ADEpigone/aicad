@@ -219,7 +219,12 @@ impl Passes {
                     continue;
                 }
                 for edge in flat.children(node) {
-                    next_alpha[flat.to(edge)] += mass * weights[flat.value(edge)];
+                    // A zero weight adds zero: skipping it changes no sum, and the layers of
+                    // decided variables in belief propagation are zero but for one value.
+                    let weight = weights[flat.value(edge)];
+                    if weight != 0.0 {
+                        next_alpha[flat.to(edge)] += mass * weight;
+                    }
                 }
             }
             let mut total: f64 = next_alpha.iter().sum();
@@ -249,7 +254,10 @@ impl Passes {
                 for node in flat.nodes(layer) {
                     let mut mass = 0.0;
                     for edge in flat.children(node) {
-                        mass += weights[flat.value(edge)] * next_beta[flat.to(edge)];
+                        let weight = weights[flat.value(edge)];
+                        if weight != 0.0 {
+                            mass += weight * next_beta[flat.to(edge)];
+                        }
                     }
                     here[node] = mass / scale;
                 }
@@ -279,10 +287,19 @@ impl Passes {
     /// Calls `add(layer, value, derivative)` once per edge, in the order of the edges, with the
     /// share of the edge in $\partial \ln \mathrm{WMC} / \partial w_{layer, value}$: summing them
     /// per layer and value gives the gradient. Expects a diagram with a weighted path (see
-    /// [`Passes::has_no_weighted_path`]).
-    pub(crate) fn gradient(&self, flat: &FlatMdd, mut add: impl FnMut(usize, usize, f64)) {
+    /// [`Passes::has_no_weighted_path`]). The layers for which `wanted(layer)` is false are
+    /// skipped.
+    pub(crate) fn gradient(
+        &self,
+        flat: &FlatMdd,
+        wanted: impl Fn(usize) -> bool,
+        mut add: impl FnMut(usize, usize, f64),
+    ) {
         let last_layer = flat.number_layers() - 1;
         for layer in 0..last_layer {
+            if !wanted(layer) {
+                continue;
+            }
             let factor = 1.0 / self.scale[layer + 1];
             let next = flat.nodes(layer + 1).start;
             for node in flat.nodes(layer) {
@@ -427,7 +444,11 @@ pub fn log_wmc_and_gradient(mdd: &Mdd, weights: &[Vec<f64>]) -> (f64, Vec<Vec<f6
     let log_count = with_passes(mdd, weights, |passes, flat| {
         let log_count = passes.log_wmc();
         if log_count != f64::NEG_INFINITY {
-            passes.gradient(flat, |layer, value, share| gradient[layer][value] += share);
+            passes.gradient(
+                flat,
+                |_| true,
+                |layer, value, share| gradient[layer][value] += share,
+            );
         }
         log_count
     });

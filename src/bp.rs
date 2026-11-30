@@ -648,8 +648,9 @@ impl Workspace {
 
     /// Computes the local beliefs of MDD `mdd_index` about every variable of its scope, from its
     /// current messages: the normalised gradient of its weighted count with respect to the labels
-    /// of each layer, or a uniform belief if no path has a positive weight.
-    fn local_beliefs(&mut self, mdd_index: usize, mdd: &CompiledConstraint) {
+    /// of each layer, or a uniform belief if no path has a positive weight. The beliefs about the
+    /// `decided` variables, which nothing reads, are left uniform.
+    fn local_beliefs(&mut self, mdd_index: usize, mdd: &CompiledConstraint, decided: &[bool]) {
         let slots = self.first_slot[mdd_index]..self.first_slot[mdd_index + 1];
         let beliefs = &mut self.beliefs;
         let slot_values = &self.slot_values;
@@ -663,7 +664,10 @@ impl Workspace {
             self.passes
                 .run(flat, |layer| &messages[slot_values.get(first + layer)]);
             if !self.passes.has_no_weighted_path() {
-                self.passes.gradient(flat, |layer, value, share| {
+                // Only the beliefs about the free variables are read.
+                let slot_var = &self.slot_var;
+                let wanted = |layer: usize| !decided[slot_var[first + layer]];
+                self.passes.gradient(flat, wanted, |layer, value, share| {
                     beliefs[slot_values.start[first + layer] + value] += share
                 });
             }
@@ -687,7 +691,7 @@ impl Workspace {
         // same thing at every round, and is computed in the first only.
         for (mdd_index, mdd) in mdds.iter().enumerate() {
             if self.recomputed(mdd_index, first) {
-                self.local_beliefs(mdd_index, mdd);
+                self.local_beliefs(mdd_index, mdd, decided);
             }
         }
 
