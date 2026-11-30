@@ -3,7 +3,7 @@ name = "aicad"
 version = "1.0.0-rc.1"
 edition = "2024"
 rust-version = "1.95"
-description = "A library to solve Constraint satisfaction problems with Multi-valued decision diagrams and, optionnaly, neural networks"
+description = "A library to solve Constraint satisfaction problems with Multi-valued decision diagrams and, optionally, neural networks"
 license = "MIT"
 repository = "https://github.com/AlexandreDubray/aicad"
 documentation = "https://docs.rs/aicad"
@@ -12,7 +12,6 @@ readme = "README.md"
 keywords = ["Optimisation", "Satisfiability", "MDD", "constraints", "neural-networks"]
 categories = ["algorithms", "science", "mathematics"]
 exclude = [".github/", ".githooks/", "docs/", "scripts/", "python/", "pyproject.toml", "CONTRIBUTING.md"]
-crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rustc-hash = "2.1"
@@ -20,16 +19,15 @@ pyo3 = { version = "0.28", features = ["num-bigint"], optional = true }
 num-bigint = "0.4"
 rayon = "1"
 rand = "0.10"
-rand_xoshiro = "0.8"
 deepsize = "0.2.0"
 # need to deactivate op-fusion due to a bug in cubecl resulting in invalid memory access
 #burn = { version = "~0.21", features = ["train", "ndarray", "cuda"] }
 burn = { version = "~0.21", default-features = false, features = ["train", "ndarray", "cuda", "std", "autotune"], optional = true }
-serde = "1.0"
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 log = "0.4"
 pyo3-log = { version = "0.13", optional = true }
-dyn-clone = ">=0.1"
+dyn-clone = "1"
 indicatif = { version = "0.18", features = ["rayon"] }
 
 [features]

@@ -75,22 +75,32 @@ jobs:
 
   # The Python package in both builds: the slim wheel (no burn) must work and refuse learning
   # clearly, the full wheel runs everything. The user guide executes its examples, so building
-  # it with -W is also the test that the guide matches the library.
+  # it with -W is also the test that the guide matches the library. The slim wheel also runs on
+  # the oldest Python that pyproject.toml accepts (`requires-python`), on a runner that still
+  # provides it.
   python:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
           - name: slim
             features: python
+            python: "3.12"
+            os: ubuntu-latest
           - name: full
             features: python,learning
+            python: "3.12"
+            os: ubuntu-latest
+          - name: slim-oldest
+            features: python
+            python: "3.8"
+            os: ubuntu-22.04
     name: python (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
