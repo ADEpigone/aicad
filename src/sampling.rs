@@ -72,6 +72,12 @@ pub fn sample_categorical_with<R: Rng + ?Sized>(weights: &[f64], rng: &mut R) ->
         total.is_finite() && total > 0.0,
         "cannot sample from weights {weights:?}: they must have a positive, finite sum"
     );
+    draw_with_total(weights, total, rng)
+}
+
+/// The index of the share of `total`, the sum of `weights`, that a uniform draw falls in. `total`
+/// must be positive and finite.
+fn draw_with_total<R: Rng + ?Sized>(weights: &[f64], total: f64, rng: &mut R) -> usize {
     let mut target = rng.random_range(0.0..total);
     for (index, &weight) in weights.iter().enumerate() {
         target -= weight;
@@ -123,7 +129,7 @@ pub fn uniform_weights(mdd: &Mdd) -> Vec<Vec<f64>> {
 /// share of the total contains it is taken.
 ///
 /// The path is a solution if `mdd` is exact; a relaxed diagram can yield an assignment that
-/// violates a constraint. The random generator is the thread's own (see `crate::utils`).
+/// violates a constraint. The random generator is the process-wide one (see `crate::utils`), locked once per path.
 ///
 /// # Panics
 ///
@@ -141,22 +147,32 @@ pub fn sample_solution(mdd: &Mdd, weights: &[Vec<f64>]) -> Vec<ValueIndex> {
         "sample_solution needs one row of weights per layer but the sink's"
     );
     let mut path = Vec::with_capacity(weights.len());
-    let mut node = mdd.root();
-    while node != mdd.sink() {
-        let NodeIndex(layer, _) = node;
-        let edges: Vec<(ValueIndex, NodeIndex)> = mdd.children(node).collect();
-        let edge_weights: Vec<f64> = edges
-            .iter()
-            .map(|&(value, _)| weights[layer][value.0])
-            .collect();
-        assert!(
-            edge_weights.iter().sum::<f64>() > 0.0,
-            "every edge leaving node {node:?} has a weight of zero: nothing can be sampled"
-        );
-        let (value, to) = edges[sample_categorical(&edge_weights)];
-        path.push(value);
-        node = to;
-    }
+    let mut edge_weights: Vec<f64> = Vec::new();
+    // One lock of the process-wide generator for the whole path, not one per node.
+    crate::utils::with_rng(|rng| {
+        let mut node = mdd.root();
+        while node != mdd.sink() {
+            let NodeIndex(layer, _) = node;
+            edge_weights.clear();
+            edge_weights.extend(mdd.children(node).map(|(value, _)| weights[layer][value.0]));
+            let total: f64 = edge_weights.iter().sum();
+            assert!(
+                total > 0.0,
+                "every edge leaving node {node:?} has a weight of zero: nothing can be sampled"
+            );
+            assert!(
+                total.is_finite(),
+                "cannot sample from weights {edge_weights:?}: they must have a positive, finite sum"
+            );
+            let chosen = draw_with_total(&edge_weights, total, rng);
+            let (value, to) = mdd
+                .children(node)
+                .nth(chosen)
+                .expect("the index of an edge of the node");
+            path.push(value);
+            node = to;
+        }
+    });
     path
 }
 
