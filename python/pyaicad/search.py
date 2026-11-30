@@ -171,7 +171,7 @@ def _load(checkpoint: Union[Checkpoint, str, "os.PathLike[str]"]) -> Checkpoint:
 
 @dataclass(frozen=True)
 class NeuralPriorSearch(_LocalSearch):
-    """Solves by local search guided by a trained network: at each iteration, part of the current
+    r"""Solves by local search guided by a trained network: at each iteration, part of the current
     assignment is destroyed and repaired from the network's predictions (its prior over the
     values).
 

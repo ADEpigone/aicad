@@ -1,0 +1,5 @@
+# Entries that stubtest may skip in every build of the native module (see
+# .github/workflows/rust.yml). Regular expressions on the full names.
+
+# pyo3 generates `__all__`; the stub does not repeat it.
+pyaicad\._core\.__all__

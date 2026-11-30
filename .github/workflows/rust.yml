@@ -112,6 +112,19 @@ jobs:
         env:
           VIRTUAL_ENV: ${{ github.workspace }}/.venv
       - run: .venv/bin/python -m pytest -q -rs
+      # The stub `python/pyaicad/_core.pyi` is written by hand: stubtest compares it with the
+      # module just built, so a binding that changes without its stub fails here. The slim build
+      # has no training, which its own allowlist declares. Recent mypy needs Python 3.9 or later.
+      - name: The stub matches the native module
+        if: matrix.python != '3.8'
+        run: |
+          .venv/bin/pip install mypy
+          allow="--allowlist python/stubtest/allowlist.txt"
+          if [ "${{ matrix.features }}" = python ]; then
+            allow="$allow --allowlist python/stubtest/allowlist-slim.txt"
+          fi
+          .venv/bin/python -m mypy.stubtest pyaicad._core $allow
+          .venv/bin/python -m mypy python/pyaicad
       - name: Build the user guide
         if: matrix.name == 'full'
         run: |
