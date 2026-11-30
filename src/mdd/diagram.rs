@@ -32,7 +32,7 @@ use super::*;
 use crate::modelling::*;
 
 use num_bigint::BigUint;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A decision diagram of the solutions of some constraints of a problem. A [`Compiler`]
 /// builds and refines it; see [`mdd`](crate::mdd) for how.
@@ -54,6 +54,9 @@ pub struct Mdd {
     pub(super) active_edges: usize,
     /// Deactivated edges not yet dropped by a clean; the walks of the folds pay for these.
     pub(super) stale_edges: usize,
+    /// The read-only layout of the diagram for the passes that walk it, built on the first call
+    /// to [`Mdd::flat`] and dropped by [`Mdd::forget_flat`] when the compiler changes the diagram.
+    pub(super) flat: OnceLock<FlatMdd>,
 }
 
 impl Mdd {
@@ -69,6 +72,7 @@ impl Mdd {
             stale_nodes: 0,
             active_edges: 0,
             stale_edges: 0,
+            flat: OnceLock::new(),
         }
     }
 
@@ -87,6 +91,7 @@ impl Mdd {
             stale_nodes: 0,
             active_edges,
             stale_edges: 0,
+            flat: OnceLock::new(),
         }
     }
 
@@ -111,6 +116,19 @@ impl Mdd {
         self.stale_nodes = 0;
         self.active_edges = 0;
         self.stale_edges = 0;
+        self.forget_flat();
+    }
+
+    /// The read-only layout of the diagram that the passes of [`super::wmc`] and
+    /// [`crate::bp`] walk, built the first time it is asked for and kept until the diagram
+    /// changes. See [`FlatMdd`].
+    pub fn flat(&self) -> &FlatMdd {
+        self.flat.get_or_init(|| FlatMdd::new(self))
+    }
+
+    /// Drops the layout of [`Mdd::flat`], which no longer describes the diagram once it changes.
+    pub(super) fn forget_flat(&mut self) {
+        self.flat.take();
     }
 
     /// Number of layers, the sink's included; 0 for an unsatisfiable diagram.

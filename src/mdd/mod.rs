@@ -10,6 +10,8 @@
 //! - [`Compiler`] builds a diagram from any subset of the constraints of a problem and refines it,
 //!   as many times as wanted and with growing widths if wanted.
 //! - [`Mdd`] is the diagram itself, which a [`Compiler`] owns and lends out between refinements.
+//! - [`FlatMdd`] is a read-only copy of a finished diagram laid out for the passes that walk it
+//!   many times (weighted counting, belief propagation).
 //! - [`MddArena`] caches the diagram of each constraint shape so that identical constraints on
 //!   different variables share it.
 //! - [`heuristics`] holds the choices that steer the compilation.
@@ -58,6 +60,7 @@ pub(crate) mod arena;
 pub(crate) mod compiler;
 pub(crate) mod diagram;
 pub(crate) mod edge;
+mod flat;
 mod inspect;
 mod memory;
 pub(crate) mod node;
@@ -65,6 +68,7 @@ pub(crate) mod node;
 pub use arena::MddArena;
 pub use compiler::Compiler;
 pub use diagram::Mdd;
+pub use flat::FlatMdd;
 
 pub use arena::{CompiledConstraint, MddCompilationConfig, compile_constraints};
 pub(crate) use edge::Edge;

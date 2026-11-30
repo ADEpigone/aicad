@@ -115,6 +115,10 @@
 //! - **Shape only.** Every function takes an [`Mdd`] and reads its layers, nodes and edges, so it
 //!   runs on a freshly compiled diagram as well as on one shared through the arena, whose
 //!   variables are not those of the constraint using it.
+//! - **The passes walk the flat layout.** They read [`Mdd::flat`], a compressed sparse row copy
+//!   of the diagram built once and kept with it (see [`FlatMdd`]), in the same order of nodes
+//!   and edges as the diagram, so the sums are the same. Their buffers (`Passes`) belong to the
+//!   thread and are reused from one call to the next: a call allocates only what it returns.
 //! - **The diagram must be well formed.** The passes assume what `Compiler::new`, `Compiler::refine` and the
 //!   diagrams made from them guarantee: a single root and a single sink, which are node `0` of
 //!   their layer, and only active edges, each going from a layer to the next. Debug builds check
@@ -163,26 +167,119 @@
 //! assert!((gradient[0][1] - 1.0).abs() < 1e-12);
 //! ```
 
-use super::{Mdd, NodeIndex};
+use std::cell::RefCell;
 
-/// What the passes of this module compute: the rescaled `alpha` and `beta` of the module
-/// documentation and the constants that rescaled them.
-struct Scaled {
-    /// `alpha[layer][node]` is $\hat\alpha$; every layer sums to one, or to zero if no weight
-    /// reaches it.
-    alpha: Vec<Vec<f64>>,
-    /// `beta[layer][node]` is $\hat\beta$.
-    beta: Vec<Vec<f64>>,
+use super::{FlatMdd, Mdd, NodeIndex};
+
+/// The buffers of the passes: the rescaled `alpha` and `beta` of the module documentation, and
+/// the constants that rescaled them. They are indexed by the nodes of a [`FlatMdd`], and reused
+/// from one diagram to the next, so that a pass allocates nothing once they have grown.
+#[derive(Default)]
+pub(crate) struct Passes {
+    /// `alpha[node]` is $\hat\alpha$; every layer sums to one, or to zero if no weight reaches it.
+    alpha: Vec<f64>,
+    /// `beta[node]` is $\hat\beta$.
+    beta: Vec<f64>,
     /// `scale[layer]` is $c_{layer}$, the factor of the forward pass in that layer (`1.0` for the
     /// root's layer). One of them is zero exactly when the diagram has no weighted path.
     scale: Vec<f64>,
 }
 
-impl Scaled {
-    /// $\ln \mathrm{WMC}$, `-inf` if the diagram has no weighted path.
-    fn log_wmc(&self) -> f64 {
+impl Passes {
+    /// Runs both passes over `flat`, a satisfiable diagram, where `weight(layer)` is the row of
+    /// weights of a layer, indexed by value. Panics if a row is shorter than the largest value of
+    /// its layer.
+    pub(crate) fn run<'w>(&mut self, flat: &FlatMdd, weight: impl Fn(usize) -> &'w [f64]) {
+        let last_layer = flat.number_layers() - 1;
+        let nodes = flat.number_nodes();
+        self.alpha.clear();
+        self.alpha.resize(nodes, 0.0);
+        self.beta.clear();
+        self.beta.resize(nodes, 0.0);
+        self.scale.clear();
+
+        // Forward. The root is the only node of layer 0 and carries all the weight, 1.
+        self.scale.push(1.0);
+        self.alpha[0] = 1.0;
+        for layer in 0..last_layer {
+            let weights = weight(layer);
+            let next = flat.nodes(layer + 1);
+            let (here, below) = self.alpha.split_at_mut(next.start);
+            let next_alpha = &mut below[..next.len()];
+            for node in flat.nodes(layer) {
+                let mass = here[node];
+                // No mass can go through this node.
+                if mass == 0.0 {
+                    continue;
+                }
+                for edge in flat.children(node) {
+                    next_alpha[flat.to(edge)] += mass * weights[flat.value(edge)];
+                }
+            }
+            let total: f64 = next_alpha.iter().sum();
+            if total > 0.0 {
+                for mass in next_alpha.iter_mut() {
+                    *mass /= total;
+                }
+            }
+            self.scale.push(total);
+        }
+
+        // Backward, with the constants of the forward pass.
+        let sink = flat.nodes(last_layer).start;
+        self.beta[sink] = 1.0;
+        for layer in (0..last_layer).rev() {
+            let scale = self.scale[layer + 1];
+            if scale > 0.0 {
+                let weights = weight(layer);
+                let next = flat.nodes(layer + 1);
+                let (here, below) = self.beta.split_at_mut(next.start);
+                let next_beta = &below[..next.len()];
+                for node in flat.nodes(layer) {
+                    let mut mass = 0.0;
+                    for edge in flat.children(node) {
+                        mass += weights[flat.value(edge)] * next_beta[flat.to(edge)];
+                    }
+                    here[node] = mass / scale;
+                }
+            }
+        }
+    }
+
+    /// $\ln \mathrm{WMC}$ of the last run, `-inf` if the diagram has no weighted path.
+    pub(crate) fn log_wmc(&self) -> f64 {
         self.scale.iter().map(|c| c.ln()).sum()
     }
+
+    /// Calls `add(layer, value, derivative)` once per edge, in the order of the edges, with the
+    /// share of the edge in $\partial \ln \mathrm{WMC} / \partial w_{layer, value}$: summing them
+    /// per layer and value gives the gradient. Expects a diagram with a weighted path (a finite
+    /// [`Passes::log_wmc`]).
+    pub(crate) fn gradient(&self, flat: &FlatMdd, mut add: impl FnMut(usize, usize, f64)) {
+        let last_layer = flat.number_layers() - 1;
+        for layer in 0..last_layer {
+            let factor = 1.0 / self.scale[layer + 1];
+            let next = flat.nodes(layer + 1).start;
+            for node in flat.nodes(layer) {
+                let alpha = self.alpha[node];
+                if alpha == 0.0 {
+                    continue;
+                }
+                for edge in flat.children(node) {
+                    add(
+                        layer,
+                        flat.value(edge),
+                        factor * alpha * self.beta[next + flat.to(edge)],
+                    );
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// The buffers of the passes of this thread, reused by every call of the public functions.
+    static PASSES: RefCell<Passes> = RefCell::new(Passes::default());
 }
 
 /// Panics, with a message naming the problem, if the diagram does not have the shape that the
@@ -235,8 +332,9 @@ fn assert_well_formed(mdd: &Mdd) {
     }
 }
 
-/// Runs both passes. Panics if `weights` does not have one row per layer but the sink's.
-fn scaled_forward_backward(mdd: &Mdd, weights: &[Vec<f64>]) -> Scaled {
+/// Checks the diagram (in debug builds) and the number of rows of `weights`, then runs both passes
+/// in this thread's buffers and hands them to `read`.
+fn with_passes<T>(mdd: &Mdd, weights: &[Vec<f64>], read: impl FnOnce(&Passes, &FlatMdd) -> T) -> T {
     if cfg!(debug_assertions) {
         assert_well_formed(mdd);
     }
@@ -248,55 +346,11 @@ fn scaled_forward_backward(mdd: &Mdd, weights: &[Vec<f64>]) -> Scaled {
             weights.len()
         );
     }
-
-    // Forward. The root is the only node of layer 0 and carries all the weight, 1.
-    let mut alpha: Vec<Vec<f64>> = Vec::with_capacity(last_layer + 1);
-    let mut scale = vec![1.0];
-    alpha.push(vec![1.0]);
-    for layer in 0..last_layer {
-        let mut next_alpha = vec![0.0; mdd.number_nodes_in_layer(layer + 1)];
-        for node in mdd.nodes_in_layer(layer) {
-            let mass = alpha[layer][node.position()];
-            // No mass can go through this node.
-            if mass == 0.0 {
-                continue;
-            }
-            for edge in mdd[node].iter_children() {
-                let value = mdd[edge].assignment();
-                let weight = weights[layer][value.0];
-                next_alpha[mdd[edge].to().position()] += mass * weight;
-            }
-        }
-        let total: f64 = next_alpha.iter().sum();
-        if total > 0.0 {
-            for mass in &mut next_alpha {
-                *mass /= total;
-            }
-        }
-        scale.push(total);
-        alpha.push(next_alpha);
-    }
-
-    // Backward, with the constants of the forward pass.
-    let mut beta: Vec<Vec<f64>> = vec![Vec::new(); last_layer + 1];
-    beta[last_layer] = vec![1.0];
-    for layer in (0..last_layer).rev() {
-        let mut layer_beta = vec![0.0; mdd.number_nodes_in_layer(layer)];
-        if scale[layer + 1] > 0.0 {
-            for node in mdd.nodes_in_layer(layer) {
-                let mut mass = 0.0;
-                for edge in mdd[node].iter_children() {
-                    let value = mdd[edge].assignment();
-                    let weight = weights[layer][value.0];
-                    mass += weight * beta[layer + 1][mdd[edge].to().position()];
-                }
-                layer_beta[node.position()] = mass / scale[layer + 1];
-            }
-        }
-        beta[layer] = layer_beta;
-    }
-
-    Scaled { alpha, beta, scale }
+    let flat = mdd.flat();
+    PASSES.with_borrow_mut(|passes| {
+        passes.run(flat, |layer| &weights[layer]);
+        read(passes, flat)
+    })
 }
 
 /// The logarithm of the weighted model count of `mdd`: the total weight of its root-to-sink
@@ -316,7 +370,7 @@ pub fn log_wmc(mdd: &Mdd, weights: &[Vec<f64>]) -> f64 {
     if mdd.is_unsat() {
         return f64::NEG_INFINITY;
     }
-    scaled_forward_backward(mdd, weights).log_wmc()
+    with_passes(mdd, weights, |passes, _| passes.log_wmc())
 }
 
 /// The weighted model count of `mdd`, see [`log_wmc`]. It underflows to zero when the count is
@@ -345,26 +399,13 @@ pub fn log_wmc_and_gradient(mdd: &Mdd, weights: &[Vec<f64>]) -> (f64, Vec<Vec<f6
     if mdd.is_unsat() {
         return (f64::NEG_INFINITY, gradient);
     }
-    let scaled = scaled_forward_backward(mdd, weights);
-    let log_count = scaled.log_wmc();
-    let last_layer = mdd.sink().layer();
-    if log_count == f64::NEG_INFINITY {
-        return (log_count, gradient);
-    }
-
-    for (layer, row) in gradient.iter_mut().enumerate().take(last_layer) {
-        let factor = 1.0 / scaled.scale[layer + 1];
-        for node in mdd.nodes_in_layer(layer) {
-            let alpha = scaled.alpha[layer][node.position()];
-            if alpha == 0.0 {
-                continue;
-            }
-            for edge in mdd[node].iter_children() {
-                let value = mdd[edge].assignment();
-                row[value.0] += factor * alpha * scaled.beta[layer + 1][mdd[edge].to().position()];
-            }
+    let log_count = with_passes(mdd, weights, |passes, flat| {
+        let log_count = passes.log_wmc();
+        if log_count != f64::NEG_INFINITY {
+            passes.gradient(flat, |layer, value, share| gradient[layer][value] += share);
         }
-    }
+        log_count
+    });
     (log_count, gradient)
 }
 
@@ -587,18 +628,21 @@ mod tests {
         let mdd = build_mdd(problem, &constraints);
 
         let weights = by_layer(&mdd, &some_weights(4, 3));
-        let scaled = scaled_forward_backward(&mdd, &weights);
-        assert!(scaled.log_wmc() > f64::NEG_INFINITY);
+        let flat = mdd.flat();
+        let mut passes = Passes::default();
+        passes.run(flat, |layer| &weights[layer]);
+        assert!(passes.log_wmc() > f64::NEG_INFINITY);
         // Every path crosses each layer exactly once: the paths through the nodes of a layer add
         // up to the whole count, which is 1 once both passes are scaled.
         for layer in 0..mdd.number_layers() {
-            let through: f64 = scaled.alpha[layer]
+            let nodes = flat.nodes(layer);
+            let through: f64 = passes.alpha[nodes.clone()]
                 .iter()
-                .zip(&scaled.beta[layer])
+                .zip(&passes.beta[nodes.clone()])
                 .map(|(a, b)| a * b)
                 .sum();
             assert!((through - 1.0).abs() < 1e-9, "layer {layer}: {through}");
-            assert!((scaled.alpha[layer].iter().sum::<f64>() - 1.0).abs() < 1e-9);
+            assert!((passes.alpha[nodes].iter().sum::<f64>() - 1.0).abs() < 1e-9);
         }
     }
 
