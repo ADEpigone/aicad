@@ -40,6 +40,17 @@ pub struct Variable {
     constraints: Vec<ConstraintIndex>,
     /// Where the variable sits in the structure of the problem, if it was given one.
     position: Option<Vec<usize>>,
+    /// The smallest and the largest value when the domain holds every integer between them, as
+    /// most domains do: membership is then two comparisons instead of a scan.
+    interval: Option<(isize, isize)>,
+}
+
+/// The smallest and the largest value of `domain` if it holds every integer between them, `None`
+/// otherwise. `domain` has no repeated value.
+fn interval_of(domain: &[isize]) -> Option<(isize, isize)> {
+    let min = *domain.iter().min()?;
+    let max = *domain.iter().max()?;
+    (max.abs_diff(min) as u128 + 1 == domain.len() as u128).then_some((min, max))
 }
 
 impl Variable {
@@ -49,6 +60,7 @@ impl Variable {
     pub fn new(domain: Vec<isize>) -> Self {
         check_domain(&domain);
         Self {
+            interval: interval_of(&domain),
             domain,
             constraints: vec![],
             position: None,
@@ -80,13 +92,17 @@ impl Variable {
 
     /// True if `value` is in the domain.
     pub fn in_domain(&self, value: isize) -> bool {
-        self.domain.iter().copied().any(|v| v == value)
+        match self.interval {
+            Some((min, max)) => (min..=max).contains(&value),
+            None => self.domain.contains(&value),
+        }
     }
 
     /// Sets the domain of the variable to the given values. Panics if the domain is empty or
     /// repeats a value.
     pub fn set_domain(&mut self, domain: Vec<isize>) {
         check_domain(&domain);
+        self.interval = interval_of(&domain);
         self.domain = domain;
     }
 
@@ -121,6 +137,43 @@ impl Variable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_is_the_same_with_or_without_the_interval() {
+        for domain in [
+            vec![0, 1, 2, 3],
+            vec![3, 1, 2, 0],
+            vec![-2, 0, 2],
+            vec![5],
+            vec![-1, 0, 1, 7],
+            vec![isize::MIN, isize::MAX],
+        ] {
+            let mut variable = Variable::new(vec![0]);
+            variable.set_domain(domain.clone());
+            for value in [
+                -3,
+                -2,
+                -1,
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                isize::MIN,
+                isize::MAX,
+            ] {
+                assert_eq!(
+                    variable.in_domain(value),
+                    domain.contains(&value),
+                    "{value} in {domain:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_new_domain_replaces_the_old_one() {
