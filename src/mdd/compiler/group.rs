@@ -857,6 +857,7 @@ impl<C: Propagator> Group<C> {
 
     /// Panics unless both vectors of `layer` hold one row per node of the layer, `nodes` of them.
     /// See [`Compiler::check_invariants`].
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn check_rows(&self, layer: usize, nodes: usize) {
         let expected = nodes * self.width(layer);
         assert_eq!(

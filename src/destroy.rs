@@ -6,8 +6,6 @@
 #![deny(missing_docs)]
 #![warn(clippy::missing_docs_in_private_items)]
 
-use std::collections::HashSet;
-
 use rand::RngExt;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -142,17 +140,21 @@ impl DestroyOperator for RelatedDestroy {
         // overlap between scopes)
         let p_constraint = (self.fraction * n as f64 / (m as f64 * avg_scope)).clamp(0.0, 1.0);
 
-        let mut destroyed = HashSet::new();
+        // In the order the variables are first met, not through a hash set: the repair samples
+        // the variables in this order, so a hash order would make a seeded run irreproducible.
+        let mut seen = vec![false; problem.number_variables()];
+        let mut destroyed = Vec::new();
         for c in problem.iter_constraints() {
             if rng.random_bool(p_constraint) {
                 for v in problem[c].iter_scope() {
-                    if problem[v].domain_size() > 1 {
-                        destroyed.insert(v.0);
+                    if problem[v].domain_size() > 1 && !seen[v.0] {
+                        seen[v.0] = true;
+                        destroyed.push(v.0);
                     }
                 }
             }
         }
-        destroyed.into_iter().collect()
+        destroyed
     }
 }
 
@@ -307,6 +309,31 @@ mod tests {
         not_equals(&mut problem, vars[0], vars[1]);
         not_equals(&mut problem, vars[2], vars[3]);
         problem
+    }
+
+    /// Every operator gives the same variables, in the same order, for the same seed: the repair
+    /// samples the freed variables in that order, so a seeded search depends on it.
+    #[test]
+    fn every_operator_frees_the_same_variables_in_the_same_order_for_a_seed() {
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(30, vec![0, 1, 2]);
+        for i in 0..29 {
+            not_equals(&mut problem, vars[i], vars[i + 1]);
+        }
+        let assignment = vec![0; 30];
+        for kind in [
+            DestroyKind::Random,
+            DestroyKind::Worst,
+            DestroyKind::Related,
+            DestroyKind::Unit,
+        ] {
+            let op = kind.build(0.5);
+            let draw = || op.destroy(&problem, &assignment, &mut StdRng::seed_from_u64(3));
+            let first = draw();
+            for _ in 0..5 {
+                assert_eq!(draw(), first, "{kind:?} is not reproducible");
+            }
+        }
     }
 
     fn frequencies(
