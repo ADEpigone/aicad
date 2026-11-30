@@ -706,6 +706,66 @@ fn sample_loss_gradient_and_rounds(
     (loss, grad, rounds_run)
 }
 
+/// The settings of the ConsFormer-MDD loss ([`DecomposedMddLoss`]), as a training recipe takes
+/// them (see [`train_consformer_mdd`](super::train_consformer_mdd)).
+#[derive(Clone, Debug)]
+pub struct MddLossConfig {
+    /// How the constraints are compiled: the variable ordering of their diagrams. The width and
+    /// the pass limit are ignored, since the loss needs exact diagrams.
+    pub compilation: MddCompilationConfig,
+    /// Rounds of belief propagation that label the diagrams before the loss is computed: with
+    /// zero the diagrams are labelled with the probabilities of the network themselves, with more
+    /// the loss also sees what the other constraints say about each variable (see the module
+    /// documentation).
+    pub bp_rounds: usize,
+    /// Stops the rounds earlier, once no marginal moves by this much in a round (see
+    /// [`BpRounds`]); zero runs all `bp_rounds`. Finite and non-negative.
+    pub bp_tolerance: f64,
+    /// Multiplies the Gumbel noise added to the network's logits before their softmax: `1.0` is
+    /// the Gumbel-softmax relaxation of ConsFormer, `0.0` trains on the plain softmax, without
+    /// noise (the validation loss, used to keep the best network, is then deterministic too).
+    /// Finite and non-negative.
+    pub gumbel_scale: f32,
+}
+
+impl Default for MddLossConfig {
+    /// Exact diagrams in the default ordering, no belief propagation, and the Gumbel noise of
+    /// ConsFormer.
+    fn default() -> Self {
+        Self {
+            compilation: MddCompilationConfig::default(),
+            bp_rounds: 0,
+            bp_tolerance: 0.0,
+            gumbel_scale: 1.0,
+        }
+    }
+}
+
+impl MddLossConfig {
+    /// Checks the settings.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) if `bp_tolerance` or
+    /// `gumbel_scale` is negative or not finite.
+    pub fn check(&self) -> crate::Result<()> {
+        if !self.bp_tolerance.is_finite() || self.bp_tolerance < 0.0 {
+            return Err(crate::Error::invalid_argument(format!(
+                "bp_tolerance: the tolerance of belief propagation must be finite and \
+                 non-negative, got {}",
+                self.bp_tolerance
+            )));
+        }
+        if !self.gumbel_scale.is_finite() || self.gumbel_scale < 0.0 {
+            return Err(crate::Error::invalid_argument(format!(
+                "gumbel_scale: must be finite and non-negative, got {}",
+                self.gumbel_scale
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Plain (unweighted) per-constraint mean of `-log(wmc+eps)`, per-sample then per-batch -- see
 /// `sample_loss_and_gradient`.
 ///
@@ -762,6 +822,15 @@ impl DecomposedMddLoss {
             problems: Vec::new(),
             compiled: HashMap::new(),
         }
+    }
+
+    /// The loss with the settings of `config`, for a network predicting `domain_size` values per
+    /// variable. Panics if the settings do not pass [`MddLossConfig::check`].
+    pub fn from_config(config: &MddLossConfig, domain_size: usize) -> Self {
+        Self::new(config.compilation.clone(), domain_size)
+            .with_bp_rounds(config.bp_rounds)
+            .with_bp_tolerance(config.bp_tolerance)
+            .with_gumbel_scale(config.gumbel_scale)
     }
 
     /// Labels the diagram of each constraint with the probabilities of the network after

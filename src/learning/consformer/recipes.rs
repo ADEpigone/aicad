@@ -15,9 +15,8 @@ use burn::tensor::backend::AutodiffBackend;
 use rand::seq::SliceRandom;
 
 use crate::destroy::DestroyOperator;
-use crate::learning::consformer::{ConsFormerLoss, DecomposedMddLoss};
+use crate::learning::consformer::{ConsFormerLoss, DecomposedMddLoss, MddLossConfig};
 use crate::learning::{TrainingConfig, train_model};
-use crate::mdd::MddCompilationConfig;
 use crate::modelling::Problem;
 use crate::neural::consformer::{
     ConsFormerBatch, ConsFormerBatcher, ConsFormerConfig, ConsFormerDataset, ConsFormerSample,
@@ -137,17 +136,13 @@ pub fn train_consformer_on<B: AutodiffBackend>(
 
 /// Trains ConsFormer against the exact weighted model count of the MDD of each constraint, on the
 /// best device found. See [`train_consformer_mdd_on`].
-#[allow(clippy::too_many_arguments)]
 pub fn train_consformer_mdd(
     problems: Vec<Arc<Problem>>,
     validation: Option<Vec<Arc<Problem>>>,
     network_config: ConsFormerConfig,
     training_config: TrainingConfig,
     destroy: Option<Arc<dyn DestroyOperator>>,
-    compilation: MddCompilationConfig,
-    bp_rounds: usize,
-    bp_tolerance: f64,
-    gumbel_scale: f32,
+    loss: MddLossConfig,
     checkpoint_dir: &Path,
 ) -> crate::Result<()> {
     dispatch_backend!(
@@ -158,38 +153,29 @@ pub fn train_consformer_mdd(
         network_config,
         training_config,
         destroy,
-        compilation,
-        bp_rounds,
-        bp_tolerance,
-        gumbel_scale,
+        loss,
         checkpoint_dir,
     )
 }
 
 /// Trains ConsFormer against the exact weighted model count of the MDD of each constraint (see
-/// [`DecomposedMddLoss`]), on the backend `B`. Otherwise like [`train_consformer_on`]: same network,
-/// same split, same checkpoint. `destroy` picks the variables to re-predict in a training sample,
-/// as local search does; with `None`, they are a random `mask_fraction` of them (all of them for the
-/// usual `mask_fraction` of `1.0`). With a destroy operator, the kept variables hold the values of a
-/// random assignment and are evidence in belief propagation, as in the repair of the local search,
-/// and the loss of each sample is the mean over the constraints they leave satisfiable (see
-/// [`DecomposedMddLoss::with_infeasible_constraints_skipped`]). `compilation` says how the MDDs are compiled, once, for all the problems. `bp_rounds` is the
-/// number of rounds of belief propagation that label the diagrams before the loss is computed:
-/// with zero the diagrams are labelled with the probabilities of the network themselves, with more
-/// the loss also sees what the other constraints say about each variable (see
-/// [`DecomposedMddLoss`]); with a positive `bp_tolerance` they stop earlier, once no marginal moves by
-/// that much in a round (see [`crate::bp::BpRounds`]), and zero runs all `bp_rounds`. `gumbel_scale` multiplies the Gumbel noise added to the network's logits
-/// before their softmax: `1.0` is the Gumbel-softmax relaxation of ConsFormer, `0.0` trains on the
-/// plain softmax, without noise (the validation loss, used to keep the best network, is then
-/// deterministic too).
+/// [`DecomposedMddLoss`]), with the settings of `loss` (see [`MddLossConfig`]), on the backend `B`.
+/// Otherwise like [`train_consformer_on`]: same network, same split, same checkpoint. `destroy`
+/// picks the variables to re-predict in a training sample, as local search does; with `None`, they
+/// are a random `mask_fraction` of them (all of them for the usual `mask_fraction` of `1.0`). With
+/// a destroy operator, the kept variables hold the values of a random assignment and are evidence
+/// in belief propagation, as in the repair of the local search, and the loss of each sample is the
+/// mean over the constraints they leave satisfiable (see
+/// [`DecomposedMddLoss::with_infeasible_constraints_skipped`]). The MDDs are compiled once, for all
+/// the problems.
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArgument`](crate::Error::InvalidArgument) if `bp_tolerance` or `gumbel_scale` is
-/// negative or not finite, [`Error::Io`](crate::Error::Io) if the checkpoint directory cannot be
+/// [`Error::InvalidArgument`](crate::Error::InvalidArgument) if `loss` does not pass
+/// [`MddLossConfig::check`], [`Error::Io`](crate::Error::Io) if the checkpoint directory cannot be
 /// prepared, and [`Error::Checkpoint`](crate::Error::Checkpoint) if the initial weights cannot be
 /// loaded.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // The device, then the arguments of `train_consformer_mdd`.
 pub fn train_consformer_mdd_on<B: AutodiffBackend>(
     device: B::Device,
     problems: Vec<Arc<Problem>>,
@@ -197,31 +183,15 @@ pub fn train_consformer_mdd_on<B: AutodiffBackend>(
     network_config: ConsFormerConfig,
     training_config: TrainingConfig,
     destroy: Option<Arc<dyn DestroyOperator>>,
-    compilation: MddCompilationConfig,
-    bp_rounds: usize,
-    bp_tolerance: f64,
-    gumbel_scale: f32,
+    loss: MddLossConfig,
     checkpoint_dir: &Path,
 ) -> crate::Result<()> {
-    if !bp_tolerance.is_finite() || bp_tolerance < 0.0 {
-        return Err(crate::Error::invalid_argument(format!(
-            "bp_tolerance: the tolerance of belief propagation must be finite and non-negative, got \
-             {bp_tolerance}"
-        )));
-    }
-    if !gumbel_scale.is_finite() || gumbel_scale < 0.0 {
-        return Err(crate::Error::invalid_argument(format!(
-            "gumbel_scale: must be finite and non-negative, got {gumbel_scale}"
-        )));
-    }
+    loss.check()?;
     prepare_checkpoint_dir(checkpoint_dir, &network_config)?;
 
     let (all_problems, problems, validation_problems) =
         split_train_validation(problems, validation);
-    let loss = DecomposedMddLoss::new(compilation, network_config.domain_size)
-        .with_bp_rounds(bp_rounds)
-        .with_bp_tolerance(bp_tolerance)
-        .with_gumbel_scale(gumbel_scale)
+    let loss = DecomposedMddLoss::from_config(&loss, network_config.domain_size)
         .with_infeasible_constraints_skipped(destroy.is_some());
     let train_dataset = ConsFormerDataset::<B>::new(problems, &device);
     let validation_dataset =

@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use aicad::learning::TrainingConfig;
-use aicad::learning::consformer::train_consformer_mdd;
+use aicad::learning::consformer::{MddLossConfig, train_consformer_mdd};
 use aicad::local_search::{
     NeuralPriorBpSearchConfig, NeuralPriorSearchConfig, SearchConfig, SolveConfig, solve,
 };
-use aicad::mdd::MddCompilationConfig;
 use aicad::modelling::Status;
 use aicad::neural::consformer::ConsFormerConfig;
 use burn::config::Config;
@@ -67,10 +66,10 @@ fn a_network_is_trained_then_used_as_the_prior_of_a_search() {
         network,
         training_config,
         None, // no destroy operator: a random `mask_fraction` of the variables is re-predicted
-        MddCompilationConfig::default(),
-        1,   // rounds of belief propagation that label the diagrams before the loss
-        0.0, // tolerance that stops them earlier once the marginals settle (0: every round)
-        1.0, // scale of the Gumbel noise added to the logits (0: no noise)
+        MddLossConfig {
+            bp_rounds: 1, // rounds of belief propagation that label the diagrams before the loss
+            ..MddLossConfig::default()  // no tolerance (every round runs), Gumbel noise of scale 1
+        },
         &checkpoint,
     )
     .unwrap();

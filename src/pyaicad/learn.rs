@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 
-use crate::learning::consformer::{train_consformer as train, train_consformer_mdd as train_mdd};
+use crate::learning::consformer::{
+    MddLossConfig, train_consformer as train, train_consformer_mdd as train_mdd,
+};
 use crate::learning::{OptimiserConfig, TrainingConfig};
 use crate::mdd::MddCompilationConfig;
 use crate::modelling::Problem;
@@ -271,10 +273,12 @@ pub(crate) fn train_consformer_mdd(
             network_config,
             training_config,
             destroy,
-            compilation,
-            bp_rounds,
-            bp_tolerance,
-            gumbel_scale,
+            MddLossConfig {
+                compilation,
+                bp_rounds,
+                bp_tolerance,
+                gumbel_scale,
+            },
             &checkpoint_dir,
         )
     })

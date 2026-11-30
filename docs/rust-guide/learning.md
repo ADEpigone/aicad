@@ -38,8 +38,8 @@ them. The `coloring` function is the one of the previous chapter.
 
 A network is described by its configuration (`ConsFormerConfig`), and the optimisation by a
 `TrainingConfig`. `train_consformer_mdd` scores the network with the exact probability that its
-predictions satisfy each constraint, computed on the constraint's diagram, labelled beforehand by
-`bp_rounds` rounds of belief propagation (0 scores the predictions as they are, the messages being
+predictions satisfy each constraint, computed on the constraint's diagram. Its settings are an
+`MddLossConfig`: the diagrams are labelled beforehand by `bp_rounds` rounds of belief propagation (0 scores the predictions as they are, the messages being
 constants of the gradient; a positive `bp_tolerance` stops the rounds once the marginals settle); the predictions are the softmax of the network's logits after Gumbel noise
 multiplied by `gumbel_scale` (1 is the Gumbel-softmax relaxation of ConsFormer, 0 adds no noise).
 A destroy operator, if given, chooses the variables re-predicted in a training sample, as local search
