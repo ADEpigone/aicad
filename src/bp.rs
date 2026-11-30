@@ -83,10 +83,38 @@
 //!    c} \mu_{c^\prime \to x}(v).$$
 //!    The product is over the other constraints $c^\prime \neq c$ that contain $x$. Without the
 //!    division, $c$ would receive its own opinion back as new evidence and count it twice. The new
-//!    messages label the layer of $x$ in the MDD of $c$ for the next round.
+//!    messages label the layer of $x$ in the MDD of $c$ for the next round. How the division is
+//!    computed is detailed in *The cavity message* below.
 //!
 //! After the rounds (see [`BpRounds`]) the marginals $m_x$ are returned. With no round they are
 //! the priors.
+//!
+//! ## The cavity message
+//!
+//! Step 3 is computed in log space, from what step 2 adds up rather than from the marginal.
+//!
+//! 1. Step 2 computes, for each value $v$ of $x$, the logarithm of the marginal before
+//!    normalisation (a zero counting as `LOG_ZERO`, see *Numerics*):
+//!    $$\ell_x(v) = \ln q_x(v) + \sum_{c \ni x} \ln \mu_{c \to x}(v).$$
+//! 2. The marginal is its softmax: $m_x(v) = e^{\ell_x(v) - L} / Z$, with $L = \max_v \ell_x(v)$
+//!    and $Z = \sum_v e^{\ell_x(v) - L}$.
+//! 3. So $\ln m_x(v) - \ln \mu_{c \to x}(v) = \ell_x(v) - \ln \mu_{c \to x}(v) - L - \ln Z$. The
+//!    last two terms do not depend on $v$ and disappear when the message is normalised:
+//!    $$\mu_{x \to c}(v) \propto e^{d_c(v)}, \qquad d_c(v) = \ell_x(v) - \ln \mu_{c \to x}(v)
+//!    = \ln q_x(v) + \sum_{c^\prime \ni x,\ c^\prime \neq c} \ln \mu_{c^\prime \to x}(v),$$
+//!    the product of the prior and of the messages of the other constraints, as in step 3.
+//! 4. The largest exponent $D_c = \max_v d_c(v)$ is subtracted before exponentiating,
+//!    $\mu_{x \to c}(v) \propto e^{d_c(v) - D_c}$: the largest term is $1$, so the sum to normalise
+//!    by is at least $1$ and finite.
+//!
+//! Taking the logarithm of the normalised marginal instead, as earlier versions did, gives the
+//! same message up to rounding as long as no $m_x(v)$ underflows, and fails when the constraints
+//! leave $x$ no value they all accept. Then each value has a zero message from some constraint,
+//! the marginal concentrates on one of them, $a$, with $m_x(a) \approx 1$, and the cavity message
+//! to the constraint $c$ that rules $a$ out divides it by $\mu_{c \to x}(a) = 0$: $e^{0 -
+//! \text{LOG\_ZERO}} = e^{745}$ overflows to infinity, and normalising gives `NaN`. On graph
+//! colouring with few freed variables this happens, for instance, when the decided neighbours of
+//! a variable take all the colours. $d_c$ is a plain sum of logarithms and has neither problem.
 //!
 //! ## When to stop
 //!
@@ -495,8 +523,7 @@ struct Workspace {
     updated: Vec<f64>,
     /// The logarithm of each prior (`LOG_ZERO` for a zero).
     log_priors: Vec<f64>,
-    /// The logarithms of the marginals of the round being computed, before normalisation; then,
-    /// once the marginals are normalised, the logarithms of the marginals of the free variables.
+    /// The logarithms of the marginals of the round being computed, before normalisation.
     log_marginals: Vec<f64>,
     /// The logarithm of each local belief of a free variable, at the last round.
     log_beliefs: Vec<f64>,
@@ -622,7 +649,7 @@ impl Workspace {
     /// the call. Returns how far the marginal that moved most moved, in total variation distance.
     ///
     /// Each logarithm is taken once and kept while it is needed: that of each prior for the whole
-    /// call, that of each local belief and of each marginal for the round. A decided variable's
+    /// call, and that of each local belief for the round. A decided variable's
     /// marginal depends on its prior alone, so it is computed in the first round only.
     fn round(&mut self, mdds: &[CompiledConstraint], decided: &[bool], first: bool) -> f64 {
         // Every constraint computes its local beliefs for every variable in its scope from this
@@ -682,26 +709,26 @@ impl Workspace {
         }
         std::mem::swap(&mut self.marginals, &mut self.updated);
 
-        // Re-weight the MDDs' edges with the new marginals. A decided variable sends its prior,
+        // Re-weight the MDDs' edges with the new marginals, divided by the belief of the MDD: in
+        // log space, the logarithm of the marginal before normalisation minus that of the belief,
+        // then a stable softmax (see "The cavity message"). A decided variable sends its prior,
         // which its messages already are.
         for (var, &is_decided) in decided.iter().enumerate() {
             if is_decided {
                 continue;
             }
-            let values = self.var_values.get(var);
-            for (log_m, &m) in self.log_marginals[values.clone()]
-                .iter_mut()
-                .zip(&self.marginals[values.clone()])
-            {
-                *log_m = safe_ln(m);
-            }
-            let log_marginal = &self.log_marginals[values];
+            let log_marginal = &self.log_marginals[self.var_values.get(var)];
             for &slot in &self.var_slots[self.var_slot_start[var]..self.var_slot_start[var + 1]] {
                 let slot_values = self.slot_values.get(slot);
                 let message = &mut self.messages[slot_values.clone()];
                 let log_belief = &self.log_beliefs[slot_values];
+                let max = log_marginal
+                    .iter()
+                    .zip(log_belief)
+                    .map(|(&log_m, &log_b)| log_m - log_b)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 for ((w, &log_m), &log_b) in message.iter_mut().zip(log_marginal).zip(log_belief) {
-                    *w = (log_m - log_b).exp();
+                    *w = (log_m - log_b - max).exp();
                 }
                 normalize_or_uniform(message);
             }
@@ -1088,6 +1115,32 @@ mod tests {
         let both = belief_propagation(&mdds, &probs, &assignment, &decided, 3);
         let first = belief_propagation(&mdds[..1], &probs, &assignment, &decided, 3);
         assert_eq!(both, first);
+    }
+
+    #[test]
+    fn a_variable_left_without_a_value_gets_finite_messages() {
+        // x over {0, 1, 2}, with three neighbours decided at 0, 1 and 2: each value of x is ruled
+        // out by one constraint. The marginal of x leans to one value, and the message to the
+        // constraint that rules it out divided by its zero belief: computed from the normalised
+        // marginal, it overflowed to infinity and became `NaN` once normalised.
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(4, vec![0, 1, 2]);
+        for &y in &vars[1..] {
+            not_equals(&mut problem, vars[0], y);
+        }
+        let problem = Arc::new(problem);
+        let mdds: Vec<CompiledConstraint> = problem
+            .iter_constraints()
+            .map(|c| build_mdd(problem.clone(), &[c]))
+            .collect();
+        let probs = vec![vec![0.7, 0.2, 0.1]; 4];
+        let assignment = [ValueIndex(0), ValueIndex(0), ValueIndex(1), ValueIndex(2)];
+        let decided = [false, true, true, true];
+        with_workspace(&mdds, &probs, &assignment, &decided, |workspace| {
+            workspace.propagate(&mdds, &decided, BpRounds::fixed(3));
+            assert!(workspace.messages.iter().all(|w| w.is_finite()));
+            assert!(workspace.marginals.iter().all(|m| m.is_finite()));
+        });
     }
 
     #[test]
