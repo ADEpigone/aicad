@@ -493,8 +493,13 @@ struct Workspace {
     marginals: Vec<f64>,
     /// The marginals of the round being computed.
     updated: Vec<f64>,
-    /// The logarithms of the marginals of the round being computed, before normalisation.
+    /// The logarithm of each prior (`LOG_ZERO` for a zero).
+    log_priors: Vec<f64>,
+    /// The logarithms of the marginals of the round being computed, before normalisation; then,
+    /// once the marginals are normalised, the logarithms of the marginals of the free variables.
     log_marginals: Vec<f64>,
+    /// The logarithm of each local belief of a free variable, at the last round.
+    log_beliefs: Vec<f64>,
     /// The buffers of the passes over the MDDs.
     passes: Passes,
 }
@@ -531,6 +536,9 @@ impl Workspace {
         self.marginals.extend_from_slice(&self.priors);
         self.updated.resize(self.priors.len(), 0.0);
         self.log_marginals.resize(self.priors.len(), 0.0);
+        self.log_priors.clear();
+        self.log_priors
+            .extend(self.priors.iter().map(|&prior| safe_ln(prior)));
 
         self.first_slot.clear();
         self.slot_var.clear();
@@ -558,6 +566,7 @@ impl Workspace {
         self.first_slot.push(self.slot_var.len());
         self.beliefs.clear();
         self.beliefs.resize(self.slot_values.len(), 1.0);
+        self.log_beliefs.resize(self.slot_values.len(), 0.0);
 
         // The slots of each variable, in the order of the slots.
         for var in 0..num_vars {
@@ -609,9 +618,13 @@ impl Workspace {
         }
     }
 
-    /// One round (see "One round" in the module documentation). Returns how far the marginal that
-    /// moved most moved, in total variation distance.
-    fn round(&mut self, mdds: &[CompiledConstraint], decided: &[bool]) -> f64 {
+    /// One round (see "One round" in the module documentation); `first` for the first round of
+    /// the call. Returns how far the marginal that moved most moved, in total variation distance.
+    ///
+    /// Each logarithm is taken once and kept while it is needed: that of each prior for the whole
+    /// call, that of each local belief and of each marginal for the round. A decided variable's
+    /// marginal depends on its prior alone, so it is computed in the first round only.
+    fn round(&mut self, mdds: &[CompiledConstraint], decided: &[bool], first: bool) -> f64 {
         // Every constraint computes its local beliefs for every variable in its scope from this
         // round's messages, in one combined forward-backward pass each.
         // An MDD whose variables are all decided is skipped: its beliefs would only reach the
@@ -623,26 +636,41 @@ impl Workspace {
         }
 
         // Reset every variable's marginal to its prior, then accumulate every MDD's local belief.
-        for (log, &prior) in self.log_marginals.iter_mut().zip(&self.priors) {
-            *log = safe_ln(prior);
-        }
         for (var, &is_decided) in decided.iter().enumerate() {
-            if is_decided {
+            if is_decided && !first {
                 continue;
             }
             let values = self.var_values.get(var);
+            self.log_marginals[values.clone()].copy_from_slice(&self.log_priors[values.clone()]);
+            if is_decided {
+                continue;
+            }
             for &slot in &self.var_slots[self.var_slot_start[var]..self.var_slot_start[var + 1]] {
-                let belief = &self.beliefs[self.slot_values.get(slot)];
-                for (log_d, &b) in self.log_marginals[values.clone()].iter_mut().zip(belief) {
-                    *log_d += safe_ln(b);
+                let slot_values = self.slot_values.get(slot);
+                let log_beliefs = &mut self.log_beliefs[slot_values.clone()];
+                for (log_b, &b) in log_beliefs.iter_mut().zip(&self.beliefs[slot_values]) {
+                    *log_b = safe_ln(b);
+                }
+                for (log_d, &log_b) in self.log_marginals[values.clone()]
+                    .iter_mut()
+                    .zip(&*log_beliefs)
+                {
+                    *log_d += log_b;
                 }
             }
         }
 
-        // Updates the marginals for the variables, noting how far the largest one moved.
+        // Updates the marginals for the variables, noting how far the largest one moved. After
+        // the first round, a decided variable's marginal is the one of the round before, and has
+        // not moved.
         let mut largest_change: f64 = 0.0;
-        for var in 0..decided.len() {
+        for (var, &is_decided) in decided.iter().enumerate() {
             let values = self.var_values.get(var);
+            if is_decided && !first {
+                let (updated, marginals) = (&mut self.updated, &self.marginals);
+                updated[values.clone()].copy_from_slice(&marginals[values]);
+                continue;
+            }
             log_combine_and_normalize(
                 &self.log_marginals[values.clone()],
                 &mut self.updated[values.clone()],
@@ -660,13 +688,20 @@ impl Workspace {
             if is_decided {
                 continue;
             }
-            let marginal = &self.marginals[self.var_values.get(var)];
+            let values = self.var_values.get(var);
+            for (log_m, &m) in self.log_marginals[values.clone()]
+                .iter_mut()
+                .zip(&self.marginals[values.clone()])
+            {
+                *log_m = safe_ln(m);
+            }
+            let log_marginal = &self.log_marginals[values];
             for &slot in &self.var_slots[self.var_slot_start[var]..self.var_slot_start[var + 1]] {
-                let values = self.slot_values.get(slot);
-                let message = &mut self.messages[values.clone()];
-                let belief = &self.beliefs[values];
-                for ((w, &m), &l) in message.iter_mut().zip(marginal).zip(belief) {
-                    *w = (safe_ln(m) - safe_ln(l)).exp();
+                let slot_values = self.slot_values.get(slot);
+                let message = &mut self.messages[slot_values.clone()];
+                let log_belief = &self.log_beliefs[slot_values];
+                for ((w, &log_m), &log_b) in message.iter_mut().zip(log_marginal).zip(log_belief) {
+                    *w = (log_m - log_b).exp();
                 }
                 normalize_or_uniform(message);
             }
@@ -684,7 +719,7 @@ impl Workspace {
         let mut rounds_run = 0;
         for _ in 0..rounds.max {
             rounds_run += 1;
-            let largest_change = self.round(mdds, decided);
+            let largest_change = self.round(mdds, decided, rounds_run == 1);
             // Strictly below: a tolerance of zero never stops early.
             if largest_change < rounds.tolerance {
                 break;
