@@ -18,6 +18,7 @@
 
 use super::variable::Variable;
 use super::*;
+use std::sync::OnceLock;
 
 /// A set of variables and the constraints over them. See the [module documentation](crate::modelling).
 #[derive(Default)]
@@ -28,11 +29,15 @@ pub struct Problem {
     constraints: Vec<Box<dyn Constraint + Send + Sync>>,
     /// Destroy units declared by the modeller, see the module documentation.
     destroy_units: Vec<Vec<VariableIndex>>,
+    /// The candidate units of the unit destroy operator, built on first use. Everything that can
+    /// change them takes `&mut self` and empties this cell, see [`Problem::forget_units`].
+    unit_candidates: OnceLock<Vec<Vec<usize>>>,
 }
 
 impl Problem {
     /// Adds a variable with the given domain to the problem and returns its index.
     pub fn add_variable(&mut self, domain: Vec<isize>) -> VariableIndex {
+        self.forget_units();
         let ret = VariableIndex(self.variables.len());
         self.variables.push(Variable::new(domain));
         ret
@@ -56,6 +61,7 @@ impl Problem {
         &mut self,
         constraint: Box<dyn Constraint + Send + Sync>,
     ) -> ConstraintIndex {
+        self.forget_units();
         let ret = ConstraintIndex(self.constraints.len());
         for &variable in constraint.scope() {
             if variable.0 >= self.variables.len() {
@@ -94,12 +100,58 @@ impl Problem {
         }
         unit.sort_by_key(|v| v.0);
         unit.dedup();
+        self.forget_units();
         self.destroy_units.push(unit);
     }
 
     /// The destroy units declared with [`add_destroy_unit`](Self::add_destroy_unit), in order.
     pub fn destroy_units(&self) -> &[Vec<VariableIndex>] {
         &self.destroy_units
+    }
+
+    /// The candidate units of the unit destroy operator: the declared destroy units, or when there
+    /// are none the scopes of the constraints, each as the sorted, distinct *free* variables
+    /// (domain size above one) it holds, without the empty ones, and for scopes without the
+    /// duplicates. Declared units are kept as they are, so they may overlap.
+    ///
+    /// Computed on the first call and kept until the problem is next modified: a unit destroy
+    /// operator calls this once per destroy, and the answer only depends on the problem.
+    pub(crate) fn unit_candidates(&self) -> &[Vec<usize>] {
+        self.unit_candidates.get_or_init(|| {
+            let is_free = |v: usize| self.variables[v].domain_size() > 1;
+            if self.destroy_units.is_empty() {
+                let mut scopes: Vec<Vec<usize>> = self
+                    .constraints
+                    .iter()
+                    .map(|c| {
+                        let mut scope: Vec<usize> = c
+                            .scope()
+                            .iter()
+                            .map(|v| v.0)
+                            .filter(|&v| is_free(v))
+                            .collect();
+                        scope.sort_unstable();
+                        scope.dedup();
+                        scope
+                    })
+                    .filter(|scope| !scope.is_empty())
+                    .collect();
+                scopes.sort();
+                scopes.dedup();
+                scopes
+            } else {
+                self.destroy_units
+                    .iter()
+                    .map(|unit| unit.iter().map(|v| v.0).filter(|&v| is_free(v)).collect())
+                    .filter(|unit: &Vec<usize>| !unit.is_empty())
+                    .collect()
+            }
+        })
+    }
+
+    /// Drops what is computed from the variables, constraints and units: they are about to change.
+    fn forget_units(&mut self) {
+        self.unit_candidates.take();
     }
 
     /// Returns the number of variables in the problem
@@ -175,6 +227,7 @@ impl std::ops::Index<VariableIndex> for Problem {
 
 impl std::ops::IndexMut<VariableIndex> for Problem {
     fn index_mut(&mut self, index: VariableIndex) -> &mut Self::Output {
+        self.forget_units();
         let number = self.variables.len();
         match self.variables.get_mut(index.0) {
             Some(variable) => variable,
@@ -203,6 +256,7 @@ impl std::ops::Index<ConstraintIndex> for Problem {
 
 impl std::ops::IndexMut<ConstraintIndex> for Problem {
     fn index_mut(&mut self, index: ConstraintIndex) -> &mut Self::Output {
+        self.forget_units();
         let number = self.constraints.len();
         match self.constraints.get_mut(index.0) {
             Some(constraint) => constraint,

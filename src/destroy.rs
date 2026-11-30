@@ -6,6 +6,8 @@
 #![deny(missing_docs)]
 #![warn(clippy::missing_docs_in_private_items)]
 
+use std::borrow::Cow;
+
 use rand::RngExt;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -180,46 +182,30 @@ pub struct UnitDestroy {
 }
 
 impl UnitDestroy {
-    /// The units of `problem` for a budget of `budget` variables, as indices of free variables.
-    fn units(problem: &Problem, budget: usize) -> Vec<Vec<usize>> {
-        let is_free = |v: usize| problem[VariableIndex(v)].domain_size() > 1;
-        let mut units: Vec<Vec<usize>> = if problem.destroy_units().is_empty() {
-            let mut scopes: Vec<Vec<usize>> = problem
-                .iter_constraints()
-                .map(|c| {
-                    let mut scope: Vec<usize> = problem[c]
-                        .scope()
-                        .iter()
-                        .copied()
-                        .map(|v| v.0)
-                        .filter(|&v| is_free(v))
-                        .collect();
-                    scope.sort_unstable();
-                    scope.dedup();
-                    scope
-                })
-                .filter(|scope| !scope.is_empty() && scope.len() <= budget)
-                .collect();
-            scopes.sort();
-            scopes.dedup();
-            scopes
-        } else {
-            problem
-                .destroy_units()
-                .iter()
-                .map(|unit| unit.iter().map(|v| v.0).filter(|&v| is_free(v)).collect())
-                .filter(|unit: &Vec<usize>| !unit.is_empty())
-                .collect()
-        };
+    /// The units of `problem` for a budget of `budget` variables, as indices of free variables,
+    /// borrowed from the problem's cached candidates, then one unit for each free variable that
+    /// no unit holds.
+    ///
+    /// When the units are the scopes of the constraints, the ones larger than the budget are left
+    /// out, so that a constraint over many variables does not make every draw overshoot. Declared
+    /// units are all kept.
+    fn units(problem: &Problem, budget: usize) -> Vec<Cow<'_, [usize]>> {
+        let by_scope = problem.destroy_units().is_empty();
+        let mut units: Vec<Cow<[usize]>> = problem
+            .unit_candidates()
+            .iter()
+            .filter(|unit| !by_scope || unit.len() <= budget)
+            .map(|unit| Cow::Borrowed(unit.as_slice()))
+            .collect();
         let mut covered = vec![false; problem.number_variables()];
-        for &v in units.iter().flatten() {
+        for &v in units.iter().flat_map(|unit| unit.iter()) {
             covered[v] = true;
         }
         units.extend(
             free_variables(problem)
                 .into_iter()
                 .filter(|&v| !covered[v])
-                .map(|v| vec![v]),
+                .map(|v| Cow::Owned(vec![v])),
         );
         units
     }
@@ -245,7 +231,7 @@ impl DestroyOperator for UnitDestroy {
             .enumerate()
             .map(|(u, unit)| {
                 let mut count = 0usize;
-                for &v in unit {
+                for &v in unit.iter() {
                     for c in problem[VariableIndex(v)].iter_constraints() {
                         if violated[c.0] && seen[c.0] != u {
                             seen[c.0] = u;
@@ -276,7 +262,7 @@ impl DestroyOperator for UnitDestroy {
             if result.len() >= budget {
                 break;
             }
-            for &v in &units[u] {
+            for &v in units[u].iter() {
                 if !destroyed[v] {
                     destroyed[v] = true;
                     result.push(v);
@@ -336,6 +322,33 @@ mod tests {
                 assert_eq!(draw(), first, "{kind:?} is not reproducible");
             }
         }
+    }
+
+    /// The units are kept between calls, and follow every change of the problem: a fixed
+    /// variable leaves its units, a new constraint adds one.
+    #[test]
+    fn units_follow_the_problem_when_it_changes() {
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(4, vec![0, 1, 2]);
+        not_equals(&mut problem, vars[0], vars[1]);
+        not_equals(&mut problem, vars[2], vars[3]);
+        let units = |problem: &Problem| -> Vec<Vec<usize>> {
+            let mut units: Vec<Vec<usize>> = UnitDestroy::units(problem, 4)
+                .into_iter()
+                .map(|unit| unit.to_vec())
+                .collect();
+            units.sort();
+            units
+        };
+        assert_eq!(units(&problem), vec![vec![0, 1], vec![2, 3]]);
+        // The same answer from the cache.
+        assert_eq!(units(&problem), vec![vec![0, 1], vec![2, 3]]);
+        problem[vars[1]].set_domain(vec![1]);
+        assert_eq!(units(&problem), vec![vec![0], vec![2, 3]]);
+        not_equals(&mut problem, vars[0], vars[3]);
+        assert_eq!(units(&problem), vec![vec![0], vec![0, 3], vec![2, 3]]);
+        problem.add_destroy_unit([vars[0], vars[2]]);
+        assert_eq!(units(&problem), vec![vec![0, 2], vec![3]]);
     }
 
     fn frequencies(
