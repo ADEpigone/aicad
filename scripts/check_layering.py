@@ -2,7 +2,8 @@
 """Checks that the crate's modules only depend downwards.
 
 Layers, lowest first. A module may use its own layer and the ones below it, never one above.
-Test code (anything under `#[cfg(test)]`) is exempt: tests may reach across layers.
+Test code (anything under `#[cfg(test)]`, including the files of modules declared
+`#[cfg(test)] mod name;`) is exempt: tests may reach across layers.
 
     python3 scripts/check_layering.py [--src DIR] [--graph]
 
@@ -150,6 +151,27 @@ def crate_dependencies(code: str):
                 yield line_of(pos + h.start(1)), h.group(1)
 
 
+def test_module_files(src: Path) -> set:
+    """The files of the modules declared `#[cfg(test)] mod name;`, which hold test code only,
+    with everything below them."""
+    roots = []
+    for path in src.rglob("*.rs"):
+        code = blank_comments_and_strings(path.read_text(encoding="utf-8"))
+        for m in re.finditer(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;", code):
+            base = path.parent if path.name in ("mod.rs", "lib.rs") else path.with_suffix("")
+            roots += [base / f"{m.group(1)}.rs", base / m.group(1)]
+    files = set()
+    for root in roots:
+        if root.is_file():
+            files.add(root)
+        if root.is_dir():
+            files.update(root.rglob("*.rs"))
+        sub = root.with_suffix("")
+        if sub.is_dir():
+            files.update(sub.rglob("*.rs"))
+    return files
+
+
 def layer_of(path: Path, src: Path):
     top = path.relative_to(src).parts[0]
     top = top[:-3] if top.endswith(".rs") else top
@@ -164,10 +186,11 @@ def main() -> int:
     src = Path(args.src)
 
     violations, edges = [], {}
+    tests = test_module_files(src)
     for path in sorted(src.rglob("*.rs")):
         layer = layer_of(path, src)
-        if layer is None:
-            continue  # lib.rs and the like
+        if layer is None or path in tests:
+            continue  # lib.rs and the like, and the files of test modules
         code = blank_test_code(blank_comments_and_strings(path.read_text(encoding="utf-8")))
         for line, dep in crate_dependencies(code):
             if dep not in RANK or dep == layer:

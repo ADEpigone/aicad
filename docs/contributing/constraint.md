@@ -172,7 +172,7 @@ Python validates the shape of the input (`distinct=True` rejects a repeated vari
   and a test of its own), which checks this under every ordering, merge heuristic, width and
   number of passes. `cargo test` runs 30 problems per family; for a longer search run
   `AICAD_BRUTE_SEEDS=1000 cargo test --release --test brute_force`.
-- Add an instance of the constraint to `test_contract` at the end of `src/constraints/mod.rs`,
+- Add an instance of the constraint to `test_contract` (`src/constraints/test_contract.rs`),
   which checks the laws of the contract (identity, merge, update direction).
 - Add it to the oracle in `tests/oracle.py`, so that the Python tests compare compiled solution
   counts with a brute-force count, and add a Python test for the argument validation.
