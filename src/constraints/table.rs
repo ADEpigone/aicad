@@ -270,33 +270,49 @@ impl TableMdd {
     }
 }
 
-/// Replaces the sorted list `into` by its union with the sorted list `other`.
-fn union_into(into: &mut Vec<u32>, other: &[u32]) {
+thread_local! {
+    /// The buffers of `TableProperty::absorb`, kept between calls so that an update allocates
+    /// nothing once they have grown to the size of the largest set seen: the ids reached by an
+    /// edge, and the union being built.
+    static SCRATCH: std::cell::RefCell<(Vec<u32>, Vec<u32>)> = const {
+        std::cell::RefCell::new((Vec::new(), Vec::new()))
+    };
+}
+
+/// Replaces the sorted list `into` by its union with the sorted list `other`, building it in
+/// `buffer` (whose content is lost) so that `into` keeps its own storage.
+fn union_into(into: &mut Vec<u32>, other: &[u32], buffer: &mut Vec<u32>) {
     if other.is_empty() {
         return;
     }
-    let mut result = Vec::with_capacity(into.len() + other.len());
+    if into.is_empty() {
+        into.extend_from_slice(other);
+        return;
+    }
+    buffer.clear();
+    buffer.reserve(into.len() + other.len());
     let (mut i, mut j) = (0, 0);
     while i < into.len() && j < other.len() {
         match into[i].cmp(&other[j]) {
             std::cmp::Ordering::Less => {
-                result.push(into[i]);
+                buffer.push(into[i]);
                 i += 1;
             }
             std::cmp::Ordering::Greater => {
-                result.push(other[j]);
+                buffer.push(other[j]);
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
-                result.push(into[i]);
+                buffer.push(into[i]);
                 i += 1;
                 j += 1;
             }
         }
     }
-    result.extend_from_slice(&into[i..]);
-    result.extend_from_slice(&other[j..]);
-    *into = result;
+    buffer.extend_from_slice(&into[i..]);
+    buffer.extend_from_slice(&other[j..]);
+    into.clear();
+    into.extend_from_slice(buffer);
 }
 
 /// Per-node state of [`Table`]: a set of nodes of the table MDD. Top-down, the nodes reachable
@@ -315,11 +331,19 @@ impl TableProperty {
         Self { nodes }
     }
 
-    /// Absorbs the sorted, deduplicated list `reached`, built from unsorted ids.
-    fn absorb(&mut self, mut reached: Vec<u32>) {
-        reached.sort_unstable();
-        reached.dedup();
-        union_into(&mut self.nodes, &reached);
+    /// Absorbs the ids that `fill` pushes, which may be unsorted and repeated, into the set.
+    fn absorb(&mut self, fill: impl FnOnce(&mut Vec<u32>)) {
+        SCRATCH.with_borrow_mut(|(reached, buffer)| {
+            reached.clear();
+            fill(reached);
+            // A set of at most one id is already sorted: the usual case once a node is a single
+            // state.
+            if reached.len() > 1 {
+                reached.sort_unstable();
+                reached.dedup();
+            }
+            union_into(&mut self.nodes, reached, buffer);
+        });
     }
 }
 
@@ -499,27 +523,32 @@ impl Propagator for Table {
 
     fn update(&self, property: &mut TableProperty, parent: &TableProperty, value: isize) {
         let mdd = self.mdd();
-        let reached: Vec<u32> = parent
-            .nodes
-            .iter()
-            .filter_map(|&node| mdd.child(node, value))
-            .collect();
-        property.absorb(reached);
+        property.absorb(|reached| {
+            reached.extend(
+                parent
+                    .nodes
+                    .iter()
+                    .filter_map(|&node| mdd.child(node, value)),
+            );
+        });
     }
 
     fn update_backward(&self, property: &mut TableProperty, child: &TableProperty, value: isize) {
         let mdd = self.mdd();
-        let reached: Vec<u32> = child
-            .nodes
-            .iter()
-            .flat_map(|&node| mdd.parents_with(node, value))
-            .map(|&(_, parent)| parent)
-            .collect();
-        property.absorb(reached);
+        property.absorb(|reached| {
+            reached.extend(
+                child
+                    .nodes
+                    .iter()
+                    .flat_map(|&node| mdd.parents_with(node, value))
+                    .map(|&(_, parent)| parent),
+            );
+        });
     }
 
     fn merge(&self, property: &mut TableProperty, other: &TableProperty) {
-        union_into(&mut property.nodes, &other.nodes);
+        SCRATCH
+            .with_borrow_mut(|(_, buffer)| union_into(&mut property.nodes, &other.nodes, buffer));
     }
 
     fn push_order_key(&self, property: &TableProperty, out: &mut Vec<f64>) {
