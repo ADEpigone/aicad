@@ -71,7 +71,7 @@
 //! - **The lower bound $m$ is carried but never read by the filtering.** It is part of the state
 //!   that decides whether two nodes are the same (equality, hash and the merge heuristics' key),
 //!   so two nodes with the same $M$ and a different $m$ are kept apart although they filter the
-//!   same edges. See the task "AtLeast keeps a bound it never uses".
+//!   same edges.
 //! - **Only the set $V$ is stored**, by the constraint, which gives the symbol of an edge as
 //!   whether its value is counted; the property holds the two counts alone, as `u32` (8 bytes).
 //!   No domain is read, so domains may change freely after construction.
@@ -304,12 +304,10 @@ mod test_at_least {
     use crate::constraints::*;
     use crate::constraints::{AtLeast, Constraint, ConstraintShapeKey};
     use crate::mdd::compiler::test_mdd::*;
-    use crate::mdd::heuristics::*;
     use crate::mdd::*;
     use crate::modelling::*;
     use rustc_hash::{FxHashSet, FxHasher};
     use std::hash::{Hash, Hasher};
-    use std::sync::Arc;
 
     // ----------------------------------------------------------------------------------------
     // Helpers
@@ -356,59 +354,6 @@ mod test_at_least {
         let mut constraint = AtLeast::new(vars.clone(), set(values), lb);
         constraint.update_variable_ordering(&vars);
         constraint
-    }
-
-    /// Compiles every constraint of `problem` with the given variable order. `width` is the
-    /// refinement budget: `usize::MAX` refines as far as possible, `1` keeps the initial
-    /// relaxation.
-    fn compile(problem: Problem, order: Vec<usize>, width: usize) -> Mdd {
-        compile_to_compiler(problem, order, width).into_mdd()
-    }
-
-    /// The compilation itself, before the diagram is taken out of the compiler.
-    fn compile_to_compiler(problem: Problem, order: Vec<usize>, width: usize) -> Compiler {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::Custom(order),
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler
-    }
-
-    /// Like `compile` with `usize::MAX`, then runs the propagation again until nothing changes.
-    ///
-    /// `Compiler::refine` propagates only one pass after its last split, so an MDD can keep paths that
-    /// a second pass would remove (see the task "MDD propagation is not iterated to a fixpoint").
-    /// The exactness tests need the fixpoint, because they check what the constraint rules out,
-    /// not how many passes the engine runs.
-    fn settled(problem: Problem, order: Vec<usize>) -> Mdd {
-        let mut compiler = compile_to_compiler(problem, order, usize::MAX);
-        for _ in 0..10 {
-            if compiler.mdd().is_unsat() {
-                break;
-            }
-            compiler.propagate_constraints();
-        }
-        compiler.into_mdd()
-    }
-
-    /// All assignments accepted by the MDD, sorted so they can be compared as sets.
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        if mdd.is_unsat() {
-            return vec![];
-        }
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
     }
 
     /// One test case: domains, counted values, lower bound.
@@ -995,7 +940,7 @@ mod test_at_least {
             let scope: Vec<usize> = (0..n).collect();
             for order in permutations(n) {
                 let (problem, _) = full(&domains, &values, lb);
-                let mdd = settled(problem, order.clone());
+                let mdd = compile(problem, order.clone(), usize::MAX);
                 assert_eq!(
                     accepted(&mdd),
                     expected(&domains, &[(&scope, &values, lb)]),
@@ -1015,7 +960,7 @@ mod test_at_least {
         ];
         for (domains, values, lb) in cases {
             let (problem, _) = full(&domains, &values, lb);
-            let mdd = settled(problem, vec![0, 1]);
+            let mdd = compile(problem, vec![0, 1], usize::MAX);
             assert!(accepted(&mdd).is_empty(), "{domains:?} {values:?} lb {lb}");
         }
     }
@@ -1025,7 +970,7 @@ mod test_at_least {
         let domains = [dom(2), dom(3), dom(2)];
         for values in [vec![1], vec![9]] {
             let (problem, _) = full(&domains, &values, 0);
-            let mdd = settled(problem, vec![0, 1, 2]);
+            let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
             assert_eq!(accepted(&mdd).len(), 12, "values {values:?}");
         }
     }
@@ -1049,7 +994,7 @@ mod test_at_least {
         let second: Spec = (&[1, 3], &[2], 2);
         for order in [vec![0, 1, 2, 3], vec![3, 1, 2, 0], vec![1, 3, 0, 2]] {
             let problem = two_scopes(&domains, first, second);
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &[first, second]),
@@ -1064,7 +1009,7 @@ mod test_at_least {
         let first: Spec = (&[0, 1], &[1, 2], 2);
         let second: Spec = (&[1, 2], &[0], 1);
         let problem = two_scopes(&domains, first, second);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         let want = expected(&domains, &[first, second]);
         assert_eq!(accepted(&mdd), want);
         assert!(!want.is_empty());
@@ -1075,7 +1020,7 @@ mod test_at_least {
         let domains = [dom(3), dom(3), dom(3)];
         let (mut problem, vars) = full(&domains, &[2], 1);
         not_equals(&mut problem, vars[0], vars[1]);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         let want: Vec<Vec<isize>> = expected(&domains, &[(&[0, 1, 2], &[2], 1)])
             .into_iter()
             .filter(|t| t[0] != t[1])
@@ -1090,7 +1035,7 @@ mod test_at_least {
         // 0, 1 and "2 or more", and the counts that can no longer reach 2 are removed.
         let domains = vec![dom(2); 6];
         let (problem, _) = full(&domains, &[1], 2);
-        let mdd = settled(problem, (0..6).collect());
+        let mdd = compile(problem, (0..6).collect(), usize::MAX);
         let sizes: Vec<usize> = (0..=6).map(|l| mdd.number_nodes_in_layer(l)).collect();
         assert_eq!(sizes, vec![1, 2, 3, 3, 3, 2, 1]);
     }
@@ -1099,7 +1044,7 @@ mod test_at_least {
     fn it_accepts_what_among_without_an_upper_bound_accepts_with_fewer_nodes() {
         let domains = vec![dom(2); 6];
         let (problem, vars) = full(&domains, &[1], 2);
-        let compact = settled(problem, (0..6).collect());
+        let compact = compile(problem, (0..6).collect(), usize::MAX);
 
         let mut problem = Problem::default();
         let vars_among: Vec<VariableIndex> = domains
@@ -1107,7 +1052,7 @@ mod test_at_least {
             .map(|d| problem.add_variable(d.clone()))
             .collect();
         among(&mut problem, vars_among, vec![1], 2, vars.len());
-        let verbose = settled(problem, (0..6).collect());
+        let verbose = compile(problem, (0..6).collect(), usize::MAX);
 
         assert_eq!(accepted(&compact), accepted(&verbose));
         let nodes = |mdd: &Mdd| -> usize { (0..=6).map(|l| mdd.number_nodes_in_layer(l)).sum() };
@@ -1165,7 +1110,7 @@ mod test_at_least {
             }
             let scope: Vec<usize> = (0..n).collect();
             let (problem, _) = full(&domains, &values, lb);
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &[(&scope, &values, lb)]),
@@ -1230,7 +1175,7 @@ mod test_at_least {
     fn a_domain_that_shrinks_after_construction_is_fine() {
         let (mut problem, vars) = full(&[dom(3), dom(3)], &[1], 1);
         problem[vars[0]].set_domain(vec![1]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![1, 0], vec![1, 1], vec![1, 2]]);
     }
 
@@ -1239,7 +1184,7 @@ mod test_at_least {
         // Only the set of counted values is stored, so a new value is simply counted.
         let (mut problem, vars) = full(&[dom(2), dom(2)], &[9], 1);
         problem[vars[0]].set_domain(vec![0, 9]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![9, 0], vec![9, 1]]);
     }
 

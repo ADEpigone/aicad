@@ -287,12 +287,9 @@ mod test_among {
     use crate::constraints::*;
     use crate::constraints::{Among, Constraint, ConstraintShapeKey};
     use crate::mdd::compiler::test_mdd::*;
-    use crate::mdd::heuristics::*;
-    use crate::mdd::*;
     use crate::modelling::*;
     use rustc_hash::{FxHashSet, FxHasher};
     use std::hash::{Hash, Hasher};
-    use std::sync::Arc;
 
     // ----------------------------------------------------------------------------------------
     // Helpers
@@ -352,59 +349,6 @@ mod test_among {
         let mut among = Among::new(vars.clone(), set(values), lb, ub);
         among.update_variable_ordering(&vars);
         among
-    }
-
-    /// Compiles every constraint of `problem` with the given variable order. `width` is the
-    /// refinement budget: `usize::MAX` refines as far as possible, `1` keeps the initial
-    /// relaxation.
-    fn compile(problem: Problem, order: Vec<usize>, width: usize) -> Mdd {
-        compile_to_compiler(problem, order, width).into_mdd()
-    }
-
-    /// The compilation itself, before the diagram is taken out of the compiler.
-    fn compile_to_compiler(problem: Problem, order: Vec<usize>, width: usize) -> Compiler {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::Custom(order),
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler
-    }
-
-    /// Like `compile` with `usize::MAX`, then runs the propagation again until nothing changes.
-    ///
-    /// `Compiler::refine` propagates only one pass after its last split, so an MDD can keep paths that
-    /// a second pass would remove (see the task "MDD propagation is not iterated to a fixpoint").
-    /// The exactness tests need the fixpoint, because they check what the constraint rules out,
-    /// not how many passes the engine runs.
-    fn settled(problem: Problem, order: Vec<usize>) -> Mdd {
-        let mut compiler = compile_to_compiler(problem, order, usize::MAX);
-        for _ in 0..10 {
-            if compiler.mdd().is_unsat() {
-                break;
-            }
-            compiler.propagate_constraints();
-        }
-        compiler.into_mdd()
-    }
-
-    /// All assignments accepted by the MDD, sorted so they can be compared as sets.
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        if mdd.is_unsat() {
-            return vec![];
-        }
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
     }
 
     /// One test case: domains, counted values, lower and upper bound.
@@ -930,7 +874,7 @@ mod test_among {
             let scope: Vec<usize> = (0..n).collect();
             for order in permutations(n) {
                 let (problem, _) = full(&domains, &values, lb, ub);
-                let mdd = settled(problem, order.clone());
+                let mdd = compile(problem, order.clone(), usize::MAX);
                 assert_eq!(
                     accepted(&mdd),
                     expected(&domains, &[(&scope, &values, lb, ub)]),
@@ -951,7 +895,7 @@ mod test_among {
         ];
         for (domains, values, lb, ub) in cases {
             let (problem, _) = full(&domains, &values, lb, ub);
-            let mdd = settled(problem, vec![0, 1]);
+            let mdd = compile(problem, vec![0, 1], usize::MAX);
             assert!(
                 accepted(&mdd).is_empty(),
                 "{domains:?} {values:?} [{lb}, {ub}]"
@@ -963,10 +907,10 @@ mod test_among {
     fn a_set_with_no_value_of_the_domains_counts_zero() {
         let domains = [dom(2), dom(2)];
         let (problem, _) = full(&domains, &[9], 0, 0);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd).len(), 4);
         let (problem, _) = full(&domains, &[9], 1, 2);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert!(accepted(&mdd).is_empty());
     }
 
@@ -990,7 +934,7 @@ mod test_among {
         let second: Spec = (&[1, 3], &[2], 0, 1);
         for order in [vec![0, 1, 2, 3], vec![3, 1, 2, 0], vec![1, 3, 0, 2]] {
             let problem = two_scopes(&domains, first, second);
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &[first, second]),
@@ -1005,7 +949,7 @@ mod test_among {
         let first: Spec = (&[0, 1], &[1, 2], 1, 1);
         let second: Spec = (&[1, 2], &[0], 1, 2);
         let problem = two_scopes(&domains, first, second);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         assert_eq!(accepted(&mdd), expected(&domains, &[first, second]));
     }
 
@@ -1014,7 +958,7 @@ mod test_among {
         let domains = [dom(3), dom(3), dom(3)];
         let (mut problem, vars) = full(&domains, &[2], 1, 1);
         not_equals(&mut problem, vars[0], vars[1]);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         let want: Vec<Vec<isize>> = expected(&domains, &[(&[0, 1, 2], &[2], 1, 1)])
             .into_iter()
             .filter(|t| t[0] != t[1])
@@ -1130,7 +1074,7 @@ mod test_among {
     fn a_domain_that_shrinks_after_construction_is_fine() {
         let (mut problem, vars) = full(&[dom(3), dom(3)], &[1], 1, 1);
         problem[vars[0]].set_domain(vec![1]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![1, 0], vec![1, 2]]);
     }
 
@@ -1139,7 +1083,7 @@ mod test_among {
         // Only the set of counted values is stored, so a new value is simply counted.
         let (mut problem, vars) = full(&[dom(2), dom(2)], &[9], 1, 1);
         problem[vars[0]].set_domain(vec![0, 9]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![9, 0], vec![9, 1]]);
     }
 

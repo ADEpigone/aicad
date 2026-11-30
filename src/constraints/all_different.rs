@@ -442,12 +442,9 @@ mod test_all_diff {
     use crate::constraints::*;
     use crate::constraints::{AllDifferent, Constraint, ConstraintShapeKey};
     use crate::mdd::compiler::test_mdd::*;
-    use crate::mdd::heuristics::*;
-    use crate::mdd::*;
     use crate::modelling::*;
     use rustc_hash::FxHasher;
     use std::hash::Hasher;
-    use std::sync::Arc;
 
     // ----------------------------------------------------------------------------------------
     // Helpers
@@ -513,42 +510,6 @@ mod test_all_diff {
         let mut ad = AllDifferent::new(vars.clone(), &problem);
         ad.update_variable_ordering(&vars);
         ad
-    }
-
-    /// Compiles every constraint of `problem` with the given variable order. `width` is the
-    /// refinement budget: `usize::MAX` refines as far as possible, `1` keeps the initial
-    /// relaxation.
-    fn compile(problem: Problem, order: Vec<usize>, width: usize) -> Mdd {
-        compile_to_compiler(problem, order, width).into_mdd()
-    }
-
-    /// The compilation itself, before the diagram is taken out of the compiler.
-    fn compile_to_compiler(problem: Problem, order: Vec<usize>, width: usize) -> Compiler {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::Custom(order),
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler
-    }
-
-    /// All assignments accepted by the MDD, sorted so they can be compared as sets.
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        if mdd.is_unsat() {
-            return vec![];
-        }
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
     }
 
     /// The expected solutions, written independently of `AllDifferent`: the cartesian product of

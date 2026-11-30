@@ -270,11 +270,10 @@ mod test_not_equals {
     use crate::constraints::{Constraint, ConstraintShapeKey, NotEquals};
     use crate::mdd::compiler::test_mdd::*;
     use crate::mdd::heuristics::*;
-    use crate::mdd::*;
+
     use crate::modelling::*;
     use rustc_hash::FxHasher;
     use std::hash::Hasher;
-    use std::sync::Arc;
 
     // ----------------------------------------------------------------------------------------
     // Helpers
@@ -287,38 +286,6 @@ mod test_not_equals {
         let y = problem.add_variable(dom_y);
         not_equals(&mut problem, x, y);
         (problem, x, y)
-    }
-
-    /// Compiles every constraint of `problem` with the given variable order. `width` is the
-    /// refinement budget: `usize::MAX` refines to an exact MDD, `1` keeps the initial relaxation.
-    fn compile(problem: Problem, order: OrderingHeuristic, width: usize) -> Mdd {
-        compile_to_compiler(problem, order, width).into_mdd()
-    }
-
-    /// The compilation itself, before the diagram is taken out of the compiler.
-    fn compile_to_compiler(problem: Problem, order: OrderingHeuristic, width: usize) -> Compiler {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: order,
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler
-    }
-
-    /// All assignments accepted by the MDD, sorted so they can be compared as sets.
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
     }
 
     /// The expected solutions, written independently of `NotEquals`: every pair from the two
@@ -646,11 +613,12 @@ mod test_not_equals {
         ] {
             for order in [vec![0, 1], vec![1, 0]] {
                 let (problem, _, _) = pair(dom_x.clone(), dom_y.clone());
-                let mdd = compile(
+                let mdd = compile_with_ordering(
                     problem,
                     OrderingHeuristic::Custom(order.clone()),
                     usize::MAX,
-                );
+                )
+                .into_mdd();
                 assert_eq!(
                     accepted(&mdd),
                     expected_pairs(&dom_x, &dom_y),
@@ -663,7 +631,8 @@ mod test_not_equals {
     #[test]
     fn exact_mdd_with_a_default_ordering() {
         let (problem, _, _) = pair(vec![0, 1, 2], vec![0, 1, 2]);
-        let mdd = compile(problem, OrderingHeuristic::MinDomMaxLinked, usize::MAX);
+        let mdd = compile_with_ordering(problem, OrderingHeuristic::MinDomMaxLinked, usize::MAX)
+            .into_mdd();
         assert_eq!(accepted(&mdd), expected_pairs(&[0, 1, 2], &[0, 1, 2]));
     }
 
@@ -672,7 +641,8 @@ mod test_not_equals {
         // More than 64 values, so the bitset spans two words.
         let domain: Vec<isize> = (0..65).collect();
         let (problem, _, _) = pair(domain.clone(), domain.clone());
-        let mdd = compile(problem, OrderingHeuristic::Custom(vec![0, 1]), usize::MAX);
+        let mdd = compile_with_ordering(problem, OrderingHeuristic::Custom(vec![0, 1]), usize::MAX)
+            .into_mdd();
         assert_eq!(accepted(&mdd).len(), 65 * 64);
     }
 
@@ -683,7 +653,8 @@ mod test_not_equals {
         // trivially satisfiable problem came out UNSAT. Both orders exercise both directions.
         for order in [vec![0, 1], vec![1, 0]] {
             let (problem, _, _) = pair(vec![0], vec![1]);
-            let mdd = compile(problem, OrderingHeuristic::Custom(order.clone()), 1);
+            let mdd = compile_with_ordering(problem, OrderingHeuristic::Custom(order.clone()), 1)
+                .into_mdd();
             assert!(!mdd.is_unsat());
             // The values and the variables they belong to, in the branching order.
             let variables: Vec<VariableIndex> = order.iter().map(|&v| VariableIndex(v)).collect();
@@ -697,7 +668,8 @@ mod test_not_equals {
         // The mirror of the regression test above: a real conflict must still be detected.
         for order in [vec![0, 1], vec![1, 0]] {
             let (problem, _, _) = pair(vec![5], vec![5]);
-            let mdd = compile(problem, OrderingHeuristic::Custom(order.clone()), 1);
+            let mdd = compile_with_ordering(problem, OrderingHeuristic::Custom(order.clone()), 1)
+                .into_mdd();
             assert!(mdd.is_unsat());
             assert_eq!(mdd.get_solution(), None);
         }
@@ -709,7 +681,8 @@ mod test_not_equals {
         let x = problem.add_variable(vec![0, 1, 2]);
         let ne = NotEquals::new(x, x, &problem);
         problem.add_constraint(ne);
-        let mdd = compile(problem, OrderingHeuristic::Custom(vec![0]), usize::MAX);
+        let mdd = compile_with_ordering(problem, OrderingHeuristic::Custom(vec![0]), usize::MAX)
+            .into_mdd();
         assert!(mdd.is_unsat());
         assert_eq!(mdd.get_solution(), None);
     }
@@ -721,7 +694,8 @@ mod test_not_equals {
         let expected = expected_pairs(&dom, &dom);
         for width in [1, 2, 3, 4, usize::MAX] {
             let (problem, _, _) = pair(dom.clone(), dom.clone());
-            let mdd = compile(problem, OrderingHeuristic::Custom(vec![0, 1]), width);
+            let mdd = compile_with_ordering(problem, OrderingHeuristic::Custom(vec![0, 1]), width)
+                .into_mdd();
             let solutions = accepted(&mdd);
             for pair in &expected {
                 assert!(
@@ -736,7 +710,8 @@ mod test_not_equals {
     fn a_domain_shrunk_after_construction_still_works() {
         let (mut problem, x, _y) = pair(vec![0, 1, 2], vec![0, 1, 2]);
         problem[x].set_domain(vec![1]);
-        let mdd = compile(problem, OrderingHeuristic::Custom(vec![0, 1]), usize::MAX);
+        let mdd = compile_with_ordering(problem, OrderingHeuristic::Custom(vec![0, 1]), usize::MAX)
+            .into_mdd();
         assert_eq!(accepted(&mdd), vec![vec![1, 0], vec![1, 2]]);
     }
 
@@ -746,7 +721,8 @@ mod test_not_equals {
         // Documented limitation: the value 9 has no bit.
         let (mut problem, x, _y) = pair(vec![0, 1], vec![0, 1]);
         problem[x].set_domain(vec![0, 1, 9]);
-        let mdd = compile(problem, OrderingHeuristic::Custom(vec![0, 1]), usize::MAX);
+        let mdd = compile_with_ordering(problem, OrderingHeuristic::Custom(vec![0, 1]), usize::MAX)
+            .into_mdd();
         drop(mdd);
     }
 
@@ -760,11 +736,12 @@ mod test_not_equals {
         not_equals(&mut problem, x, y);
         not_equals(&mut problem, y, z);
         not_equals(&mut problem, x, z);
-        let mdd = compile(
+        let mdd = compile_with_ordering(
             problem,
             OrderingHeuristic::Custom(vec![0, 1, 2]),
             usize::MAX,
-        );
+        )
+        .into_mdd();
 
         let mut expected: Vec<Vec<isize>> = vec![];
         for a in 0..3 {

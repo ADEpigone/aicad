@@ -1604,12 +1604,9 @@ pub struct DisjunctiveSymbol {
 mod test_disjunctive {
     use crate::constraints::*;
     use crate::mdd::compiler::test_mdd::*;
-    use crate::mdd::heuristics::*;
-    use crate::mdd::*;
     use crate::modelling::*;
     use rustc_hash::FxHasher;
     use std::hash::Hasher;
-    use std::sync::Arc;
 
     // ----------------------------------------------------------------------------------------
     // Helpers
@@ -1651,33 +1648,6 @@ mod test_disjunctive {
         let (r, d, p) = lists(spec);
         disjunctive(&mut problem, vars, r, d, p, None, None, false);
         problem
-    }
-
-    fn compile(problem: Problem, order: Vec<usize>, width: usize) -> Mdd {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::Custom(order),
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler.into_mdd()
-    }
-
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        if mdd.is_unsat() {
-            return vec![];
-        }
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
     }
 
     /// The permutations of `0..n` that can be scheduled, found by a search that does not use

@@ -563,11 +563,8 @@ mod test_table {
     use super::*;
     use crate::constraints::{ConstraintShapeKey, table};
     use crate::mdd::compiler::test_mdd::*;
-    use crate::mdd::heuristics::*;
-    use crate::mdd::*;
     use crate::modelling::*;
     use rustc_hash::FxHasher;
-    use std::sync::Arc;
 
     // ----------------------------------------------------------------------------------------
     // Helpers
@@ -685,47 +682,6 @@ mod test_table {
         let mut key = Vec::new();
         constraint.push_order_key(property, &mut key);
         key
-    }
-
-    /// The compilation itself, before the diagram is taken out of the compiler.
-    fn compile_to_compiler(problem: Problem, order: Vec<usize>, width: usize) -> Compiler {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::Custom(order),
-                merge: MergeHeuristic::StateSimilarity,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler
-    }
-
-    /// The exact compilation, with the propagation run again until nothing changes (see the
-    /// same helper in the tests of `Regular`).
-    fn settled(problem: Problem, order: Vec<usize>) -> Mdd {
-        let mut compiler = compile_to_compiler(problem, order, usize::MAX);
-        for _ in 0..10 {
-            if compiler.mdd().is_unsat() {
-                break;
-            }
-            compiler.propagate_constraints();
-        }
-        compiler.into_mdd()
-    }
-
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        if mdd.is_unsat() {
-            return vec![];
-        }
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1222,7 +1178,7 @@ mod test_table {
                 scope.iter().map(|&i| vars[i]).collect(),
                 tuples.clone(),
             );
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &scope, &tuples),
@@ -1240,7 +1196,7 @@ mod test_table {
             let tuples = random_tuples(&mut rng, n, 3, count);
             let (mut problem, vars) = problem_of(n, 3);
             table(&mut problem, vars.clone(), tuples.clone());
-            let mdd = settled(problem, (0..n).collect());
+            let mdd = compile(problem, (0..n).collect(), usize::MAX);
             let reference = mdd_of(&tuples, n);
             let layers: Vec<usize> = (0..=n).map(|l| mdd.number_nodes_in_layer(l)).collect();
             assert_eq!(layers, widths(&reference), "tuples {tuples:?}");
@@ -1255,14 +1211,14 @@ mod test_table {
     fn an_empty_table_makes_the_problem_unsatisfiable() {
         let (mut problem, vars) = problem_of(3, 3);
         table(&mut problem, vars, vec![]);
-        assert!(settled(problem, vec![0, 1, 2]).is_unsat());
+        assert!(compile(problem, vec![0, 1, 2], usize::MAX).is_unsat());
     }
 
     #[test]
     fn a_table_over_no_tuple_of_the_domain_makes_the_problem_unsatisfiable() {
         let (mut problem, vars) = problem_of(2, 3);
         table(&mut problem, vars, vec![vec![5, 5], vec![-1, 0]]);
-        assert!(settled(problem, vec![0, 1]).is_unsat());
+        assert!(compile(problem, vec![0, 1], usize::MAX).is_unsat());
     }
 
     #[test]
@@ -1299,7 +1255,7 @@ mod test_table {
         let tuples = vec![vec![0, 2], vec![1, 1], vec![2, 0]];
         table(&mut problem, vec![vars[0], vars[1]], tuples);
         crate::constraints::not_equals(&mut problem, vars[1], vars[2]);
-        let mdd = settled(problem, vec![2, 1, 0]);
+        let mdd = compile(problem, vec![2, 1, 0], usize::MAX);
         let mut expected: Vec<Vec<isize>> = product(&[dom(3), dom(3), dom(3)]);
         expected.retain(|a| a[0] + a[1] == 2 && a[1] != a[2]);
         expected.sort();

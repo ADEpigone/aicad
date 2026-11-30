@@ -485,57 +485,6 @@ mod test_regular {
         constraint
     }
 
-    /// Adds the constraint to the problem, and compiles with the given variable order. `width`
-    /// is the refinement budget: `1` keeps the initial relaxation.
-    fn compile(problem: Problem, order: Vec<usize>, width: usize) -> Mdd {
-        compile_to_compiler(problem, order, width).into_mdd()
-    }
-
-    /// The compilation itself, before the diagram is taken out of the compiler.
-    fn compile_to_compiler(problem: Problem, order: Vec<usize>, width: usize) -> Compiler {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::Custom(order),
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler
-    }
-
-    /// Like `compile` with `usize::MAX`, then runs the propagation again until nothing changes.
-    ///
-    /// `Compiler::refine` propagates only one pass after its last split, so an MDD can keep paths that
-    /// a second pass would remove (see the task "MDD propagation is not iterated to a
-    /// fixpoint"). The exactness tests need the fixpoint, because they check what the constraint
-    /// rules out, not how many passes the engine runs.
-    fn settled(problem: Problem, order: Vec<usize>) -> Mdd {
-        let mut compiler = compile_to_compiler(problem, order, usize::MAX);
-        for _ in 0..10 {
-            if compiler.mdd().is_unsat() {
-                break;
-            }
-            compiler.propagate_constraints();
-        }
-        compiler.into_mdd()
-    }
-
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        if mdd.is_unsat() {
-            return vec![];
-        }
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
-    }
-
     /// All tuples of the cartesian product of the domains, sorted.
     fn product(domains: &[Vec<isize>]) -> Vec<Vec<isize>> {
         let mut tuples: Vec<Vec<isize>> = vec![vec![]];
@@ -1298,7 +1247,7 @@ mod test_regular {
             let mut problem = Problem::default();
             let vars = problem.add_variables(d, dom(3));
             regular(&mut problem, vars, no_one_then_zero(), 0, vec![0, 1, 2, 3]);
-            let mdd = settled(problem, (0..d).collect());
+            let mdd = compile(problem, (0..d).collect(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &scope, &no_one_then_zero(), 0, &[0, 1, 2, 3]),
@@ -1319,7 +1268,7 @@ mod test_regular {
                 .map(|d| problem.add_variable(d.clone()))
                 .collect();
             regular(&mut problem, vars, no_two_ones(), 0, vec![0, 1]);
-            let mdd = settled(problem, (0..n).collect());
+            let mdd = compile(problem, (0..n).collect(), usize::MAX);
             assert_eq!(accepted(&mdd).len(), count, "{n} variables");
         }
     }
@@ -1330,7 +1279,7 @@ mod test_regular {
         let mut problem = Problem::default();
         let vars = problem.add_variables(n, dom(2));
         regular(&mut problem, vars, no_two_ones(), 0, vec![0, 1]);
-        let mdd = settled(problem, (0..n).collect());
+        let mdd = compile(problem, (0..n).collect(), usize::MAX);
         for layer in 0..=n {
             assert!(
                 mdd.number_nodes_in_layer(layer) <= 2,
@@ -1347,7 +1296,7 @@ mod test_regular {
             let i = random_instance(&mut rng);
             let order = order_for(&i, &mut rng);
             let (problem, _) = problem_of(&i);
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&i.domains, &i.scope, &i.table, i.initial, &i.accepting),
@@ -1391,7 +1340,7 @@ mod test_regular {
         let mut problem = Problem::default();
         let vars = problem.add_variables(2, dom(2));
         regular(&mut problem, vars, no_two_ones(), 0, vec![]);
-        assert!(accepted(&settled(problem, vec![0, 1])).is_empty());
+        assert!(accepted(&compile(problem, vec![0, 1], usize::MAX)).is_empty());
 
         // Both variables are forced to 1, which the automaton forbids twice in a row.
         let mut problem = Problem::default();
@@ -1400,7 +1349,7 @@ mod test_regular {
         regular(&mut problem, vec![a, b], no_two_ones(), 0, vec![0, 1]);
         problem[a].set_domain(vec![1]);
         problem[b].set_domain(vec![1]);
-        assert!(accepted(&settled(problem, vec![0, 1])).is_empty());
+        assert!(accepted(&compile(problem, vec![0, 1], usize::MAX)).is_empty());
     }
 
     #[test]
@@ -1426,7 +1375,7 @@ mod test_regular {
             vec![3],
         );
         // The compilation order has to respect the scope: v2, v0, v1.
-        let mdd = settled(problem, vec![2, 0, 1]);
+        let mdd = compile(problem, vec![2, 0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![0, 0, 1]]);
     }
 
@@ -1481,7 +1430,7 @@ mod test_regular {
             );
             // A trivial automaton on the others keeps them in the MDD, read as v1 then v3.
             add_free(&mut problem, vec![vars[1], vars[3]]);
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &[0, 2], &no_two_ones(), 0, &[0, 1]),
@@ -1514,7 +1463,7 @@ mod test_regular {
             0,
             vec![0, 1],
         );
-        let mdd = settled(problem, vec![0, 1, 2, 3]);
+        let mdd = compile(problem, vec![0, 1, 2, 3], usize::MAX);
         let want: Vec<Vec<isize>> = product(&domains)
             .into_iter()
             .filter(|t| {
@@ -1537,7 +1486,7 @@ mod test_regular {
             .collect();
         regular(&mut problem, vars.clone(), no_two_ones(), 0, vec![0, 1]);
         not_equals(&mut problem, vars[0], vars[2]);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         let want: Vec<Vec<isize>> = expected(&domains, &[0, 1, 2], &no_two_ones(), 0, &[0, 1])
             .into_iter()
             .filter(|t| t[0] != t[2])
@@ -1563,7 +1512,7 @@ mod test_regular {
             .map(|d| problem.add_variable(d.clone()))
             .collect();
         regular(&mut problem, vars, table.clone(), 0, vec![0, 1, 2]);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         let want = expected(&domains, &scope, &table, 0, &[0, 1, 2]);
         assert_eq!(accepted(&mdd), want);
         assert!(!want.is_empty());
@@ -1576,7 +1525,7 @@ mod test_regular {
         let vars = problem.add_variables(3, dom(2));
         regular(&mut problem, vars.clone(), no_two_ones(), 0, vec![0, 1]);
         problem[vars[1]].set_domain(vec![1]);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![0, 1, 0]]);
     }
 
@@ -1587,7 +1536,7 @@ mod test_regular {
         let vars = problem.add_variables(2, dom(2));
         regular(&mut problem, vars.clone(), no_two_ones(), 0, vec![0, 1]);
         problem[vars[0]].set_domain(vec![0, 1, 2]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![0, 0], vec![0, 1], vec![1, 0]]);
     }
 
@@ -1601,7 +1550,7 @@ mod test_regular {
         let mut problem = Problem::default();
         let vars = problem.add_variables(n, dom(2));
         regular(&mut problem, vars, table, 0, vec![n]);
-        let mdd = settled(problem, (0..n).collect());
+        let mdd = compile(problem, (0..n).collect(), usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![1; n]]);
     }
 

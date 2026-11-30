@@ -399,12 +399,10 @@ mod test_gcc {
     use crate::constraints::*;
     use crate::constraints::{Constraint, ConstraintShapeKey, Gcc};
     use crate::mdd::compiler::test_mdd::*;
-    use crate::mdd::heuristics::*;
     use crate::mdd::*;
     use crate::modelling::*;
     use rustc_hash::FxHasher;
     use std::hash::Hasher;
-    use std::sync::Arc;
 
     #[test]
     fn clone_from_copies_whatever_the_number_of_slots() {
@@ -465,59 +463,6 @@ mod test_gcc {
         let mut constraint = Gcc::new(vars.clone(), bounds.to_vec());
         constraint.update_variable_ordering(&vars);
         constraint
-    }
-
-    /// Compiles every constraint of `problem` with the given variable order. `width` is the
-    /// refinement budget: `usize::MAX` refines as far as possible, `1` keeps the initial
-    /// relaxation.
-    fn compile(problem: Problem, order: Vec<usize>, width: usize) -> Mdd {
-        compile_to_compiler(problem, order, width).into_mdd()
-    }
-
-    /// The compilation itself, before the diagram is taken out of the compiler.
-    fn compile_to_compiler(problem: Problem, order: Vec<usize>, width: usize) -> Compiler {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::Custom(order),
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler
-    }
-
-    /// Like `compile` with `usize::MAX`, then runs the propagation again until nothing changes.
-    ///
-    /// `Compiler::refine` propagates only one pass after its last split, so an MDD can keep paths that
-    /// a second pass would remove (see the task "MDD propagation is not iterated to a
-    /// fixpoint"). The exactness tests need the fixpoint, because they check what the constraint
-    /// rules out, not how many passes the engine runs.
-    fn settled(problem: Problem, order: Vec<usize>) -> Mdd {
-        let mut compiler = compile_to_compiler(problem, order, usize::MAX);
-        for _ in 0..10 {
-            if compiler.mdd().is_unsat() {
-                break;
-            }
-            compiler.propagate_constraints();
-        }
-        compiler.into_mdd()
-    }
-
-    /// All assignments accepted by the MDD, sorted so they can be compared as sets.
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        if mdd.is_unsat() {
-            return vec![];
-        }
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
     }
 
     /// One test case: domains and bounds.
@@ -1194,7 +1139,7 @@ mod test_gcc {
             let scope: Vec<usize> = (0..n).collect();
             for order in permutations(n) {
                 let (problem, _) = full(&domains, &bounds);
-                let mdd = settled(problem, order.clone());
+                let mdd = compile(problem, order.clone(), usize::MAX);
                 assert_eq!(
                     accepted(&mdd),
                     expected(&domains, &[(&scope, &bounds)]),
@@ -1219,7 +1164,7 @@ mod test_gcc {
         ];
         for (domains, bounds) in cases {
             let (problem, _) = full(&domains, &bounds);
-            let mdd = settled(problem, (0..domains.len()).collect());
+            let mdd = compile(problem, (0..domains.len()).collect(), usize::MAX);
             assert!(accepted(&mdd).is_empty(), "{domains:?} {bounds:?}");
         }
     }
@@ -1228,14 +1173,14 @@ mod test_gcc {
     fn a_value_that_cannot_occur_may_still_be_capped_at_zero() {
         let domains = [dom(2), dom(2)];
         let (problem, _) = full(&domains, &[(9, 0, 0)]);
-        assert_eq!(accepted(&settled(problem, vec![0, 1])).len(), 4);
+        assert_eq!(accepted(&compile(problem, vec![0, 1], usize::MAX)).len(), 4);
     }
 
     #[test]
     fn no_bound_accepts_every_tuple() {
         let domains = [dom(2), dom(3)];
         let (problem, _) = full(&domains, &[]);
-        assert_eq!(accepted(&settled(problem, vec![0, 1])).len(), 6);
+        assert_eq!(accepted(&compile(problem, vec![0, 1], usize::MAX)).len(), 6);
     }
 
     #[test]
@@ -1248,7 +1193,7 @@ mod test_gcc {
         ];
         for (domains, value, lo, hi) in cases {
             let (problem, _) = full(&domains, &[(value, lo, hi)]);
-            let from_gcc = accepted(&settled(problem, (0..domains.len()).collect()));
+            let from_gcc = accepted(&compile(problem, (0..domains.len()).collect(), usize::MAX));
 
             let mut problem = Problem::default();
             let vars: Vec<VariableIndex> = domains
@@ -1256,7 +1201,7 @@ mod test_gcc {
                 .map(|d| problem.add_variable(d.clone()))
                 .collect();
             among(&mut problem, vars, vec![value], lo, hi);
-            let from_among = accepted(&settled(problem, (0..domains.len()).collect()));
+            let from_among = accepted(&compile(problem, (0..domains.len()).collect(), usize::MAX));
 
             assert_eq!(from_gcc, from_among, "value {value} in [{lo}, {hi}]");
         }
@@ -1267,7 +1212,7 @@ mod test_gcc {
         let domains = [dom(4), dom(4), dom(4)];
         let bounds: Vec<(isize, usize, usize)> = (0..4).map(|v| (v, 0, 1)).collect();
         let (problem, _) = full(&domains, &bounds);
-        let from_gcc = accepted(&settled(problem, vec![0, 1, 2]));
+        let from_gcc = accepted(&compile(problem, vec![0, 1, 2], usize::MAX));
 
         let mut problem = Problem::default();
         let vars: Vec<VariableIndex> = domains
@@ -1275,7 +1220,7 @@ mod test_gcc {
             .map(|d| problem.add_variable(d.clone()))
             .collect();
         all_different(&mut problem, vars);
-        let from_all_different = accepted(&settled(problem, vec![0, 1, 2]));
+        let from_all_different = accepted(&compile(problem, vec![0, 1, 2], usize::MAX));
 
         assert_eq!(from_gcc.len(), 24);
         assert_eq!(from_gcc, from_all_different);
@@ -1299,7 +1244,7 @@ mod test_gcc {
         let second: Spec = (&[1, 3], &[(2, 1, 2), (0, 0, 1)]);
         for order in [vec![0, 1, 2, 3], vec![3, 1, 2, 0], vec![1, 3, 0, 2]] {
             let problem = two_scopes(&domains, first, second);
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &[first, second]),
@@ -1314,7 +1259,7 @@ mod test_gcc {
         let first: Spec = (&[0, 1], &[(1, 1, 1), (2, 0, 1)]);
         let second: Spec = (&[1, 2], &[(0, 1, 2)]);
         let problem = two_scopes(&domains, first, second);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         let want = expected(&domains, &[first, second]);
         assert_eq!(accepted(&mdd), want);
         assert!(!want.is_empty());
@@ -1326,7 +1271,7 @@ mod test_gcc {
         let bounds = [(2, 1, 1)];
         let (mut problem, vars) = full(&domains, &bounds);
         not_equals(&mut problem, vars[0], vars[1]);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         let want: Vec<Vec<isize>> = expected(&domains, &[(&[0, 1, 2], &bounds)])
             .into_iter()
             .filter(|t| t[0] != t[1])
@@ -1342,7 +1287,7 @@ mod test_gcc {
         let domains = vec![dom(4); 5];
         let bounds = [(1, 1, 2), (2, 0, 2), (3, 1, 3)];
         let (problem, _) = full(&domains, &bounds);
-        let mdd = settled(problem, (0..5).collect());
+        let mdd = compile(problem, (0..5).collect(), usize::MAX);
         let scope: Vec<usize> = (0..5).collect();
         assert_eq!(accepted(&mdd), expected(&domains, &[(&scope, &bounds)]));
     }
@@ -1353,7 +1298,7 @@ mod test_gcc {
         // never bind, so a layer only needs the counts 0, 1 and "2 or more".
         let domains = vec![dom(2); 6];
         let (problem, _) = full(&domains, &[(1, 2, 6)]);
-        let mdd = settled(problem, (0..6).collect());
+        let mdd = compile(problem, (0..6).collect(), usize::MAX);
         let sizes: Vec<usize> = (0..=6).map(|l| mdd.number_nodes_in_layer(l)).collect();
         assert_eq!(sizes, vec![1, 2, 3, 3, 3, 2, 1]);
     }
@@ -1364,7 +1309,7 @@ mod test_gcc {
         // matter.
         let domains = vec![dom(2); 6];
         let (problem, _) = full(&domains, &[(1, 0, 3)]);
-        let mdd = settled(problem, (0..6).collect());
+        let mdd = compile(problem, (0..6).collect(), usize::MAX);
         let widest = (0..=6).map(|l| mdd.number_nodes_in_layer(l)).max().unwrap();
         assert_eq!(widest, 4);
     }
@@ -1373,7 +1318,7 @@ mod test_gcc {
     fn a_saturated_lower_bound_compiles_smaller_than_the_same_among() {
         let domains = vec![dom(2); 6];
         let (problem, _) = full(&domains, &[(1, 2, 6)]);
-        let compact = settled(problem, (0..6).collect());
+        let compact = compile(problem, (0..6).collect(), usize::MAX);
 
         let mut problem = Problem::default();
         let vars: Vec<VariableIndex> = domains
@@ -1382,7 +1327,7 @@ mod test_gcc {
             .collect();
         // An Among with a lower bound only is a Gcc with that bound, uncapped.
         among(&mut problem, vars, vec![1], 2, 7);
-        let verbose = settled(problem, (0..6).collect());
+        let verbose = compile(problem, (0..6).collect(), usize::MAX);
 
         assert_eq!(accepted(&compact), accepted(&verbose));
         let nodes = |mdd: &Mdd| -> usize { (0..=6).map(|l| mdd.number_nodes_in_layer(l)).sum() };
@@ -1443,7 +1388,7 @@ mod test_gcc {
             }
             let scope: Vec<usize> = (0..n).collect();
             let (problem, _) = full(&domains, &bounds);
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &[(&scope, &bounds)]),
@@ -1508,7 +1453,7 @@ mod test_gcc {
     fn a_domain_that_shrinks_after_construction_is_fine() {
         let (mut problem, vars) = full(&[dom(3), dom(3)], &[(1, 1, 1)]);
         problem[vars[0]].set_domain(vec![1]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![1, 0], vec![1, 2]]);
     }
 
@@ -1517,7 +1462,7 @@ mod test_gcc {
         // Only the bounds are stored, so a new value is simply counted.
         let (mut problem, vars) = full(&[dom(2), dom(2)], &[(9, 1, 1)]);
         problem[vars[0]].set_domain(vec![0, 9]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![9, 0], vec![9, 1]]);
     }
 

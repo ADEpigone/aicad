@@ -33,6 +33,51 @@ fn _get_all_solutions(
     }
 }
 
+/// The compiler of every constraint of `problem`, branching as `ordering` says and merging with
+/// `LessRelaxed`, refined to `width` nodes per layer: `usize::MAX` refines as far as possible, `1`
+/// keeps the initial relaxation.
+pub fn compile_with_ordering(
+    problem: Problem,
+    ordering: OrderingHeuristic,
+    width: usize,
+) -> Compiler {
+    let problem = Arc::new(problem);
+    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+    let mut compiler = Compiler::new(
+        problem,
+        CompilationHeuristic {
+            ordering,
+            merge: MergeHeuristic::LessRelaxed,
+            selection: SelectHeuristic::Greedy,
+        },
+        &constraints,
+    );
+    if width > 1 {
+        compiler.refine(width, usize::MAX);
+    }
+    compiler
+}
+
+/// [`compile_with_ordering`] with the variables branched in `order`.
+pub fn compile_to_compiler(problem: Problem, order: Vec<usize>, width: usize) -> Compiler {
+    compile_with_ordering(problem, OrderingHeuristic::Custom(order), width)
+}
+
+/// The diagram of [`compile_to_compiler`].
+pub fn compile(problem: Problem, order: Vec<usize>, width: usize) -> Mdd {
+    compile_to_compiler(problem, order, width).into_mdd()
+}
+
+/// All the assignments that the diagram accepts, sorted so that they can be compared as sets.
+pub fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
+    if mdd.is_unsat() {
+        return vec![];
+    }
+    let mut solutions = get_all_solutions(mdd);
+    solutions.sort();
+    solutions
+}
+
 pub fn is_solution(solution: Vec<isize>, all_solutions: &[Vec<isize>]) -> bool {
     for sol in all_solutions.iter() {
         let mut eq = true;

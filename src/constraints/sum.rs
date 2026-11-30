@@ -260,12 +260,9 @@ mod test_sum {
     use crate::constraints::*;
     use crate::constraints::{Constraint, ConstraintShapeKey, Sum};
     use crate::mdd::compiler::test_mdd::*;
-    use crate::mdd::heuristics::*;
-    use crate::mdd::*;
     use crate::modelling::*;
     use rustc_hash::FxHasher;
     use std::hash::{Hash, Hasher};
-    use std::sync::Arc;
 
     // ----------------------------------------------------------------------------------------
     // Helpers
@@ -301,59 +298,6 @@ mod test_sum {
         let mut sum = Sum::new(vars.clone(), target, &problem);
         sum.update_variable_ordering(&vars);
         sum
-    }
-
-    /// Compiles every constraint of `problem` with the given variable order. `width` is the
-    /// refinement budget: `usize::MAX` refines as far as possible, `1` keeps the initial
-    /// relaxation.
-    fn compile(problem: Problem, order: Vec<usize>, width: usize) -> Mdd {
-        compile_to_compiler(problem, order, width).into_mdd()
-    }
-
-    /// The compilation itself, before the diagram is taken out of the compiler.
-    fn compile_to_compiler(problem: Problem, order: Vec<usize>, width: usize) -> Compiler {
-        let problem = Arc::new(problem);
-        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-        let mut compiler = Compiler::new(
-            problem,
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::Custom(order),
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &constraints,
-        );
-        if width > 1 {
-            compiler.refine(width, usize::MAX);
-        }
-        compiler
-    }
-
-    /// Like `compile` with `usize::MAX`, then runs the propagation again until nothing changes.
-    ///
-    /// `Compiler::refine` propagates only one pass after its last split, so an MDD can keep paths that
-    /// a second pass would remove (see the task "MDD propagation is not iterated to a
-    /// fixpoint"). The exactness tests need the fixpoint, because they check
-    /// what the constraint rules out, not how many passes the engine runs.
-    fn settled(problem: Problem, order: Vec<usize>) -> Mdd {
-        let mut compiler = compile_to_compiler(problem, order, usize::MAX);
-        for _ in 0..10 {
-            if compiler.mdd().is_unsat() {
-                break;
-            }
-            compiler.propagate_constraints();
-        }
-        compiler.into_mdd()
-    }
-
-    /// All assignments accepted by the MDD, sorted so they can be compared as sets.
-    fn accepted(mdd: &Mdd) -> Vec<Vec<isize>> {
-        if mdd.is_unsat() {
-            return vec![];
-        }
-        let mut solutions = get_all_solutions(mdd);
-        solutions.sort();
-        solutions
     }
 
     /// The expected solutions, written independently of `Sum`: the cartesian product of the
@@ -826,7 +770,7 @@ mod test_sum {
             let scope: Vec<usize> = (0..n).collect();
             for order in permutations(n) {
                 let (problem, _) = full(&domains, target);
-                let mdd = settled(problem, order.clone());
+                let mdd = compile(problem, order.clone(), usize::MAX);
                 assert_eq!(
                     accepted(&mdd),
                     expected(&domains, &[(&scope, target)]),
@@ -839,7 +783,7 @@ mod test_sum {
     #[test]
     fn a_single_variable_is_fixed_to_the_target() {
         let (problem, _) = full(&[dom(5)], 3);
-        let mdd = settled(problem, vec![0]);
+        let mdd = compile(problem, vec![0], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![3]]);
     }
 
@@ -851,7 +795,7 @@ mod test_sum {
             (vec![dom(2), dom(2)], -10),
         ] {
             let (problem, _) = full(&domains, target);
-            let mdd = settled(problem, vec![0, 1]);
+            let mdd = compile(problem, vec![0, 1], usize::MAX);
             assert!(mdd.is_unsat(), "{domains:?} target {target}");
             assert_eq!(mdd.get_solution(), None);
         }
@@ -862,11 +806,11 @@ mod test_sum {
         // Only the totals 0 and 10 are reachable; the target 5 is inside the interval.
         let domains = [vec![0, 5], vec![0, 5]];
         let (problem, _) = full(&domains, 5);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), expected(&domains, &[(&[0, 1], 5)]));
         let domains = [vec![0, 10], vec![0, 10]];
         let (problem, _) = full(&domains, 5);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert!(accepted(&mdd).is_empty());
     }
 
@@ -890,7 +834,7 @@ mod test_sum {
         let domains = [dom(3), dom(3), dom(3), dom(3)];
         for order in [vec![0, 1, 2, 3], vec![3, 1, 2, 0], vec![1, 3, 0, 2]] {
             let problem = two_scopes(&domains, (&[0, 2], 3), (&[1, 3], 1));
-            let mdd = settled(problem, order.clone());
+            let mdd = compile(problem, order.clone(), usize::MAX);
             assert_eq!(
                 accepted(&mdd),
                 expected(&domains, &[(&[0, 2], 3), (&[1, 3], 1)]),
@@ -903,7 +847,7 @@ mod test_sum {
     fn overlapping_sums_are_exact() {
         let domains = [dom(4), dom(4), dom(4)];
         let problem = two_scopes(&domains, (&[0, 1], 4), (&[1, 2], 3));
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         assert_eq!(
             accepted(&mdd),
             expected(&domains, &[(&[0, 1], 4), (&[1, 2], 3)])
@@ -915,7 +859,7 @@ mod test_sum {
         let domains = [dom(4), dom(4), dom(4)];
         let (mut problem, vars) = full(&domains, 6);
         all_different(&mut problem, vars);
-        let mdd = settled(problem, vec![0, 1, 2]);
+        let mdd = compile(problem, vec![0, 1, 2], usize::MAX);
         let want: Vec<Vec<isize>> = expected(&domains, &[(&[0, 1, 2], 6)])
             .into_iter()
             .filter(|t| t[0] != t[1] && t[0] != t[2] && t[1] != t[2])
@@ -979,7 +923,7 @@ mod test_sum {
         // x, y in {0, 10}, x + y = 5: no pair sums to 5, so the MDD must be empty.
         let domains = [vec![0, 10], vec![0, 10]];
         let (problem, _) = full(&domains, 5);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert!(accepted(&mdd).is_empty());
     }
 
@@ -991,7 +935,7 @@ mod test_sum {
     fn a_domain_that_shrinks_after_construction_is_fine() {
         let (mut problem, vars) = full(&[dom(4), dom(4)], 4);
         problem[vars[0]].set_domain(vec![1, 3]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![1, 3], vec![3, 1]]);
     }
 
@@ -1000,7 +944,7 @@ mod test_sum {
         // No domain is read at construction time, so a new value is simply summed.
         let (mut problem, vars) = full(&[dom(2), dom(2)], 10);
         problem[vars[0]].set_domain(vec![0, 1, 9]);
-        let mdd = settled(problem, vec![0, 1]);
+        let mdd = compile(problem, vec![0, 1], usize::MAX);
         assert_eq!(accepted(&mdd), vec![vec![9, 1]]);
     }
 
