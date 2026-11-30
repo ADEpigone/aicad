@@ -28,7 +28,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from . import _core
 from ._runtime import require_learning, set_seed
 from .errors import CheckpointError
-from .mdd import _merge_heuristic, _ordering
+from .mdd import _ordering
 from .model import Model
 
 __all__ = [
@@ -327,7 +327,6 @@ class Recipe:
     network: Network = field(default_factory=Network)
     training: Training = field(default_factory=Training)
     order: Union[str, Tuple[int, ...]] = "auto"  # how constraint MDDs are ordered ("mdd" loss)
-    merge: str = "state_similarity"  # and merged ("mdd" loss); has no effect on an exact compile
     bp_rounds: int = 0  # "mdd" loss: rounds of belief propagation that label the diagrams
     bp_tolerance: float = 0.0  # "mdd" loss: stops those rounds once the marginals settle (0: never)
     gumbel_scale: float = 1.0  # "mdd" loss: scale of the Gumbel noise added to the logits (0: none)
@@ -607,7 +606,6 @@ def fit(
             training,
             str(directory),
             pyordering=_ordering(recipe.order, data.train[0]),
-            pymerge=_merge_heuristic(recipe.merge),
             validation=validation,
             bp_rounds=recipe.bp_rounds,
             bp_tolerance=float(recipe.bp_tolerance),

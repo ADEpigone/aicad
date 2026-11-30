@@ -383,13 +383,9 @@ pub(crate) fn compile_constraint(
 pub struct MddCompilationConfig {
     /// Orders the scope of each constraint into its branching order.
     pub ordering: OrderingHeuristic,
-    /// Not read today: the structures are compiled by the arena with a fixed merge heuristic.
-    #[allow(dead_code)]
-    pub merge: MergeHeuristic,
-    /// Not read today, for the same reason as `merge`.
-    #[allow(dead_code)]
-    pub select: SelectHeuristic,
-    /// Width the structures are refined to, `usize::MAX` for exact ones.
+    /// Width the structures are refined to, `usize::MAX` for exact ones. A relaxed structure is
+    /// merged with [`MergeHeuristic::StateSimilarity`]: it is shared by constraints of different
+    /// problems, so no heuristic that reads one problem's probabilities applies to it.
     pub max_width: usize,
     /// Most passes of the fix-point loop of the refinement of a structure, `usize::MAX` for no
     /// limit. The later passes tighten a structure little for what they cost; with a limit a
@@ -402,8 +398,6 @@ impl Default for MddCompilationConfig {
     fn default() -> Self {
         Self {
             ordering: OrderingHeuristic::MinDomMaxLinked,
-            merge: MergeHeuristic::default(),
-            select: SelectHeuristic::Greedy,
             max_width: usize::MAX,
             max_passes: usize::MAX,
         }

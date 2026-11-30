@@ -55,8 +55,8 @@ def test_dataset_needs_training_and_validation_problems():
 
 def test_recipe_replace_routes_names():
     r = Recipe.named("consformer-mdd")
-    s = r.replace(epochs=3, embedding_size=16, merge="most_likely")
-    assert (s.training.epochs, s.network.embedding_size, s.merge) == (3, 16, "most_likely")
+    s = r.replace(epochs=3, embedding_size=16, order=(1, 0))
+    assert (s.training.epochs, s.network.embedding_size, s.order) == (3, 16, (1, 0))
     assert r.training.epochs == 10  # the original is untouched
     with pytest.raises(TypeError):
         r.replace(epoch=3)

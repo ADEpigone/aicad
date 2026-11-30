@@ -7,11 +7,10 @@ use pyo3::prelude::*;
 use crate::learning::consformer::{train_consformer as train, train_consformer_mdd as train_mdd};
 use crate::learning::{OptimiserConfig, TrainingConfig};
 use crate::mdd::MddCompilationConfig;
-use crate::mdd::heuristics::MergeHeuristic;
 use crate::modelling::Problem;
 use crate::neural::consformer::{ConsFormerConfig, MaskingKind};
 
-use super::heuristics::{PyMergeHeuristic, PyOrderingHeuristic, PySelectHeuristic};
+use super::heuristics::PyOrderingHeuristic;
 use super::local_search::PyDestroyKind;
 use super::optimiser::PyOptimiser;
 use super::problem::PyProblem;
@@ -234,8 +233,6 @@ pub(crate) fn train_consformer(
 #[pyfunction]
 #[pyo3(signature = (problems, config, training, checkpoint_dir,
         pyordering=PyOrderingHeuristic::MinDomMaxLinked(),
-        pymerge=PyMergeHeuristic::StateSimilarity,
-        pyselect=PySelectHeuristic::Greedy,
         validation=None,
         bp_rounds=0,
         bp_tolerance=0.0,
@@ -248,8 +245,6 @@ pub(crate) fn train_consformer_mdd(
     training: &PyTrainingConfig,
     checkpoint_dir: String,
     pyordering: PyOrderingHeuristic,
-    pymerge: PyMergeHeuristic,
-    pyselect: PySelectHeuristic,
     validation: Option<Vec<PyRef<PyProblem>>>,
     bp_rounds: usize,
     bp_tolerance: f64,
@@ -264,18 +259,8 @@ pub(crate) fn train_consformer_mdd(
         .destroy_kind
         .training_operator(network_config.mask_fraction);
     let checkpoint_dir = PathBuf::from(checkpoint_dir);
-    // The merge heuristic is not read while the MDDs are compiled with unbounded width, and the
-    // problems of a training set do not share their domains: `MostLikely` takes the uniform
-    // probabilities of the first problem so that the setting has a value.
-    let merge = problems
-        .first()
-        .map_or(MergeHeuristic::default(), |problem| {
-            pymerge.into_heuristic(problem)
-        });
     let compilation = MddCompilationConfig {
         ordering: pyordering.into(),
-        merge,
-        select: pyselect.into(),
         max_width: usize::MAX,
         max_passes: usize::MAX,
     };

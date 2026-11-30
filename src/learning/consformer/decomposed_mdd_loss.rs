@@ -743,8 +743,8 @@ pub struct DecomposedMddLoss {
 
 impl DecomposedMddLoss {
     /// A loss for a network predicting `domain_size` values per variable. `compilation` chooses
-    /// the variable ordering and the heuristics; its width bound and iteration limit are ignored,
-    /// since the loss needs exact diagrams.
+    /// the variable ordering; its width bound and pass limit are ignored, since the loss needs
+    /// exact diagrams.
     pub fn new(compilation: MddCompilationConfig, domain_size: usize) -> Self {
         Self {
             compilation: MddCompilationConfig {
