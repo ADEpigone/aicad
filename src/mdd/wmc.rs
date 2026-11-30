@@ -251,10 +251,24 @@ impl Passes {
         self.scale.iter().map(|c| c.ln()).sum()
     }
 
+    /// True when [`Passes::log_wmc`] is `-inf`: a scale is zero, and none is negative, infinite
+    /// or not a number (whose logarithm would make the sum something else). It reads the scales
+    /// without taking their logarithm.
+    pub(crate) fn has_no_weighted_path(&self) -> bool {
+        let mut zero = false;
+        for &c in &self.scale {
+            if c.is_nan() || c < 0.0 || c == f64::INFINITY {
+                return false;
+            }
+            zero |= c == 0.0;
+        }
+        zero
+    }
+
     /// Calls `add(layer, value, derivative)` once per edge, in the order of the edges, with the
     /// share of the edge in $\partial \ln \mathrm{WMC} / \partial w_{layer, value}$: summing them
-    /// per layer and value gives the gradient. Expects a diagram with a weighted path (a finite
-    /// [`Passes::log_wmc`]).
+    /// per layer and value gives the gradient. Expects a diagram with a weighted path (see
+    /// [`Passes::has_no_weighted_path`]).
     pub(crate) fn gradient(&self, flat: &FlatMdd, mut add: impl FnMut(usize, usize, f64)) {
         let last_layer = flat.number_layers() - 1;
         for layer in 0..last_layer {
@@ -643,6 +657,40 @@ mod tests {
                 .sum();
             assert!((through - 1.0).abs() < 1e-9, "layer {layer}: {through}");
             assert!((passes.alpha[nodes].iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn no_weighted_path_is_read_off_the_scales_as_the_log_count_says() {
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(3, vec![0, 1, 2]);
+        all_different(&mut problem, vars);
+        let problem = Arc::new(problem);
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        let mdd = build_mdd(problem, &constraints);
+        let flat = mdd.flat();
+        let rows = [
+            vec![0.2, 0.5, 0.3],
+            vec![0.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0],
+            vec![-0.5, 0.2, 0.1],
+            vec![f64::NAN, 0.1, 0.1],
+            vec![f64::INFINITY, 0.0, 0.0],
+            vec![0.0, 0.0, 1e-320],
+        ];
+        let mut passes = Passes::default();
+        for a in &rows {
+            for b in &rows {
+                for c in &rows {
+                    let weights = [a, b, c];
+                    passes.run(flat, |layer| weights[layer]);
+                    assert_eq!(
+                        passes.has_no_weighted_path(),
+                        passes.log_wmc() == f64::NEG_INFINITY,
+                        "{weights:?}"
+                    );
+                }
+            }
         }
     }
 

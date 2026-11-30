@@ -53,8 +53,8 @@
 //! the layer of $x$ and $\beta$ only the layers below it, so the labels of that layer never enter.
 //! For the same reason this is the gradient of the WMC with respect to the labels of the layer
 //! of $x$, and a single forward and a single backward pass give the messages to *all* the
-//! variables of the scope (`mdd_local_beliefs`, which normalises the gradient returned by
-//! [`log_wmc_and_gradient`]).
+//! variables of the scope (`Workspace::local_beliefs`, which normalises the gradient of
+//! [`log_wmc_and_gradient`](crate::mdd::wmc::log_wmc_and_gradient)).
 //!
 //! The message is a likelihood. If the variables of the scope are independent with the
 //! distributions $\mu_{y \to c}$, then $\mu_{c \to x}(v) \propto \Pr[c \text{ holds} \mid x = v]$:
@@ -70,7 +70,7 @@
 //!
 //! 1. **Compute the messages from the constraints to the variables.** Each MDD runs its
 //!    forward and backward passes with its current labels and reads $\mu_{c \to x}$ for every
-//!    variable of its scope (`mdd_local_beliefs`).
+//!    variable of its scope (`Workspace::local_beliefs`).
 //! 2. **Update the marginals.** A variable multiplies its prior by the messages of all the
 //!    constraints that contain it, in log-space:
 //!    $$m_x(v) \propto q_x(v) \prod_{c \ni x} \mu_{c \to x}(v).$$
@@ -137,8 +137,14 @@
 //!   to a very small number. A constraint with no solution of positive weight under the current
 //!   labels has no evidence to give and sends a uniform message (`normalize_or_uniform`).
 //! - **Indexing.** The messages of an MDD are indexed by its layers, not by the global index of
-//!   the variable: a variable owns a different layer in each of its constraints, which is what
-//!   `build_var_to_mdds` records.
+//!   the variable: a variable owns a different layer in each of its constraints. A layer of an
+//!   MDD is a *slot* of the `Workspace`, which records the slots of each variable.
+//! - **Memory.** A call allocates only what it returns. The messages, beliefs, priors and
+//!   marginals are flat vectors cut into one distribution per slot or per variable, in a
+//!   `Workspace` that belongs to the thread and is reused from one call to the next, and the
+//!   passes over the MDDs walk their flat layout ([`FlatMdd`](crate::mdd::FlatMdd)) with buffers
+//!   of their own. Belief propagation runs once per row and per step of the local search, so
+//!   allocating its vectors at each call used to cost as much as the passes themselves.
 //!
 //! # Example
 //!
@@ -167,8 +173,10 @@
 #![deny(missing_docs)]
 #![warn(clippy::missing_docs_in_private_items)]
 
-use crate::mdd::wmc::log_wmc_and_gradient;
-use crate::mdd::{CompiledConstraint, Mdd};
+use std::cell::RefCell;
+
+use crate::mdd::CompiledConstraint;
+use crate::mdd::wmc::Passes;
 use crate::modelling::ValueIndex;
 
 /// Stand-in for `ln(0)`: about the smallest log of a positive `f64`, so sums of logs stay finite.
@@ -314,19 +322,6 @@ fn safe_ln(p: f64) -> f64 {
     if p > 0.0 { p.ln() } else { LOG_ZERO }
 }
 
-/// Normalises a categorical probability distribution if at least one element has non-zero weight,
-/// otherwise returns a uniform distribution
-fn normalize_or_uniform(mut weights: Vec<f64>, domain_size: usize) -> Vec<f64> {
-    let total: f64 = weights.iter().sum();
-    if total <= 0.0 {
-        return vec![1.0 / domain_size as f64; domain_size];
-    }
-    for w in &mut weights {
-        *w /= total;
-    }
-    weights
-}
-
 /// Panics, with a message naming what is wrong, if the arguments of `belief_propagation` do not
 /// fit together. Without it the same mistakes surface as out-of-bounds indexing deep in the
 /// passes, which does not say which argument was wrong.
@@ -379,67 +374,328 @@ fn check_inputs(
     }
 }
 
-/// For each global variable, every `(mdd_index, layer)` pair where that MDD has this variable in
-/// its scope, at that layer. Used by `belief_propagation` (multi-round marginal aggregation)
-/// to know "which MDDs does this variable belong to, and at what layer in each".
-///
-/// `num_vars` is passed explicitly rather than read off a problem since a `CompiledConstraint`
-/// shares its diagram with other constraints, and the diagram's problem is the template's (see the
-/// arena module doc).
-fn build_var_to_mdds(mdds: &[CompiledConstraint], num_vars: usize) -> Vec<Vec<(usize, usize)>> {
-    let mut var_to_mdds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_vars];
-    for (mdd_index, mdd) in mdds.iter().enumerate() {
-        for layer in 0..mdd.number_decisions() {
-            let variable = mdd.decision_at_layer(layer);
-            var_to_mdds[variable.0].push((mdd_index, layer));
-        }
+/// Normalises a categorical distribution in place if at least one element has a positive total
+/// weight, otherwise makes it uniform.
+fn normalize_or_uniform(weights: &mut [f64]) {
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 {
+        weights.fill(1.0 / weights.len() as f64);
+        return;
     }
-    var_to_mdds
+    for w in weights {
+        *w /= total;
+    }
 }
 
-/// Turns log-weights into a probability distribution (a stable softmax).
-fn log_combine_and_normalize(log_combined: Vec<f64>) -> Vec<f64> {
+/// Turns log-weights into a probability distribution (a stable softmax), from `log_combined` into
+/// `out`, which has the same length.
+fn log_combine_and_normalize(log_combined: &[f64], out: &mut [f64]) {
     let max_log = log_combined
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
-    let mut combined: Vec<f64> = log_combined.iter().map(|&l| (l - max_log).exp()).collect();
-    let total: f64 = combined.iter().sum();
-    for c in &mut combined {
+    for (c, &l) in out.iter_mut().zip(log_combined) {
+        *c = (l - max_log).exp();
+    }
+    let total: f64 = out.iter().sum();
+    for c in out {
         *c /= total;
     }
-    combined
 }
 
 /// A one-hot distribution: all mass on `value`. Used as the permanent "message"/prior for a
 /// `decided` variable.
+#[cfg(test)]
 fn one_hot(value: ValueIndex, domain_size: usize) -> Vec<f64> {
     let mut weights = vec![0.0; domain_size];
     weights[value.0] = 1.0;
     weights
 }
 
-/// One MDD's local belief for every variable in its scope.
-/// Returned as one probability vector per layer, indexed the same way as `mdd.decision_at_layer` .
-fn mdd_local_beliefs(mdd: &Mdd, messages: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    log_wmc_and_gradient(mdd, messages)
-        .1
-        .into_iter()
-        .zip(messages)
-        .map(|(weights, m)| normalize_or_uniform(weights, m.len()))
-        .collect()
+/// Total variation distance between two distributions over the same values.
+fn total_variation(a: &[f64], b: &[f64]) -> f64 {
+    0.5 * a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>()
 }
 
-/// Cavity message sent from the variables to the constraints. This is the marginals of the
-/// variables with the constraint's own contribution divided back out. This division is made in
-/// log-space via `safe_ln` so local belief that are zero don't lead to infinities.
-fn cavity_message(marginal: &[f64], local_belief: &[f64]) -> Vec<f64> {
-    let weights: Vec<f64> = marginal
-        .iter()
-        .zip(local_belief)
-        .map(|(&m, &l)| (safe_ln(m) - safe_ln(l)).exp())
-        .collect();
-    normalize_or_uniform(weights, marginal.len())
+/// Ranges of a flat vector cut into consecutive pieces: piece `i` is `start[i] .. start[i + 1]`.
+#[derive(Default)]
+struct Pieces {
+    /// The first index of each piece, and the length of the vector at the end.
+    start: Vec<usize>,
+}
+
+impl Pieces {
+    /// Forgets the pieces, keeping the memory.
+    fn clear(&mut self) {
+        self.start.clear();
+        self.start.push(0);
+    }
+
+    /// Appends a piece of `len` entries.
+    fn push(&mut self, len: usize) {
+        let end = self.start[self.start.len() - 1] + len;
+        self.start.push(end);
+    }
+
+    /// The range of piece `i`.
+    fn get(&self, i: usize) -> std::ops::Range<usize> {
+        self.start[i]..self.start[i + 1]
+    }
+
+    /// The total length of the pieces.
+    fn len(&self) -> usize {
+        self.start[self.start.len() - 1]
+    }
+}
+
+/// Everything a call of belief propagation computes, in flat vectors reused from one call to the
+/// next (see "Memory" in the module documentation).
+///
+/// A *slot* is a layer of an MDD: slot `first_slot[c] + l` is layer `l` of MDD `c`. The messages
+/// to the MDDs and their local beliefs have one distribution per slot, over the domain of the
+/// slot's variable (`slot_values`); the priors and the marginals have one per variable
+/// (`var_values`).
+#[derive(Default)]
+struct Workspace {
+    /// The first slot of each MDD, and the number of slots at the end.
+    first_slot: Vec<usize>,
+    /// The variable of each slot.
+    slot_var: Vec<usize>,
+    /// The MDD of each slot.
+    slot_mdd: Vec<usize>,
+    /// Where the distribution of each slot is in `messages` and `beliefs`.
+    slot_values: Pieces,
+    /// Where the distribution of each variable is in `priors`, `marginals`, `updated` and
+    /// `log_marginals`.
+    var_values: Pieces,
+    /// The slots of each variable, MDD after MDD and layer after layer: `var_slots[var_slot_start
+    /// [v] .. var_slot_start[v + 1]]`.
+    var_slots: Vec<usize>,
+    /// See `var_slots`.
+    var_slot_start: Vec<usize>,
+    /// The permanent prior of each variable: its row of `probs`, or one-hot if it is decided.
+    priors: Vec<f64>,
+    /// The cavity message that each slot's variable sends to the slot's MDD.
+    messages: Vec<f64>,
+    /// The local belief of each slot's MDD about the slot's variable, at the last round.
+    beliefs: Vec<f64>,
+    /// The marginal of each variable.
+    marginals: Vec<f64>,
+    /// The marginals of the round being computed.
+    updated: Vec<f64>,
+    /// The logarithms of the marginals of the round being computed, before normalisation.
+    log_marginals: Vec<f64>,
+    /// The buffers of the passes over the MDDs.
+    passes: Passes,
+}
+
+thread_local! {
+    /// The workspace of belief propagation on this thread.
+    static WORKSPACE: RefCell<Workspace> = RefCell::new(Workspace::default());
+}
+
+impl Workspace {
+    /// Sets up the slots, the priors and the messages for a call (see [`belief_propagation`] for
+    /// the arguments), as before the first round.
+    fn prepare(
+        &mut self,
+        mdds: &[CompiledConstraint],
+        probs: &[Vec<f64>],
+        assignment: &[ValueIndex],
+        decided: &[bool],
+    ) {
+        let num_vars = probs.len();
+        self.var_values.clear();
+        self.priors.clear();
+        for var in 0..num_vars {
+            self.var_values.push(probs[var].len());
+            if decided[var] {
+                let start = self.priors.len();
+                self.priors.resize(start + probs[var].len(), 0.0);
+                self.priors[start + assignment[var].0] = 1.0;
+            } else {
+                self.priors.extend_from_slice(&probs[var]);
+            }
+        }
+        self.marginals.clear();
+        self.marginals.extend_from_slice(&self.priors);
+        self.updated.resize(self.priors.len(), 0.0);
+        self.log_marginals.resize(self.priors.len(), 0.0);
+
+        self.first_slot.clear();
+        self.slot_var.clear();
+        self.slot_mdd.clear();
+        self.slot_values.clear();
+        self.messages.clear();
+        let mut slots_of_var = vec![0usize; num_vars + 1];
+        for (mdd_index, mdd) in mdds.iter().enumerate() {
+            self.first_slot.push(self.slot_var.len());
+            for layer in 0..mdd.number_decisions() {
+                let var = mdd.decision_at_layer(layer).0;
+                self.slot_var.push(var);
+                self.slot_mdd.push(mdd_index);
+                self.slot_values.push(probs[var].len());
+                // The messages start as the priors.
+                self.messages
+                    .extend_from_slice(&self.priors[self.var_values.get(var)]);
+                slots_of_var[var + 1] += 1;
+            }
+        }
+        self.first_slot.push(self.slot_var.len());
+        self.beliefs.clear();
+        self.beliefs.resize(self.slot_values.len(), 1.0);
+
+        // The slots of each variable, in the order of the slots.
+        for var in 0..num_vars {
+            slots_of_var[var + 1] += slots_of_var[var];
+        }
+        self.var_slot_start.clear();
+        self.var_slot_start.extend_from_slice(&slots_of_var);
+        self.var_slots.resize(self.slot_var.len(), 0);
+        for (slot, &var) in self.slot_var.iter().enumerate() {
+            self.var_slots[slots_of_var[var]] = slot;
+            slots_of_var[var] += 1;
+        }
+    }
+
+    /// The slots of `var`.
+    fn slots_of(&self, var: usize) -> &[usize] {
+        &self.var_slots[self.var_slot_start[var]..self.var_slot_start[var + 1]]
+    }
+
+    /// The local belief of slot `slot`, from the last round (all ones before the first).
+    fn belief(&self, slot: usize) -> &[f64] {
+        &self.beliefs[self.slot_values.get(slot)]
+    }
+
+    /// Computes the local beliefs of MDD `mdd_index` about every variable of its scope, from its
+    /// current messages: the normalised gradient of its weighted count with respect to the labels
+    /// of each layer, or a uniform belief if no path has a positive weight.
+    fn local_beliefs(&mut self, mdd_index: usize, mdd: &CompiledConstraint) {
+        let slots = self.first_slot[mdd_index]..self.first_slot[mdd_index + 1];
+        let beliefs = &mut self.beliefs;
+        let slot_values = &self.slot_values;
+        for slot in slots.clone() {
+            beliefs[slot_values.get(slot)].fill(0.0);
+        }
+        let flat = mdd.structure.flat();
+        if flat.number_layers() > 0 {
+            let first = slots.start;
+            let messages = &self.messages;
+            self.passes
+                .run(flat, |layer| &messages[slot_values.get(first + layer)]);
+            if !self.passes.has_no_weighted_path() {
+                self.passes.gradient(flat, |layer, value, share| {
+                    beliefs[slot_values.start[first + layer] + value] += share
+                });
+            }
+        }
+        for slot in slots {
+            normalize_or_uniform(&mut beliefs[slot_values.get(slot)]);
+        }
+    }
+
+    /// One round (see "One round" in the module documentation). Returns how far the marginal that
+    /// moved most moved, in total variation distance.
+    fn round(&mut self, mdds: &[CompiledConstraint], decided: &[bool]) -> f64 {
+        // Every constraint computes its local beliefs for every variable in its scope from this
+        // round's messages, in one combined forward-backward pass each.
+        for (mdd_index, mdd) in mdds.iter().enumerate() {
+            self.local_beliefs(mdd_index, mdd);
+        }
+
+        // Reset every variable's marginal to its prior, then accumulate every MDD's local belief.
+        for (log, &prior) in self.log_marginals.iter_mut().zip(&self.priors) {
+            *log = safe_ln(prior);
+        }
+        for (var, &is_decided) in decided.iter().enumerate() {
+            if is_decided {
+                continue;
+            }
+            let values = self.var_values.get(var);
+            for &slot in &self.var_slots[self.var_slot_start[var]..self.var_slot_start[var + 1]] {
+                let belief = &self.beliefs[self.slot_values.get(slot)];
+                for (log_d, &b) in self.log_marginals[values.clone()].iter_mut().zip(belief) {
+                    *log_d += safe_ln(b);
+                }
+            }
+        }
+
+        // Updates the marginals for the variables, noting how far the largest one moved.
+        let mut largest_change: f64 = 0.0;
+        for var in 0..decided.len() {
+            let values = self.var_values.get(var);
+            log_combine_and_normalize(
+                &self.log_marginals[values.clone()],
+                &mut self.updated[values.clone()],
+            );
+            largest_change = largest_change.max(total_variation(
+                &self.updated[values.clone()],
+                &self.marginals[values],
+            ));
+        }
+        std::mem::swap(&mut self.marginals, &mut self.updated);
+
+        // Re-weight the MDDs' edges with the new marginals. A decided variable sends its prior,
+        // which its messages already are.
+        for (var, &is_decided) in decided.iter().enumerate() {
+            if is_decided {
+                continue;
+            }
+            let marginal = &self.marginals[self.var_values.get(var)];
+            for &slot in &self.var_slots[self.var_slot_start[var]..self.var_slot_start[var + 1]] {
+                let values = self.slot_values.get(slot);
+                let message = &mut self.messages[values.clone()];
+                let belief = &self.beliefs[values];
+                for ((w, &m), &l) in message.iter_mut().zip(marginal).zip(belief) {
+                    *w = (safe_ln(m) - safe_ln(l)).exp();
+                }
+                normalize_or_uniform(message);
+            }
+        }
+        largest_change
+    }
+
+    /// Runs the rounds of `rounds` after [`Workspace::prepare`]; returns how many ran.
+    fn propagate(
+        &mut self,
+        mdds: &[CompiledConstraint],
+        decided: &[bool],
+        rounds: BpRounds,
+    ) -> usize {
+        let mut rounds_run = 0;
+        for _ in 0..rounds.max {
+            rounds_run += 1;
+            let largest_change = self.round(mdds, decided);
+            // Strictly below: a tolerance of zero never stops early.
+            if largest_change < rounds.tolerance {
+                break;
+            }
+        }
+        rounds_run
+    }
+
+    /// The marginal of each variable, as one vector per variable.
+    fn marginals(&self) -> Vec<Vec<f64>> {
+        (0..self.var_values.start.len() - 1)
+            .map(|var| self.marginals[self.var_values.get(var)].to_vec())
+            .collect()
+    }
+}
+
+/// Runs `body` on this thread's workspace, set up for a call with these arguments.
+fn with_workspace<T>(
+    mdds: &[CompiledConstraint],
+    probs: &[Vec<f64>],
+    assignment: &[ValueIndex],
+    decided: &[bool],
+    body: impl FnOnce(&mut Workspace) -> T,
+) -> T {
+    check_inputs(mdds, probs, assignment, decided);
+    WORKSPACE.with_borrow_mut(|workspace| {
+        workspace.prepare(mdds, probs, assignment, decided);
+        body(workspace)
+    })
 }
 
 /// Runs the belief propagation over the `mdds` and the priors `probs` for `rounds` rounds: a number
@@ -466,7 +722,11 @@ pub fn belief_propagation(
     decided: &[bool],
     rounds: impl Into<BpRounds>,
 ) -> Vec<Vec<f64>> {
-    propagate(mdds, probs, assignment, decided, rounds.into()).marginals
+    let rounds = rounds.into();
+    with_workspace(mdds, probs, assignment, decided, |workspace| {
+        workspace.propagate(mdds, decided, rounds);
+        workspace.marginals()
+    })
 }
 
 /// What the other constraints say about each variable of each MDD, after `rounds` rounds of
@@ -509,164 +769,36 @@ pub fn cavity_factors_with_rounds(
     decided: &[bool],
     rounds: impl Into<BpRounds>,
 ) -> (Vec<Vec<Vec<f64>>>, usize) {
-    let Propagated {
-        local_beliefs,
-        rounds_run,
-        ..
-    } = propagate(mdds, probs, assignment, decided, rounds.into());
-    let var_to_mdds = build_var_to_mdds(mdds, probs.len());
-    let factors = mdds
-        .iter()
-        .enumerate()
-        .map(|(mdd_index, mdd)| {
-            (0..mdd.number_decisions())
-                .map(|layer| {
-                    let var = mdd.decision_at_layer(layer).0;
-                    let domain_size = probs[var].len();
-                    if decided[var] {
-                        return vec![1.0 / domain_size as f64; domain_size];
-                    }
-                    let mut log_factor = vec![0.0; domain_size];
-                    for &(other, other_layer) in &var_to_mdds[var] {
-                        if other == mdd_index {
-                            continue;
+    let rounds = rounds.into();
+    with_workspace(mdds, probs, assignment, decided, |workspace| {
+        let rounds_run = workspace.propagate(mdds, decided, rounds);
+        let factors = (0..mdds.len())
+            .map(|mdd_index| {
+                (workspace.first_slot[mdd_index]..workspace.first_slot[mdd_index + 1])
+                    .map(|slot| {
+                        let var = workspace.slot_var[slot];
+                        let domain_size = probs[var].len();
+                        if decided[var] {
+                            return vec![1.0 / domain_size as f64; domain_size];
                         }
-                        for (d, log_d) in log_factor.iter_mut().enumerate() {
-                            *log_d += safe_ln(local_beliefs[other][other_layer][d]);
+                        let mut log_factor = vec![0.0; domain_size];
+                        for &other in workspace.slots_of(var) {
+                            if workspace.slot_mdd[other] == mdd_index {
+                                continue;
+                            }
+                            for (log_d, &b) in log_factor.iter_mut().zip(workspace.belief(other)) {
+                                *log_d += safe_ln(b);
+                            }
                         }
-                    }
-                    log_combine_and_normalize(log_factor)
-                })
-                .collect()
-        })
-        .collect();
-    (factors, rounds_run)
-}
-
-/// Total variation distance between two distributions over the same values.
-fn total_variation(a: &[f64], b: &[f64]) -> f64 {
-    0.5 * a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>()
-}
-
-/// What [`propagate`] computes.
-struct Propagated {
-    /// The marginal of each variable after the last round.
-    marginals: Vec<Vec<f64>>,
-    /// The local beliefs of the constraints at the last round (all ones if there was none), from
-    /// which the cavity messages are made.
-    local_beliefs: Vec<Vec<Vec<f64>>>,
-    /// How many rounds ran: `rounds.max`, or fewer if the marginals settled first.
-    rounds_run: usize,
-}
-
-/// The belief propagation itself.
-fn propagate(
-    mdds: &[CompiledConstraint],
-    probs: &[Vec<f64>],
-    assignment: &[ValueIndex],
-    decided: &[bool],
-    rounds: BpRounds,
-) -> Propagated {
-    let num_vars = probs.len();
-    check_inputs(mdds, probs, assignment, decided);
-    let var_to_mdds = build_var_to_mdds(mdds, num_vars);
-
-    // The permanent prior for each variable: the prior belief for one that's still free,
-    // or a one-hot at its fixed value for one already `decided`.
-    let priors: Vec<Vec<f64>> = (0..num_vars)
-        .map(|var| {
-            if decided[var] {
-                one_hot(assignment[var], probs[var].len())
-            } else {
-                probs[var].clone()
-            }
-        })
-        .collect();
-
-    // messages[mdd_index][layer]: the cavity message that layer's variable currently sends this
-    // MDD. Seeded from `priors` -- Algorithm 5's "reset to 1" becomes "reset to the prior"
-    // throughout, since the prior is permanent here rather than a one-time initialization.
-    let mut messages: Vec<Vec<Vec<f64>>> = mdds
-        .iter()
-        .map(|mdd| {
-            (0..mdd.number_decisions())
-                .map(|layer| priors[mdd.decision_at_layer(layer).0].clone())
-                .collect()
-        })
-        .collect();
-
-    // local_beliefs[mdd_index][layer], carried across iterations so next round's cavity message
-    // can divide this round's local belief back out.
-    let mut local_beliefs: Vec<Vec<Vec<f64>>> = mdds
-        .iter()
-        .map(|mdd| {
-            (0..mdd.number_decisions())
-                .map(|layer| vec![1.0; probs[mdd.decision_at_layer(layer).0].len()])
-                .collect()
-        })
-        .collect();
-
-    let mut marginal: Vec<Vec<f64>> = priors.clone();
-
-    let mut rounds_run = 0;
-    for _ in 0..rounds.max {
-        rounds_run += 1;
-        // Every constraint computes its local beliefs for every variable in its scope from this
-        // round's messages, in one combined forward-backward pass each.
-        for (mdd_index, mdd) in mdds.iter().enumerate() {
-            local_beliefs[mdd_index] = mdd_local_beliefs(mdd, &messages[mdd_index]);
-        }
-
-        // Reset every variable's marginal to its prior, then accumulate every MDD's local belief.
-        let mut log_marginal: Vec<Vec<f64>> = priors
-            .iter()
-            .map(|p| p.iter().map(|&v| safe_ln(v)).collect())
+                        let mut factor = vec![0.0; domain_size];
+                        log_combine_and_normalize(&log_factor, &mut factor);
+                        factor
+                    })
+                    .collect()
+            })
             .collect();
-        for var in 0..num_vars {
-            if decided[var] {
-                continue;
-            }
-            for &(mdd_index, layer) in &var_to_mdds[var] {
-                let belief = &local_beliefs[mdd_index][layer];
-                for (d, log_d) in log_marginal[var].iter_mut().enumerate() {
-                    *log_d += safe_ln(belief[d]);
-                }
-            }
-        }
-        // Updates the marginals for the variables, noting how far the largest one moved.
-        let updated: Vec<Vec<f64>> = log_marginal
-            .into_iter()
-            .map(log_combine_and_normalize)
-            .collect();
-        let largest_change = updated
-            .iter()
-            .zip(&marginal)
-            .map(|(new, old)| total_variation(new, old))
-            .fold(0.0, f64::max);
-        marginal = updated;
-
-        // Re-weight the MDDs' edges with the new marginals.
-        for var in 0..num_vars {
-            for &(mdd_index, layer) in &var_to_mdds[var] {
-                messages[mdd_index][layer] = if decided[var] {
-                    priors[var].clone()
-                } else {
-                    cavity_message(&marginal[var], &local_beliefs[mdd_index][layer])
-                };
-            }
-        }
-
-        // Strictly below: a tolerance of zero never stops early.
-        if largest_change < rounds.tolerance {
-            break;
-        }
-    }
-
-    Propagated {
-        marginals: marginal,
-        local_beliefs,
-        rounds_run,
-    }
+        (factors, rounds_run)
+    })
 }
 
 #[cfg(test)]
@@ -678,6 +810,29 @@ mod tests {
         CompilationHeuristic, MergeHeuristic, OrderingHeuristic, SelectHeuristic,
     };
     use crate::modelling::{ConstraintIndex, Problem};
+
+    /// The marginals of a call, and how many rounds it ran.
+    struct Propagated {
+        marginals: Vec<Vec<f64>>,
+        rounds_run: usize,
+    }
+
+    /// Belief propagation, telling how many rounds ran.
+    fn propagate(
+        mdds: &[CompiledConstraint],
+        probs: &[Vec<f64>],
+        assignment: &[ValueIndex],
+        decided: &[bool],
+        rounds: BpRounds,
+    ) -> Propagated {
+        with_workspace(mdds, probs, assignment, decided, |workspace| {
+            let rounds_run = workspace.propagate(mdds, decided, rounds);
+            Propagated {
+                marginals: workspace.marginals(),
+                rounds_run,
+            }
+        })
+    }
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
     use std::sync::Arc;
@@ -807,6 +962,53 @@ mod tests {
             let fixed = belief_propagation(&mdds, &probs, &assignment, &decided, early.rounds_run);
             assert_eq!(early.marginals, fixed, "tolerance={tolerance}");
         }
+    }
+
+    #[test]
+    fn a_call_does_not_depend_on_the_calls_before_it_on_the_same_thread() {
+        // The workspace is reused: a call after one on a larger problem, with other variables
+        // decided, gives what it gives on its own.
+        let (small, _) = not_equals_inputs();
+        let small_probs = vec![vec![0.9, 0.1], vec![0.3, 0.7]];
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(4, vec![0, 1, 2]);
+        all_different(&mut problem, vars[..3].to_vec());
+        not_equals(&mut problem, vars[2], vars[3]);
+        let problem = Arc::new(problem);
+        let large: Vec<CompiledConstraint> = problem
+            .iter_constraints()
+            .map(|c| build_mdd(problem.clone(), &[c]))
+            .collect();
+        let large_probs = vec![vec![0.5, 0.3, 0.2]; 4];
+
+        let small_call = || {
+            belief_propagation(
+                &small,
+                &small_probs,
+                &[ValueIndex(0); 2],
+                &[false, false],
+                3,
+            )
+        };
+        let alone = small_call();
+        let large_call = belief_propagation(
+            &large,
+            &large_probs,
+            &[ValueIndex(2); 4],
+            &[false, true, false, false],
+            5,
+        );
+        assert_eq!(small_call(), alone);
+        assert_eq!(
+            belief_propagation(
+                &large,
+                &large_probs,
+                &[ValueIndex(2); 4],
+                &[false, true, false, false],
+                5
+            ),
+            large_call
+        );
     }
 
     #[test]
