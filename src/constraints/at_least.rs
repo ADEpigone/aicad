@@ -68,10 +68,13 @@
 //!
 //! # Design notes
 //!
-//! - **The lower bound $m$ is carried but never read by the filtering.** It is part of the state
-//!   that decides whether two nodes are the same (equality, hash and the merge heuristics' key),
-//!   so two nodes with the same $M$ and a different $m$ are kept apart although they filter the
-//!   same edges.
+//! - **The lower bound $m$ is not read by the filtering, but it is not redundant.** Only $M$
+//!   decides whether an edge is removed, yet $m$ is what tells a node that merged paths of
+//!   different counts from an exact one ([single state](#single-state)): without it a merged
+//!   node would look exact, the refinement would stop splitting it, and the paths of its smaller
+//!   counts, which the filtering would remove once split, would stay. Dropping $m$ from the state
+//!   therefore loosens the diagrams. It also keeps apart nodes with the same $M$ and a different
+//!   $m$, which filter alike, but they are different relaxations of the paths they hold.
 //! - **Only the set $V$ is stored**, by the constraint, which gives the symbol of an edge as
 //!   whether its value is counted; the property holds the two counts alone, as `u32` (8 bytes).
 //!   No domain is read, so domains may change freely after construction.
