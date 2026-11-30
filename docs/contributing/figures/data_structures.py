@@ -134,9 +134,9 @@ def figure_ownership():
     # Compiler
     s.rect(20, 44, 560, 488, fill="panel", stroke="panel_line")
     s.text(34, 62, "Compiler", size=13, anchor="start", weight="bold")
-    # Mdd
+    # LayeredMdd
     s.rect(36, 80, 250, 236, fill="cell", stroke="ink")
-    s.text(48, 96, "mdd: Mdd", size=12, anchor="start", weight="bold", mono=True)
+    s.text(48, 96, "mdd: LayeredMdd", size=12, anchor="start", weight="bold", mono=True)
     rows = [
         ("problem", "Arc<Problem>"),
         ("nodes", "Vec<Vec<Node>>"),
@@ -204,10 +204,10 @@ def figure_ownership():
            fill="muted")
     # into_mdd
     s.rect(620, 330, 220, 120, fill="cell", stroke="focus")
-    s.text(632, 346, "Mdd, after into_mdd()", size=12, anchor="start", weight="bold",
+    s.text(632, 346, "Mdd, from into_mdd()", size=12, anchor="start", weight="bold",
            fill="focus")
-    for i, line in enumerate(["moves out of the compiler; the", "groups and tables are dropped.",
-                              "Read by count_solutions, exact_path,", "accepts, sampling, wmc;",
+    for i, line in enumerate(["laid out from the LayeredMdd in", "compressed sparse rows; the rest",
+                              "is dropped. Read by counting,", "sampling, wmc, bp and the loss;",
                               "MddArena keeps one per shape."]):
         s.text(632, 368 + i * 16, line, size=10.5, anchor="start")
     s.line(580, 390, 618, 390, stroke="focus", width=1.6, arrow=True)
@@ -331,7 +331,7 @@ def figure_deactivation():
         s.curve(lefts[i] + 20, 124, x + 32, 205, bend=0, stroke="dead" if dead else "line",
                 dash=dead, vertical=True, width=1.0)
     notes = ["The edge is flagged; its", "entries stay in both lists.",
-             "The endpoints' active counts", "drop by one, and the Mdd",
+             "The endpoints' active counts", "drop by one, and the diagram",
              "moves one edge from", "active_edges to stale_edges.", "",
              "O(1), and no EdgeIndex", "held elsewhere changes.",
              "Walks skip the stale entries."]

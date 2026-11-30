@@ -26,7 +26,7 @@ use crate::modelling::*;
 
 /// An edge of the MDD, labelled by the value it assigns to the variable of its layer.
 #[derive(Clone)]
-pub struct Edge {
+pub(crate) struct Edge {
     /// Node of layer `l` the edge leaves.
     from: NodeIndex,
     /// Node of layer `l + 1` the edge enters.
@@ -39,7 +39,7 @@ pub struct Edge {
 
 impl Edge {
     /// Creates an active edge from `from` to `to` that assigns `assignment`.
-    pub fn new(from: NodeIndex, to: NodeIndex, assignment: ValueIndex) -> Self {
+    pub(crate) fn new(from: NodeIndex, to: NodeIndex, assignment: ValueIndex) -> Self {
         Self {
             from,
             to,
@@ -49,7 +49,7 @@ impl Edge {
     }
 
     /// The node the edge leaves.
-    pub fn from(&self) -> NodeIndex {
+    pub(crate) fn from(&self) -> NodeIndex {
         self.from
     }
 
@@ -59,7 +59,7 @@ impl Edge {
     }
 
     /// The node the edge enters.
-    pub fn to(&self) -> NodeIndex {
+    pub(crate) fn to(&self) -> NodeIndex {
         self.to
     }
 
@@ -69,7 +69,7 @@ impl Edge {
     }
 
     /// The value assigned to the variable of the edge's layer.
-    pub fn assignment(&self) -> ValueIndex {
+    pub(crate) fn assignment(&self) -> ValueIndex {
         self.assignment
     }
 

@@ -27,7 +27,7 @@ use super::*;
 
 /// A decision node of the MDD.
 #[derive(Clone)]
-pub struct Node {
+pub(crate) struct Node {
     /// Layer containing the node. Its position in the layer is not stored: compactions move
     /// nodes, and the `NodeIndex` that names a node is the only record of where it is.
     layer: usize,
@@ -88,7 +88,8 @@ impl Node {
     }
 
     /// All listed child edges, deactivated ones included.
-    pub fn child_edges(&self) -> &[EdgeIndex] {
+    #[cfg(test)]
+    pub(crate) fn child_edges(&self) -> &[EdgeIndex] {
         &self.children_edges
     }
 

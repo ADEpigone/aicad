@@ -121,13 +121,13 @@
 //! - **Shape only.** Every function takes an [`Mdd`] and reads its layers, nodes and edges, so it
 //!   runs on a freshly compiled diagram as well as on one shared through the arena, whose
 //!   variables are not those of the constraint using it.
-//! - **The passes walk the flat layout.** They read [`Mdd::flat`], a compressed sparse row copy
-//!   of the diagram built once and kept with it (see [`FlatMdd`]), in the same order of nodes
-//!   and edges as the diagram, so the sums are the same. Their buffers (`Passes`) belong to the
-//!   thread and are reused from one call to the next: a call allocates only what it returns.
+//! - **The passes walk the arrays of the diagram.** An [`Mdd`] stores its edges in compressed
+//!   sparse row layout, and the passes read it front to back, layer after layer. Their buffers
+//!   (`Passes`) belong to the thread and are reused from one call to the next: a call allocates
+//!   only what it returns.
 //! - **The diagram must be well formed.** The passes assume what `Compiler::new`, `Compiler::refine` and the
 //!   diagrams made from them guarantee: a single root and a single sink, which are node `0` of
-//!   their layer, and only active edges, each going from a layer to the next. Debug builds check
+//!   their layer, and each edge going from a layer to the next. Debug builds check
 //!   it on every call.
 //! - **Weights are plain numbers.** They need not be normalised or even positive.
 //!
@@ -175,10 +175,10 @@
 
 use std::cell::RefCell;
 
-use super::{FlatMdd, Mdd, NodeIndex};
+use super::{Mdd, NodeIndex};
 
 /// The buffers of the passes: the rescaled `alpha` and `beta` of the module documentation, and
-/// the constants that rescaled them. They are indexed by the nodes of a [`FlatMdd`], and reused
+/// the constants that rescaled them. They are indexed by the node ids of an [`Mdd`], and reused
 /// from one diagram to the next, so that a pass allocates nothing once they have grown.
 #[derive(Default)]
 pub(crate) struct Passes {
@@ -192,12 +192,12 @@ pub(crate) struct Passes {
 }
 
 impl Passes {
-    /// Runs both passes over `flat`, a satisfiable diagram, where `weight(layer)` is the row of
+    /// Runs both passes over `mdd`, a satisfiable diagram, where `weight(layer)` is the row of
     /// weights of a layer, indexed by value. Panics if a row is shorter than the largest value of
     /// its layer.
-    pub(crate) fn run<'w>(&mut self, flat: &FlatMdd, weight: impl Fn(usize) -> &'w [f64]) {
-        let last_layer = flat.number_layers() - 1;
-        let nodes = flat.number_nodes();
+    pub(crate) fn run<'w>(&mut self, mdd: &Mdd, weight: impl Fn(usize) -> &'w [f64]) {
+        let last_layer = mdd.number_layers() - 1;
+        let nodes = mdd.number_nodes();
         self.alpha.clear();
         self.alpha.resize(nodes, 0.0);
         self.beta.clear();
@@ -209,21 +209,21 @@ impl Passes {
         self.alpha[0] = 1.0;
         for layer in 0..last_layer {
             let weights = weight(layer);
-            let next = flat.nodes(layer + 1);
+            let next = mdd.node_range(layer + 1);
             let (here, below) = self.alpha.split_at_mut(next.start);
             let next_alpha = &mut below[..next.len()];
-            for node in flat.nodes(layer) {
+            for node in mdd.node_range(layer) {
                 let mass = here[node];
                 // No mass can go through this node.
                 if mass == 0.0 {
                     continue;
                 }
-                for edge in flat.children(node) {
+                for edge in mdd.edge_range(node) {
                     // A zero weight adds zero: skipping it changes no sum, and the layers of
                     // decided variables in belief propagation are zero but for one value.
-                    let weight = weights[flat.value(edge)];
+                    let weight = weights[mdd.value(edge)];
                     if weight != 0.0 {
-                        next_alpha[flat.to(edge)] += mass * weight;
+                        next_alpha[mdd.target(edge)] += mass * weight;
                     }
                 }
             }
@@ -242,21 +242,21 @@ impl Passes {
         }
 
         // Backward, with the constants of the forward pass.
-        let sink = flat.nodes(last_layer).start;
+        let sink = mdd.node_range(last_layer).start;
         self.beta[sink] = 1.0;
         for layer in (0..last_layer).rev() {
             let scale = self.scale[layer + 1];
             if scale > 0.0 {
                 let weights = weight(layer);
-                let next = flat.nodes(layer + 1);
+                let next = mdd.node_range(layer + 1);
                 let (here, below) = self.beta.split_at_mut(next.start);
                 let next_beta = &below[..next.len()];
-                for node in flat.nodes(layer) {
+                for node in mdd.node_range(layer) {
                     let mut mass = 0.0;
-                    for edge in flat.children(node) {
-                        let weight = weights[flat.value(edge)];
+                    for edge in mdd.edge_range(node) {
+                        let weight = weights[mdd.value(edge)];
                         if weight != 0.0 {
-                            mass += weight * next_beta[flat.to(edge)];
+                            mass += weight * next_beta[mdd.target(edge)];
                         }
                     }
                     here[node] = mass / scale;
@@ -291,27 +291,27 @@ impl Passes {
     /// skipped.
     pub(crate) fn gradient(
         &self,
-        flat: &FlatMdd,
+        mdd: &Mdd,
         wanted: impl Fn(usize) -> bool,
         mut add: impl FnMut(usize, usize, f64),
     ) {
-        let last_layer = flat.number_layers() - 1;
+        let last_layer = mdd.number_layers() - 1;
         for layer in 0..last_layer {
             if !wanted(layer) {
                 continue;
             }
             let factor = 1.0 / self.scale[layer + 1];
-            let next = flat.nodes(layer + 1).start;
-            for node in flat.nodes(layer) {
+            let next = mdd.node_range(layer + 1).start;
+            for node in mdd.node_range(layer) {
                 let alpha = self.alpha[node];
                 if alpha == 0.0 {
                     continue;
                 }
-                for edge in flat.children(node) {
+                for edge in mdd.edge_range(node) {
                     add(
                         layer,
-                        flat.value(edge),
-                        factor * alpha * self.beta[next + flat.to(edge)],
+                        mdd.value(edge),
+                        factor * alpha * self.beta[next + mdd.target(edge)],
                     );
                 }
             }
@@ -356,27 +356,11 @@ fn assert_well_formed(mdd: &Mdd) {
         NodeIndex(last_layer, 0),
         "the sink must be node 0 of the last layer"
     );
-    for layer in 0..last_layer {
-        for node in mdd.nodes_in_layer(layer) {
-            for edge in mdd[node].iter_children() {
-                assert!(
-                    mdd[edge].is_active(),
-                    "node {node:?} lists the deactivated edge {edge:?}: the diagram was not cleaned"
-                );
-                assert_eq!(
-                    mdd[edge].to().layer(),
-                    layer + 1,
-                    "edge {edge:?} leaves layer {layer} but does not enter layer {}",
-                    layer + 1
-                );
-            }
-        }
-    }
 }
 
 /// Checks the diagram (in debug builds) and the number of rows of `weights`, then runs both passes
 /// in this thread's buffers and hands them to `read`.
-fn with_passes<T>(mdd: &Mdd, weights: &[Vec<f64>], read: impl FnOnce(&Passes, &FlatMdd) -> T) -> T {
+fn with_passes<T>(mdd: &Mdd, weights: &[Vec<f64>], read: impl FnOnce(&Passes) -> T) -> T {
     if cfg!(debug_assertions) {
         assert_well_formed(mdd);
     }
@@ -388,10 +372,9 @@ fn with_passes<T>(mdd: &Mdd, weights: &[Vec<f64>], read: impl FnOnce(&Passes, &F
             weights.len()
         );
     }
-    let flat = mdd.flat();
     PASSES.with_borrow_mut(|passes| {
-        passes.run(flat, |layer| &weights[layer]);
-        read(passes, flat)
+        passes.run(mdd, |layer| &weights[layer]);
+        read(passes)
     })
 }
 
@@ -412,7 +395,7 @@ pub fn log_wmc(mdd: &Mdd, weights: &[Vec<f64>]) -> f64 {
     if mdd.is_unsat() {
         return f64::NEG_INFINITY;
     }
-    with_passes(mdd, weights, |passes, _| passes.log_wmc())
+    with_passes(mdd, weights, |passes| passes.log_wmc())
 }
 
 /// The weighted model count of `mdd`, see [`log_wmc`]. It underflows to zero when the count is
@@ -441,11 +424,11 @@ pub fn log_wmc_and_gradient(mdd: &Mdd, weights: &[Vec<f64>]) -> (f64, Vec<Vec<f6
     if mdd.is_unsat() {
         return (f64::NEG_INFINITY, gradient);
     }
-    let log_count = with_passes(mdd, weights, |passes, flat| {
+    let log_count = with_passes(mdd, weights, |passes| {
         let log_count = passes.log_wmc();
         if log_count != f64::NEG_INFINITY {
             passes.gradient(
-                flat,
+                mdd,
                 |_| true,
                 |layer, value, share| gradient[layer][value] += share,
             );
@@ -463,7 +446,7 @@ mod tests {
     use crate::mdd::heuristics::{
         CompilationHeuristic, MergeHeuristic, OrderingHeuristic, SelectHeuristic,
     };
-    use crate::mdd::{Compiler, Mdd};
+    use crate::mdd::{Compiler, LayeredMdd, Mdd};
     use crate::mdd::{Edge, EdgeIndex, Node};
     use crate::modelling::{ConstraintIndex, Problem, ValueIndex};
     use std::sync::Arc;
@@ -552,11 +535,11 @@ mod tests {
     /// `layers` layers of one node each, plus the sink's, with an edge for every value of
     /// `0..values` between two consecutive nodes: a diagram built by hand, to feed the passes
     /// diagrams that the compiler never produces.
-    fn chain(layers: usize, values: usize) -> Mdd {
+    fn chain(layers: usize, values: usize) -> LayeredMdd {
         let nodes = (0..=layers)
             .map(|layer| vec![Node::new(layer, false)])
             .collect();
-        let mut diagram = Mdd::from_parts(nodes, vec![Vec::new(); layers]);
+        let mut diagram = LayeredMdd::from_parts(nodes, vec![Vec::new(); layers]);
         for layer in 0..layers {
             for value in 0..values {
                 add_edge(
@@ -572,14 +555,20 @@ mod tests {
     }
 
     /// Adds an edge leaving `layer` and lists it among the children of `from`.
-    fn add_edge(diagram: &mut Mdd, layer: usize, from: NodeIndex, to: NodeIndex, value: usize) {
+    fn add_edge(
+        diagram: &mut LayeredMdd,
+        layer: usize,
+        from: NodeIndex,
+        to: NodeIndex,
+        value: usize,
+    ) {
         let index = EdgeIndex(layer, diagram.edges[layer].len());
         diagram.edges[layer].push(Edge::new(from, to, ValueIndex(value)));
         diagram.nodes[from.layer()][from.position()].add_child_edge(index);
     }
 
     /// A second node in `layer`.
-    fn add_node(diagram: &mut Mdd, layer: usize) {
+    fn add_node(diagram: &mut LayeredMdd, layer: usize) {
         diagram.nodes[layer].push(Node::new(layer, false));
     }
 
@@ -692,14 +681,13 @@ mod tests {
         let mdd = build_mdd(problem, &constraints);
 
         let weights = by_layer(&mdd, &some_weights(4, 3));
-        let flat = mdd.flat();
         let mut passes = Passes::default();
-        passes.run(flat, |layer| &weights[layer]);
+        passes.run(&mdd, |layer| &weights[layer]);
         assert!(passes.log_wmc() > f64::NEG_INFINITY);
         // Every path crosses each layer exactly once: the paths through the nodes of a layer add
         // up to the whole count, which is 1 once both passes are scaled.
         for layer in 0..mdd.number_layers() {
-            let nodes = flat.nodes(layer);
+            let nodes = mdd.node_range(layer);
             let through: f64 = passes.alpha[nodes.clone()]
                 .iter()
                 .zip(&passes.beta[nodes.clone()])
@@ -718,7 +706,7 @@ mod tests {
         let problem = Arc::new(problem);
         let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
         let mdd = build_mdd(problem, &constraints);
-        let flat = mdd.flat();
+
         let rows = [
             vec![0.2, 0.5, 0.3],
             vec![0.0, 0.0, 0.0],
@@ -733,7 +721,7 @@ mod tests {
             for b in &rows {
                 for c in &rows {
                     let weights = [a, b, c];
-                    passes.run(flat, |layer| weights[layer]);
+                    passes.run(&mdd, |layer| weights[layer]);
                     assert_eq!(
                         passes.has_no_weighted_path(),
                         passes.log_wmc() == f64::NEG_INFINITY,
@@ -837,7 +825,7 @@ mod tests {
     #[test]
     fn a_count_below_the_smallest_float_is_still_known_through_its_logarithm() {
         // 400 layers whose two values weigh 0.001 each: WMC = 0.002^400 = 10^-1079.
-        let diagram = chain(400, 2);
+        let diagram = Mdd::from_layered(&chain(400, 2));
         let weights = vec![vec![1e-3, 1e-3]; 400];
 
         let (log_count, gradient) = log_wmc_and_gradient(&diagram, &weights);
@@ -865,7 +853,7 @@ mod tests {
 
     #[test]
     fn a_hand_built_chain_is_well_formed() {
-        let diagram = chain(3, 2);
+        let diagram = Mdd::from_layered(&chain(3, 2));
         assert_well_formed(&diagram);
         assert!((wmc(&diagram, &vec![vec![1.0, 1.0]; 3]) - 8.0).abs() < 1e-9);
     }
@@ -876,7 +864,7 @@ mod tests {
     fn a_second_root_is_reported() {
         let mut diagram = chain(2, 2);
         add_node(&mut diagram, 0);
-        assert_well_formed(&diagram);
+        assert_well_formed(&Mdd::from_layered(&diagram));
     }
 
     #[test]
@@ -885,16 +873,16 @@ mod tests {
     fn a_second_sink_is_reported() {
         let mut diagram = chain(2, 2);
         add_node(&mut diagram, 2);
-        assert_well_formed(&diagram);
+        assert_well_formed(&Mdd::from_layered(&diagram));
     }
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "deactivated edge")]
+    #[should_panic(expected = "is listed but inactive")]
     fn a_listed_deactivated_edge_is_reported() {
         let mut diagram = chain(2, 2);
         diagram.edges[0][1].deactivate();
-        assert_well_formed(&diagram);
+        Mdd::from_layered(&diagram);
     }
 
     #[test]
@@ -903,7 +891,7 @@ mod tests {
     fn an_edge_that_skips_a_layer_is_reported() {
         let mut diagram = chain(3, 1);
         add_edge(&mut diagram, 0, NodeIndex(0, 0), NodeIndex(2, 0), 1);
-        assert_well_formed(&diagram);
+        Mdd::from_layered(&diagram);
     }
 
     #[test]
@@ -912,6 +900,6 @@ mod tests {
     fn the_passes_check_the_diagram_in_debug_builds() {
         let mut diagram = chain(2, 2);
         add_node(&mut diagram, 0);
-        wmc(&diagram, &vec![vec![1.0, 1.0]; 2]);
+        wmc(&Mdd::from_layered(&diagram), &vec![vec![1.0, 1.0]; 2]);
     }
 }

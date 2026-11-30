@@ -1,20 +1,24 @@
-//! Structure representing a decision diagram itself, as compiled by the
-//! [`Compiler`]
+//! [`Mdd`]: a compiled decision diagram, laid out for the code that reads it.
 //!
 //! # Meaning
 //!
-//! An [`Mdd`] is what a [`Compiler`] produces: the nodes and edges of the
-//! diagram, the variable branched on at each layer and the problem that gives the variables and
-//! their values a meaning. It carries nothing that only the compilation needs (the constraints,
-//! their properties, the heuristics), so a finished diagram is small, and the counting, sampling and weighted-counting code
-//! reads it directly.
+//! An [`Mdd`] is what a [`Compiler`] hands out: the nodes and edges of the diagram, the variable
+//! branched on at each layer, and the problem that gives the variables and their values a meaning.
+//! It carries nothing that only the compilation needs (the constraints, their properties, the
+//! heuristics, the lists of parents), and it does not change. Counting, sampling, weighted
+//! counting, belief propagation and the loss of the network read it, most of them thousands of
+//! times; the compiler works on its own structure, a [`LayeredMdd`], and makes an [`Mdd`] of it
+//! when asked for one.
 //!
 //! # How it works
 //!
-//! `nodes[l]` holds the nodes of layer `l` and `edges[l]` the edges from layer `l` to layer
-//! `l + 1`, each labelled with a value of the variable `order[l]`. The last layer holds the sink.
-//! The fields are visible to the rest of the `mdd` module, which builds and reads them; outside
-//! of it a diagram is read through the methods below.
+//! The edges are stored in compressed sparse row layout (Saad, *Iterative Methods for Sparse
+//! Linear Systems*, 2003, §3.4). The nodes are numbered from 0, layer after layer, each layer in
+//! the order of its positions, so that layer `l` holds the node ids `layer_start[l] ..
+//! layer_start[l + 1]`. The child edges are numbered the same way, node after node, so that the
+//! children of node id `u` are the edges `child_start[u] .. child_start[u + 1]`, and edge `e` goes
+//! to position `to[e]` of the next layer with the value `value[e]`. A pass over a layer reads
+//! these arrays front to back; an edge takes 8 bytes.
 //!
 //! A diagram has these properties, which the code that reads it relies on:
 //!
@@ -23,125 +27,113 @@
 //! - the root is the only node of layer 0 and the sink the only node of the last layer, so they
 //!   are always `NodeIndex(0, 0)` and `NodeIndex(last_layer, 0)`;
 //! - an unsatisfiable diagram holds nothing: it has no layer at all, and has neither root nor sink;
-//! - every node and edge present is active (the diagram has been cleaned), and an edge goes from
-//!   a layer to the next one. While the compiler works, deactivated ones may wait for `clean`
-//!   (see `Compiler::clean`), but the compiler *must* clean before the diagram is read outside
-//!   of it.
+//! - an edge goes from a layer to the next one.
+//!
+//! # Design notes
+//!
+//! - **Same order as the compiler's diagram.** The nodes keep their positions and each node the
+//!   order of its children, so a [`NodeIndex`] names the same node in both structures, and a pass
+//!   adds the same numbers in the same order as it would over the [`LayeredMdd`].
+//! - **Children only.** Every reader walks from a node to its children: the forward pass pushes
+//!   along them and the backward pass pulls along them. The lists of parents, which the compiler
+//!   needs to split and merge, are not kept.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use num_bigint::BigUint;
 
 use super::*;
 use crate::modelling::*;
 
-use num_bigint::BigUint;
-use std::sync::{Arc, OnceLock};
-
-/// A decision diagram of the solutions of some constraints of a problem. A [`Compiler`]
-/// builds and refines it; see [`mdd`](crate::mdd) for how.
+/// A compiled decision diagram of the solutions of some constraints of a problem. See the
+/// [module documentation](crate::mdd) for how to build one, and [`Compiler::into_mdd`].
 pub struct Mdd {
     /// The problem whose variables and values the diagram speaks about.
     pub(super) problem: Arc<Problem>,
-    /// Nodes of the diagram.
-    pub(super) nodes: Vec<Vec<Node>>,
-    /// Edges of the diagram.
-    pub(super) edges: Vec<Vec<Edge>>,
     /// Variable branched on at each layer.
     pub(super) order: Vec<VariableIndex>,
-    /// Active and stale (deactivated, waiting for `clean`) nodes. The compiler compacts only
-    /// when the stale ones pay for it; see `Compiler::clean`.
-    pub(super) active_nodes: usize,
-    /// Deactivated nodes not yet dropped by a clean.
-    pub(super) stale_nodes: usize,
-    /// Active edges; same purpose as the node counters.
-    pub(super) active_edges: usize,
-    /// Deactivated edges not yet dropped by a clean; the walks of the folds pay for these.
-    pub(super) stale_edges: usize,
-    /// The read-only layout of the diagram for the passes that walk it, built on the first call
-    /// to [`Mdd::flat`] and dropped by [`Mdd::forget_flat`] when the compiler changes the diagram.
-    pub(super) flat: OnceLock<FlatMdd>,
+    /// The first node id of each layer, and the number of nodes at the end: layer `l` holds the
+    /// node ids `layer_start[l] .. layer_start[l + 1]`. Only the final 0 if the diagram is
+    /// unsatisfiable.
+    layer_start: Vec<u32>,
+    /// The first child edge of each node id, and the number of edges at the end: the children of
+    /// node id `u` are the edges `child_start[u] .. child_start[u + 1]`.
+    child_start: Vec<u32>,
+    /// For each edge, the position of its target in the next layer.
+    to: Vec<u32>,
+    /// For each edge, its value (the index of the value in the domain of the layer's variable).
+    value: Vec<u32>,
+    /// For each node id, whether the node is relaxed: the paths that reach it lead to different
+    /// states of the constraints, or one of its parents is relaxed.
+    relaxed: Vec<bool>,
 }
 
 impl Mdd {
-    /// A diagram of `number_layers` variables with every layer empty, and one more (the sink's).
-    /// The order is empty: the builder sets it before it adds any edge.
-    pub(super) fn with_layers(problem: Arc<Problem>, number_layers: usize) -> Self {
-        Self {
-            problem,
-            nodes: vec![vec![]; number_layers + 1],
-            edges: vec![vec![]; number_layers],
-            order: vec![],
-            active_nodes: 0,
-            stale_nodes: 0,
-            active_edges: 0,
-            stale_edges: 0,
-            flat: OnceLock::new(),
+    /// The diagram that `layered` holds, which must be clean: every node and edge it lists is
+    /// active (see `Compiler::clean`).
+    ///
+    /// # Panics
+    ///
+    /// If the diagram has `u32::MAX` nodes or edges or more.
+    pub(crate) fn from_layered(layered: &LayeredMdd) -> Self {
+        let number = |count: usize| u32::try_from(count).expect("diagram too large to lay out");
+        let mut mdd = Self {
+            problem: Arc::clone(&layered.problem),
+            order: layered.order.clone(),
+            layer_start: Vec::with_capacity(layered.number_layers() + 1),
+            child_start: Vec::with_capacity(layered.active_nodes + 1),
+            to: Vec::with_capacity(layered.active_edges),
+            value: Vec::with_capacity(layered.active_edges),
+            relaxed: Vec::with_capacity(layered.active_nodes),
+        };
+        for layer in 0..layered.number_layers() {
+            mdd.layer_start.push(number(mdd.child_start.len()));
+            for node in layered.nodes_in_layer(layer) {
+                debug_assert!(layered[node].is_active(), "{node:?} is listed but inactive");
+                mdd.child_start.push(number(mdd.to.len()));
+                mdd.relaxed.push(layered[node].is_relaxed());
+                for edge in layered[node].iter_children() {
+                    debug_assert!(layered[edge].is_active(), "{edge:?} is listed but inactive");
+                    let NodeIndex(to_layer, to) = layered[edge].to();
+                    debug_assert_eq!(
+                        to_layer,
+                        layer + 1,
+                        "edge {edge:?} leaves layer {layer} but does not enter layer {}",
+                        layer + 1
+                    );
+                    mdd.to.push(number(to));
+                    mdd.value.push(number(layered[edge].assignment().0));
+                }
+            }
         }
-    }
-
-    /// A diagram made of the given nodes and edges, with no order and an empty problem, to test
-    /// the code that reads diagrams on shapes that the compiler never produces.
-    #[cfg(test)]
-    pub(crate) fn from_parts(nodes: Vec<Vec<Node>>, edges: Vec<Vec<Edge>>) -> Self {
-        let active_nodes = nodes.iter().map(|layer| layer.len()).sum();
-        let active_edges = edges.iter().map(|layer| layer.len()).sum();
-        Self {
-            problem: Arc::new(Problem::default()),
-            nodes,
-            edges,
-            order: vec![],
-            active_nodes,
-            stale_nodes: 0,
-            active_edges,
-            stale_edges: 0,
-            flat: OnceLock::new(),
-        }
-    }
-
-    /// Total number of nodes, in every layer.
-    #[cfg(all(test, feature = "learning"))]
-    pub(crate) fn number_nodes(&self) -> usize {
-        self.nodes.iter().map(|layer| layer.len()).sum()
-    }
-
-    /// Total number of edges, in every layer.
-    #[cfg(all(test, feature = "learning"))]
-    pub(crate) fn number_edges(&self) -> usize {
-        self.edges.iter().map(|layer| layer.len()).sum()
-    }
-
-    /// Turns the diagram into the unsatisfiable one: no layer, no node, no edge and no order.
-    pub(super) fn clear(&mut self) {
-        self.nodes.clear();
-        self.edges.clear();
-        self.order.clear();
-        self.active_nodes = 0;
-        self.stale_nodes = 0;
-        self.active_edges = 0;
-        self.stale_edges = 0;
-        self.forget_flat();
-    }
-
-    /// The read-only layout of the diagram that the passes of [`super::wmc`] and
-    /// [`crate::bp`] walk, built the first time it is asked for and kept until the diagram
-    /// changes. See [`FlatMdd`].
-    pub fn flat(&self) -> &FlatMdd {
-        self.flat.get_or_init(|| FlatMdd::new(self))
-    }
-
-    /// Drops the layout of [`Mdd::flat`], which no longer describes the diagram once it changes.
-    pub(super) fn forget_flat(&mut self) {
-        self.flat.take();
+        mdd.layer_start.push(number(mdd.child_start.len()));
+        mdd.child_start.push(number(mdd.to.len()));
+        mdd
     }
 
     /// Number of layers, the sink's included; 0 for an unsatisfiable diagram.
+    #[inline]
     pub fn number_layers(&self) -> usize {
-        self.nodes.len()
+        self.layer_start.len() - 1
     }
 
     /// Number of nodes in `layer`.
     pub fn number_nodes_in_layer(&self, layer: usize) -> usize {
-        self.nodes[layer].len()
+        self.node_range(layer).len()
     }
 
-    /// `true` if the MDD is unsat. An unsat MDD has been cleared, so it has no nodes.
+    /// Number of nodes, in every layer.
+    pub fn number_nodes(&self) -> usize {
+        self.child_start.len() - 1
+    }
+
+    /// Number of edges, in every layer.
+    pub fn number_edges(&self) -> usize {
+        self.to.len()
+    }
+
+    /// `true` if the MDD is unsat. An unsat MDD has no layer, no node and no edge.
     pub fn is_unsat(&self) -> bool {
         self.number_layers() == 0
     }
@@ -183,6 +175,40 @@ impl Mdd {
         );
     }
 
+    /// The edges leaving `node`, as the value of each and the node it goes to, in the order of the
+    /// diagram.
+    pub fn children(&self, node: NodeIndex) -> impl Iterator<Item = (ValueIndex, NodeIndex)> + '_ {
+        let next = node.layer() + 1;
+        self.edge_range(self.node_id(node)).map(move |edge| {
+            (
+                ValueIndex(self.value(edge)),
+                NodeIndex(next, self.target(edge)),
+            )
+        })
+    }
+
+    /// `true` if `node` is relaxed: the paths that reach it lead to different states of the
+    /// constraints, or one of its parents is relaxed. A node that is not relaxed is exact.
+    pub fn is_relaxed(&self, node: NodeIndex) -> bool {
+        self.relaxed[self.node_id(node)]
+    }
+
+    /// Number of variables branched on, which is the number of layers but the sink's.
+    pub fn number_decisions(&self) -> usize {
+        self.order.len()
+    }
+
+    /// The variable branched on at `layer`. Panics if `layer` is the sink's layer or beyond, or if
+    /// the diagram is unsatisfiable (it then has no layers).
+    pub fn decision_at_layer(&self, layer: usize) -> VariableIndex {
+        self.order[layer]
+    }
+
+    /// The problem this diagram was compiled from.
+    pub fn problem(&self) -> &Problem {
+        &self.problem
+    }
+
     /// Counts the number of root-to-sink paths (i.e. encoded assignments) of the diagram, which is
     /// the number of solutions if the diagram is exact and an upper bound if it is relaxed.
     ///
@@ -194,23 +220,20 @@ impl Mdd {
             return BigUint::from(0u32);
         }
         let last_layer = self.number_layers() - 1;
-        let mut counts: Vec<Vec<BigUint>> = (0..=last_layer)
-            .map(|layer| {
-                let value = BigUint::from(u32::from(layer == last_layer));
-                vec![value; self.number_nodes_in_layer(layer)]
-            })
-            .collect();
+        // `counts[id]` for the node ids of the layers below the one being counted.
+        let mut counts = vec![BigUint::from(0u32); self.number_nodes()];
+        counts[self.node_range(last_layer).start] = BigUint::from(1u32);
         for layer in (0..last_layer).rev() {
-            for node in self.nodes_in_layer(layer) {
+            let next = self.node_range(layer + 1).start;
+            for id in self.node_range(layer) {
                 let mut total = BigUint::from(0u32);
-                for edge in self[node].iter_children() {
-                    let NodeIndex(to_layer, to_index) = self[edge].to();
-                    total += &counts[to_layer][to_index];
+                for edge in self.edge_range(id) {
+                    total += &counts[next + self.target(edge)];
                 }
-                counts[layer][node.position()] = total;
+                counts[id] = total;
             }
         }
-        counts[0][0].clone()
+        counts.swap_remove(0)
     }
 
     /// Reads one solution off the diagram: the value index chosen at each layer (but the sink's)
@@ -231,122 +254,57 @@ impl Mdd {
             return None;
         }
         let sink_layer = self.number_layers() - 1;
-        // `way_on[layer][position]` is the child edge that the node continues by, if it can.
-        let mut way_on: Vec<Vec<Option<EdgeIndex>>> = (0..sink_layer)
-            .map(|layer| vec![None; self.number_nodes_in_layer(layer)])
-            .collect();
+        // `way_on[id]` is the child edge that the node continues by, if it can.
+        let mut way_on: Vec<Option<usize>> = vec![None; self.number_nodes()];
         for layer in (0..sink_layer).rev() {
-            for node in self.nodes_in_layer(layer) {
-                if self[node].is_relaxed() {
+            let next = self.node_range(layer + 1).start;
+            for id in self.node_range(layer) {
+                if self.relaxed[id] {
                     continue;
                 }
-                way_on[layer][node.position()] = self[node].iter_children().find(|&edge| {
-                    let NodeIndex(child_layer, child_position) = self[edge].to();
-                    child_layer == sink_layer || way_on[child_layer][child_position].is_some()
+                way_on[id] = self.edge_range(id).find(|&edge| {
+                    layer + 1 == sink_layer || way_on[next + self.target(edge)].is_some()
                 });
             }
         }
         let mut path = Vec::with_capacity(sink_layer);
-        let mut node = self.root();
-        while node.layer() < sink_layer {
-            let edge = way_on[node.layer()][node.position()]?;
-            path.push(self[edge].assignment());
-            node = self[edge].to();
+        let mut id = 0;
+        for layer in 0..sink_layer {
+            let edge = way_on[id]?;
+            path.push(ValueIndex(self.value(edge)));
+            id = self.node_range(layer + 1).start + self.target(edge);
         }
         Some(path)
     }
 
-    /// Number of variables branched on, which is the number of layers but the sink's.
-    pub fn number_decisions(&self) -> usize {
-        self.order.len()
+    /// The node ids of `layer`.
+    #[inline]
+    pub(crate) fn node_range(&self, layer: usize) -> Range<usize> {
+        self.layer_start[layer] as usize..self.layer_start[layer + 1] as usize
     }
 
-    /// The variable branched on at `layer`. Panics if `layer` is the sink's layer or beyond, or if
-    /// the diagram is unsatisfiable (it then has no layers).
-    pub fn decision_at_layer(&self, layer: usize) -> VariableIndex {
-        self.order[layer]
+    /// The id of `node`.
+    #[inline]
+    pub(crate) fn node_id(&self, node: NodeIndex) -> usize {
+        self.layer_start[node.layer()] as usize + node.position()
     }
 
-    /// The problem this diagram was compiled from.
-    pub fn problem(&self) -> &Problem {
-        &self.problem
+    /// The child edges of the node of id `id`.
+    #[inline]
+    pub(crate) fn edge_range(&self, id: usize) -> Range<usize> {
+        self.child_start[id] as usize..self.child_start[id + 1] as usize
     }
 
-    /// The number of active nodes of `layer`: those it lists, but the ones removed since the last
-    /// compaction.
-    pub(crate) fn number_active_nodes_in_layer(&self, layer: usize) -> usize {
-        self.nodes[layer]
-            .iter()
-            .filter(|node| node.is_active())
-            .count()
+    /// The position, in the next layer, of the target of `edge`.
+    #[inline]
+    pub(crate) fn target(&self, edge: usize) -> usize {
+        self.to[edge] as usize
     }
 
-    /// The active edges entering `node`, in the order it lists them.
-    pub(crate) fn active_parents(&self, node: NodeIndex) -> impl Iterator<Item = EdgeIndex> + '_ {
-        self[node]
-            .iter_parents()
-            .filter(move |&edge| self[edge].is_active())
-    }
-
-    /// The active edges leaving `node`, in the order it lists them.
-    pub(crate) fn active_children(&self, node: NodeIndex) -> impl Iterator<Item = EdgeIndex> + '_ {
-        self[node]
-            .iter_children()
-            .filter(move |&edge| self[edge].is_active())
-    }
-
-    /// Deactivates `edge`: updates the active-edge counts of both of its endpoints and moves one
-    /// edge from the active to the stale counter. The edge stays listed by its endpoints until the
-    /// next compaction drops it, so unlinking costs O(1); traversals that must see only live edges
-    /// filter on `is_active`. Does nothing if the edge is already deactivated.
-    pub(crate) fn deactivate_edge(&mut self, edge: EdgeIndex) {
-        if !self[edge].is_active() {
-            return;
-        }
-        let (from, to) = (self[edge].from(), self[edge].to());
-        self[edge].deactivate();
-        self[from].lose_child_edge();
-        self[to].lose_parent_edge();
-        self.active_edges -= 1;
-        self.stale_edges += 1;
-    }
-
-    /// Deactivates `node`, moving one node from the active to the stale counter.
-    pub(crate) fn deactivate_node(&mut self, node: NodeIndex) {
-        if !self[node].is_active() {
-            return;
-        }
-        self[node].deactivate();
-        self.active_nodes -= 1;
-        self.stale_nodes += 1;
-    }
-}
-
-impl std::ops::Index<EdgeIndex> for Mdd {
-    type Output = Edge;
-
-    fn index(&self, index: EdgeIndex) -> &Self::Output {
-        &self.edges[index.layer()][index.position()]
-    }
-}
-
-impl std::ops::IndexMut<EdgeIndex> for Mdd {
-    fn index_mut(&mut self, index: EdgeIndex) -> &mut Self::Output {
-        &mut self.edges[index.layer()][index.position()]
-    }
-}
-
-impl std::ops::Index<NodeIndex> for Mdd {
-    type Output = Node;
-
-    fn index(&self, index: NodeIndex) -> &Self::Output {
-        &self.nodes[index.layer()][index.position()]
-    }
-}
-
-impl std::ops::IndexMut<NodeIndex> for Mdd {
-    fn index_mut(&mut self, index: NodeIndex) -> &mut Self::Output {
-        &mut self.nodes[index.layer()][index.position()]
+    /// The value of `edge`.
+    #[inline]
+    pub(crate) fn value(&self, edge: usize) -> usize {
+        self.value[edge] as usize
     }
 }
 
@@ -354,47 +312,80 @@ impl std::ops::IndexMut<NodeIndex> for Mdd {
 mod tests {
     use super::*;
     use crate::constraints::all_different;
-    use crate::mdd::heuristics::*;
-    use crate::mdd::{Compiler, Mdd, Node};
+    use crate::mdd::Compiler;
+    use crate::mdd::heuristics::CompilationHeuristic;
+    use crate::mdd::layered::tests::{fork, structure_with_roots};
+    use crate::mdd::{LayeredMdd, Node};
     use crate::modelling::Problem;
     use std::sync::Arc;
 
-    #[test]
-    fn deactivating_an_edge_updates_the_counts_of_both_endpoints_and_is_idempotent() {
-        let mut mdd = compiled(false);
-        // The root of the all-different chain has one edge per value; take the first.
-        let root = mdd.root();
-        let edge = mdd[root].iter_children().next().unwrap();
-        let child = mdd[edge].to();
-        let (parents_before, children_before) =
-            (mdd[child].number_parents(), mdd[root].number_children());
-        mdd.deactivate_edge(edge);
-        assert_eq!(mdd[root].number_children(), children_before - 1);
-        assert_eq!(mdd[child].number_parents(), parents_before - 1);
-        // The edge is still listed, but no longer active or counted twice.
-        assert!(!mdd[edge].is_active());
-        assert_eq!(mdd[root].number_listed_children(), children_before);
-        mdd.deactivate_edge(edge);
-        assert_eq!(mdd[root].number_children(), children_before - 1);
-        assert_eq!(mdd[child].number_parents(), parents_before - 1);
-    }
-
+    /// A compiled all-different of three variables over `{0, 1, 2}`, or over `{0}` if `unsat`.
     fn compiled(unsat: bool) -> Mdd {
-        let mut problem = Problem::default();
         let domain = if unsat { vec![0] } else { vec![0, 1, 2] };
+        let mut problem = Problem::default();
         let vars = problem.add_variables(3, domain);
         let c = all_different(&mut problem, vars);
-        let mut compiler = Compiler::new(
-            Arc::new(problem),
-            CompilationHeuristic {
-                ordering: OrderingHeuristic::MinDomMaxLinked,
-                merge: MergeHeuristic::LessRelaxed,
-                selection: SelectHeuristic::Greedy,
-            },
-            &[c],
-        );
+        let mut compiler = Compiler::new(Arc::new(problem), CompilationHeuristic::default(), &[c]);
         compiler.refine(usize::MAX, usize::MAX);
         compiler.into_mdd()
+    }
+
+    /// The diagram of [`fork`]: see there.
+    fn read_fork(relaxed: [[bool; 2]; 2]) -> Mdd {
+        Mdd::from_layered(&fork(relaxed))
+    }
+
+    fn compiler(domain: Vec<isize>, width: usize) -> Compiler {
+        let mut problem = Problem::default();
+        let x = problem.add_variables(4, domain);
+        all_different(&mut problem, x);
+        let constraints: Vec<_> = problem.iter_constraints().collect();
+        let mut compiler = Compiler::new(
+            Arc::new(problem),
+            CompilationHeuristic::default(),
+            &constraints,
+        );
+        compiler.refine(width, usize::MAX);
+        compiler
+    }
+
+    #[test]
+    fn the_diagram_lists_every_node_and_edge_of_the_compiler_in_order() {
+        let compiler = compiler(vec![0, 1, 2, 3], 3);
+        let layered = compiler.layered();
+        let mdd = Mdd::from_layered(layered);
+
+        assert_eq!(mdd.number_layers(), layered.number_layers());
+        assert_eq!(mdd.number_decisions(), layered.number_decisions());
+        for layer in 0..layered.number_layers() {
+            assert_eq!(
+                mdd.number_nodes_in_layer(layer),
+                layered.number_nodes_in_layer(layer)
+            );
+            for node in layered.nodes_in_layer(layer) {
+                let listed: Vec<(ValueIndex, NodeIndex)> = layered[node]
+                    .iter_children()
+                    .map(|edge| (layered[edge].assignment(), layered[edge].to()))
+                    .collect();
+                assert_eq!(mdd.children(node).collect::<Vec<_>>(), listed, "{node:?}");
+                assert_eq!(mdd.is_relaxed(node), layered[node].is_relaxed());
+            }
+        }
+        let edges: usize = (0..layered.number_layers() - 1)
+            .map(|layer| layered.edges[layer].len())
+            .sum();
+        assert_eq!(mdd.number_edges(), edges);
+    }
+
+    #[test]
+    fn an_unsatisfiable_diagram_has_no_layer() {
+        let mdd = compiler(vec![0, 1], usize::MAX).into_mdd();
+        assert!(mdd.is_unsat());
+        assert_eq!(mdd.number_layers(), 0);
+        assert_eq!(mdd.number_nodes(), 0);
+        assert_eq!(mdd.number_edges(), 0);
+        assert_eq!(mdd.count_solutions().to_string(), "0");
+        assert_eq!(mdd.exact_path(), None);
     }
 
     #[test]
@@ -452,23 +443,16 @@ mod tests {
         assert_eq!(values, vec![0, 1, 2]);
     }
 
-    /// A diagram of one variable with two values, with `roots` nodes in the first layer.
-    fn structure_with_roots(roots: usize) -> Mdd {
-        let mut nodes: Vec<Vec<Node>> = vec![(0..roots).map(|_| Node::new(0, false)).collect()];
-        nodes.push(vec![Node::new(1, true)]);
-        Mdd::from_parts(nodes, vec![vec![]])
-    }
-
     #[test]
     fn a_single_root_and_sink_pass_the_check() {
-        structure_with_roots(1).debug_assert_root_and_sink();
+        Mdd::from_layered(&structure_with_roots(1)).debug_assert_root_and_sink();
     }
 
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "the root layer must have exactly one node")]
     fn two_roots_fail_the_check() {
-        structure_with_roots(2).debug_assert_root_and_sink();
+        Mdd::from_layered(&structure_with_roots(2)).debug_assert_root_and_sink();
     }
 
     #[test]
@@ -477,59 +461,14 @@ mod tests {
     fn two_sinks_fail_the_check() {
         let mut structure = structure_with_roots(1);
         structure.nodes[1].push(Node::new(1, true));
-        structure.debug_assert_root_and_sink();
-    }
-
-    /// A diagram of two variables whose nodes are given by `relaxed` (`[layer 1, layer 2]`, two
-    /// nodes in each) and whose edges are `R -> Z (0), R -> W (1)` in the first layer,
-    /// `Z -> C (0), W -> E (0)` in the second and `C -> sink (0), E -> sink (1)` in the third,
-    /// where `Z`, `W` are the nodes of layer 1 and `C`, `E` those of layer 2. The sink lists `C`
-    /// first.
-    fn fork(relaxed: [[bool; 2]; 2]) -> Mdd {
-        let node = |layer: usize, _index: usize, relaxed: bool| Node::new(layer, relaxed);
-        let mut nodes = vec![
-            vec![node(0, 0, false)],
-            vec![node(1, 0, relaxed[0][0]), node(1, 1, relaxed[0][1])],
-            vec![node(2, 0, relaxed[1][0]), node(2, 1, relaxed[1][1])],
-            vec![node(3, 0, true)],
-        ];
-        let links = [
-            (NodeIndex(0, 0), NodeIndex(1, 0), 0),
-            (NodeIndex(0, 0), NodeIndex(1, 1), 1),
-            (NodeIndex(1, 0), NodeIndex(2, 0), 0),
-            (NodeIndex(1, 1), NodeIndex(2, 1), 0),
-            (NodeIndex(2, 0), NodeIndex(3, 0), 0),
-            (NodeIndex(2, 1), NodeIndex(3, 0), 1),
-        ];
-        let mut edges: Vec<Vec<Edge>> = vec![vec![]; 3];
-        for (from, to, value) in links {
-            let edge_index = EdgeIndex(from.layer(), edges[from.layer()].len());
-            nodes[from.layer()][from.position()].add_child_edge(edge_index);
-            nodes[to.layer()][to.position()].add_parent_edge(edge_index);
-            edges[from.layer()].push(Edge::new(from, to, ValueIndex(value)));
-        }
-        Mdd::from_parts(nodes, edges)
-    }
-
-    #[test]
-    fn the_counters_follow_the_deactivations() {
-        let mut mdd = fork([[false; 2]; 2]);
-        assert_eq!((mdd.active_nodes, mdd.stale_nodes), (6, 0));
-        assert_eq!((mdd.active_edges, mdd.stale_edges), (6, 0));
-        mdd.deactivate_edge(EdgeIndex(0, 0));
-        mdd.deactivate_edge(EdgeIndex(0, 0)); // idempotent
-        assert_eq!((mdd.active_nodes, mdd.stale_nodes), (6, 0));
-        assert_eq!((mdd.active_edges, mdd.stale_edges), (5, 1));
-        mdd.deactivate_node(NodeIndex(1, 0));
-        assert_eq!((mdd.active_nodes, mdd.stale_nodes), (5, 1));
-        assert_eq!((mdd.active_edges, mdd.stale_edges), (5, 1));
+        Mdd::from_layered(&structure).debug_assert_root_and_sink();
     }
 
     #[test]
     fn an_exact_path_is_found_even_when_the_first_branch_is_a_dead_end() {
         // Z is relaxed, so the branch through C (the first parent of the sink) is a dead end; the
         // path through W and E is exact.
-        let structure = fork([[true, false], [false, false]]);
+        let structure = read_fork([[true, false], [false, false]]);
         assert_eq!(
             structure.exact_path(),
             Some(vec![ValueIndex(1), ValueIndex(0), ValueIndex(1)])
@@ -538,7 +477,7 @@ mod tests {
 
     #[test]
     fn the_first_exact_path_is_the_one_returned() {
-        let structure = fork([[false, false], [false, false]]);
+        let structure = read_fork([[false, false], [false, false]]);
         assert_eq!(
             structure.exact_path(),
             Some(vec![ValueIndex(0), ValueIndex(0), ValueIndex(0)])
@@ -547,14 +486,17 @@ mod tests {
 
     #[test]
     fn there_is_no_exact_path_when_every_branch_crosses_a_relaxed_node() {
-        assert_eq!(fork([[true, false], [false, true]]).exact_path(), None);
-        assert_eq!(fork([[true, true], [false, false]]).exact_path(), None);
-        assert_eq!(fork([[false, false], [true, true]]).exact_path(), None);
+        assert_eq!(read_fork([[true, false], [false, true]]).exact_path(), None);
+        assert_eq!(read_fork([[true, true], [false, false]]).exact_path(), None);
+        assert_eq!(read_fork([[false, false], [true, true]]).exact_path(), None);
     }
 
     #[test]
     fn a_diagram_without_variables_has_the_empty_path() {
-        let structure = Mdd::from_parts(vec![vec![Node::new(0, false)]], vec![]);
+        let structure = Mdd::from_layered(&LayeredMdd::from_parts(
+            vec![vec![Node::new(0, false)]],
+            vec![],
+        ));
         assert_eq!(structure.exact_path(), Some(vec![]));
     }
 }

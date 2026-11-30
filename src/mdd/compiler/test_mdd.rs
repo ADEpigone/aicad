@@ -27,13 +27,9 @@ fn _get_all_solutions(
         return;
     }
     let variable = mdd.decision_at_layer(layer);
-    for edge in mdd[node].iter_children() {
-        if mdd[edge].is_active() {
-            let child = mdd[edge].to();
-            let assignment = mdd.problem[variable].value(mdd[edge].assignment());
-            current_solution[*variable] = assignment;
-            _get_all_solutions(mdd, child, solutions, current_solution);
-        }
+    for (value, child) in mdd.children(node) {
+        current_solution[*variable] = mdd.problem()[variable].value(value);
+        _get_all_solutions(mdd, child, solutions, current_solution);
     }
 }
 
@@ -132,8 +128,8 @@ pub fn min_dom_max_linked_repairs_order_for_regular_constraints() {
         &constraints,
     );
 
-    let positions: Vec<usize> = (0..compiler.mdd().number_layers() - 1)
-        .map(|layer| (compiler.mdd().decision_at_layer(layer), layer))
+    let positions: Vec<usize> = (0..compiler.layered().number_layers() - 1)
+        .map(|layer| (compiler.layered().decision_at_layer(layer), layer))
         .filter(|(v, _)| vars.contains(v))
         .map(|(_, layer)| layer)
         .collect();
@@ -199,17 +195,17 @@ pub fn merge_nodes_merges_children_that_collide_on_the_same_label() {
 
     compiler.merge_nodes(from, into);
 
-    assert!(!compiler.mdd()[from].is_active());
-    assert!(compiler.mdd()[into].is_active());
-    assert!(compiler.mdd()[c1].is_active());
-    assert!(!compiler.mdd()[c2].is_active());
+    assert!(!compiler.layered()[from].is_active());
+    assert!(compiler.layered()[into].is_active());
+    assert!(compiler.layered()[c1].is_active());
+    assert!(!compiler.layered()[c2].is_active());
 
     let mut seen_assignments = std::collections::HashSet::new();
-    for edge in compiler.mdd()[into].iter_children() {
-        if !compiler.mdd()[edge].is_active() {
+    for edge in compiler.layered()[into].iter_children() {
+        if !compiler.layered()[edge].is_active() {
             continue;
         }
-        assert!(seen_assignments.insert(compiler.mdd()[edge].assignment()));
+        assert!(seen_assignments.insert(compiler.layered()[edge].assignment()));
     }
     assert_eq!(seen_assignments.len(), 2);
 }
@@ -384,12 +380,12 @@ pub fn state_similarity_merge_caps_width_and_stays_sound_for_gcc() {
         );
         compiler.refine(max_width, usize::MAX);
 
-        for layer in 1..compiler.mdd().number_layers() {
+        for layer in 1..compiler.layered().number_layers() {
             assert!(
-                compiler.mdd().number_nodes_in_layer(layer) <= max_width,
+                compiler.layered().number_nodes_in_layer(layer) <= max_width,
                 "layer {} has {} nodes, exceeding max_width={}",
                 layer,
-                compiler.mdd().number_nodes_in_layer(layer),
+                compiler.layered().number_nodes_in_layer(layer),
                 max_width
             );
         }
@@ -465,7 +461,7 @@ pub fn count_solutions_is_zero_when_unsat() {
         },
         &constraints,
     );
-    assert!(compiler.mdd().is_unsat());
+    assert!(compiler.layered().is_unsat());
     assert_eq!(compiler.mdd().count_solutions(), BigUint::from(0u32));
 }
 
@@ -643,7 +639,7 @@ fn refining_leaves_the_edge_counts_equal_to_the_listed_edges() {
     for (max_width, passes) in [(1, 1), (3, 1), (usize::MAX, 1), (4, 3)] {
         let mut compiler = all_different_compiler(6);
         compiler.refine(max_width, passes);
-        let mdd = compiler.mdd();
+        let mdd = compiler.layered();
         for layer in 0..mdd.number_layers() {
             for index in 0..mdd.number_nodes_in_layer(layer) {
                 let node = NodeIndex(layer, index);
@@ -689,7 +685,7 @@ fn unsatisfiable() -> Compiler {
 #[test]
 fn an_unsatisfiable_diagram_holds_nothing() {
     let compiler = unsatisfiable();
-    let mdd = compiler.mdd();
+    let mdd = compiler.layered();
     assert!(mdd.is_unsat());
     assert!(mdd.nodes.is_empty());
     assert!(mdd.edges.is_empty());
@@ -700,6 +696,7 @@ fn an_unsatisfiable_diagram_holds_nothing() {
         });
     }
     assert_eq!(mdd.number_layers(), 0);
+    let mdd = compiler.mdd();
     assert_eq!(mdd.get_solution(), None);
     assert_eq!(format!("{mdd:?}"), "UNSAT");
 }
@@ -709,8 +706,8 @@ fn refining_an_unsatisfiable_diagram_changes_nothing() {
     let mut compiler = unsatisfiable();
     compiler.refine(usize::MAX, usize::MAX);
     compiler.refine(2, usize::MAX);
-    assert!(compiler.mdd().is_unsat());
-    assert!(compiler.mdd().nodes.is_empty());
+    assert!(compiler.layered().is_unsat());
+    assert!(compiler.layered().nodes.is_empty());
 }
 
 #[test]
@@ -732,16 +729,20 @@ fn the_root_and_the_sink_stay_alone_in_their_layer_at_every_width() {
         );
         compiler.refine(width, usize::MAX);
         compiler.mdd().debug_assert_root_and_sink();
-        let last_layer = compiler.mdd().number_layers() - 1;
-        assert_eq!(compiler.mdd().root(), NodeIndex(0, 0), "width {width}");
+        let last_layer = compiler.layered().number_layers() - 1;
+        assert_eq!(compiler.layered().root(), NodeIndex(0, 0), "width {width}");
         assert_eq!(
-            compiler.mdd().sink(),
+            compiler.layered().sink(),
             NodeIndex(last_layer, 0),
             "width {width}"
         );
-        assert_eq!(compiler.mdd().number_nodes_in_layer(0), 1, "width {width}");
         assert_eq!(
-            compiler.mdd().number_nodes_in_layer(last_layer),
+            compiler.layered().number_nodes_in_layer(0),
+            1,
+            "width {width}"
+        );
+        assert_eq!(
+            compiler.layered().number_nodes_in_layer(last_layer),
             1,
             "width {width}"
         );
@@ -779,7 +780,7 @@ fn refining_with_growing_widths_keeps_every_solution_and_respects_the_width() {
 }
 
 /// Whether `assignment` (one value per variable) is a path of `mdd`.
-fn is_a_path(mdd: &Mdd, assignment: &[isize]) -> bool {
+fn is_a_path(mdd: &LayeredMdd, assignment: &[isize]) -> bool {
     let mut node = mdd.root();
     for layer in 0..mdd.number_layers() - 1 {
         let variable = mdd.decision_at_layer(layer);
@@ -876,7 +877,7 @@ fn assert_properties_cover_the_paths(compiler: &mut Compiler, same: bool, contex
 type PropertyTable<'a, C> = &'a [Vec<<C as Propagator>::Property>];
 
 fn check_tables<C: Propagator>(
-    mdd: &Mdd,
+    mdd: &LayeredMdd,
     (stored, fresh): (PropertyTable<'_, C>, PropertyTable<'_, C>),
     propagators: &[C],
     layers: std::ops::Range<usize>,
@@ -983,7 +984,7 @@ fn no_schedule_of_refinements_loses_a_solution() {
                 );
                 for &width in schedule.iter().chain(&[usize::MAX]) {
                     compiler.refine(width, usize::MAX);
-                    let mdd = compiler.mdd();
+                    let mdd = compiler.layered();
                     assert!(
                         solutions.iter().all(|solution| is_a_path(mdd, solution)),
                         "case {case}, {merge:?}, widths {schedule:?} then {width}: a solution was lost"
@@ -1038,7 +1039,7 @@ fn refining_in_several_calls_ends_as_exact_as_refining_once() {
         assert!(
             (0..mdd.number_layers())
                 .flat_map(|layer| mdd.nodes_in_layer(layer))
-                .all(|node| !mdd[node].is_relaxed()),
+                .all(|node| !mdd.is_relaxed(node)),
             "schedule {schedule:?}"
         );
         assert!(
@@ -1054,7 +1055,7 @@ fn refining_in_several_calls_ends_as_exact_as_refining_once() {
 fn the_diagram_can_be_read_between_refinements_and_taken_at_the_end() {
     let mut compiler = five_different_variables();
     compiler.refine(16, usize::MAX);
-    let coarse_layers = compiler.mdd().number_layers();
+    let coarse_layers = compiler.layered().number_layers();
     compiler.refine(usize::MAX, usize::MAX);
     let mdd = compiler.into_mdd();
     assert_eq!(mdd.number_layers(), coarse_layers);
@@ -1062,6 +1063,27 @@ fn the_diagram_can_be_read_between_refinements_and_taken_at_the_end() {
     let (mut solution, _) = mdd.get_solution().expect("the diagram is satisfiable");
     solution.sort();
     assert_eq!(solution, vec![0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn the_diagram_lent_between_refinements_follows_them() {
+    let mut compiler = five_different_variables();
+    compiler.refine(1, usize::MAX);
+    let loose = compiler.mdd().count_solutions();
+    assert!(loose > 120u32.into());
+    // The diagram lent out is made once, then kept while nothing changes.
+    assert!(std::ptr::eq(compiler.mdd(), compiler.mdd()));
+    compiler.refine(usize::MAX, usize::MAX);
+    assert_eq!(compiler.mdd().count_solutions(), 120u32.into());
+    for layer in 0..compiler.layered().number_layers() {
+        assert_eq!(
+            compiler.mdd().number_nodes_in_layer(layer),
+            compiler.layered().number_nodes_in_layer(layer)
+        );
+    }
+    // Taken after a read, or without one, the diagram is the same.
+    let read = compiler.mdd().count_solutions();
+    assert_eq!(compiler.into_mdd().count_solutions(), read);
 }
 
 /// A compiler of two different variables, the merge heuristic being `merge`.
@@ -1088,7 +1110,7 @@ fn most_likely_takes_the_probabilities_it_is_given() {
     let probabilities = vec![vec![0.2, 0.3, 0.5], vec![1.0, 0.0, 0.0]];
     let mut compiler = two_variables_with(MergeHeuristic::MostLikely(probabilities));
     compiler.refine(1, usize::MAX);
-    assert!(!compiler.mdd().is_unsat());
+    assert!(!compiler.layered().is_unsat());
 }
 
 #[test]
@@ -1170,7 +1192,7 @@ fn refining_in_several_calls_gives_the_solutions_of_a_single_refinement_for_ever
 }
 
 /// For each node, the distinct sets of values on the paths from the root to it.
-fn value_sets_of_paths(mdd: &Mdd) -> Vec<Vec<std::collections::BTreeSet<Vec<usize>>>> {
+fn value_sets_of_paths(mdd: &LayeredMdd) -> Vec<Vec<std::collections::BTreeSet<Vec<usize>>>> {
     let mut sets: Vec<Vec<std::collections::BTreeSet<Vec<usize>>>> = (0..mdd.number_layers())
         .map(|layer| vec![Default::default(); mdd.number_nodes_in_layer(layer)])
         .collect();
@@ -1199,7 +1221,7 @@ fn a_node_is_relaxed_exactly_when_its_paths_differ_or_a_parent_is_relaxed() {
     for width in [1, 2, 3, 4, 5, 6, 8, 12, 16, usize::MAX] {
         let mut compiler = five_different_variables();
         compiler.refine(width, usize::MAX);
-        let mdd = compiler.mdd();
+        let mdd = compiler.layered();
         let sets = value_sets_of_paths(mdd);
         let mut expected: Vec<Vec<bool>> = vec![];
         for layer in 0..mdd.number_layers() {
@@ -1252,7 +1274,7 @@ fn the_handed_over_diagram_is_compacted() {
 fn an_exact_diagram_has_no_relaxed_node() {
     let mut compiler = five_different_variables();
     compiler.refine(usize::MAX, usize::MAX);
-    let mdd = compiler.mdd();
+    let mdd = compiler.layered();
     assert!(
         (0..mdd.number_layers())
             .flat_map(|layer| mdd.nodes_in_layer(layer))
@@ -1568,7 +1590,7 @@ fn the_figures_of_the_data_structure_chapter_match_the_compiler() {
         "/docs/contributing/figures/data_structures.py"
     ));
     let compiler = running_example();
-    let mdd = compiler.mdd();
+    let mdd = compiler.layered();
     let layers = 0..mdd.number_layers();
 
     let nodes: Vec<String> = layers

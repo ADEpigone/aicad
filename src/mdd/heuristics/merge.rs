@@ -23,7 +23,7 @@ use crate::modelling::{Problem, VariableIndex};
 /// The probability, in `probabilities`, of the value that `edge` assigns to the variable of its
 /// layer in `compiler`.
 fn edge_probability(compiler: &Compiler, probabilities: &[Vec<f64>], edge: EdgeIndex) -> f64 {
-    let mdd = compiler.mdd();
+    let mdd = compiler.layered();
     let variable = mdd.decision_at_layer(edge.layer());
     probabilities[variable.0][mdd[edge].assignment().0]
 }
@@ -97,7 +97,7 @@ impl MergeHeuristic {
 
     /// The active nodes of `layer`, ordered as described on each variant.
     fn rank_nodes(&self, compiler: &Compiler, layer: usize) -> Vec<NodeIndex> {
-        let mdd = compiler.mdd();
+        let mdd = compiler.layered();
         let active_nodes = || {
             (0..mdd.number_nodes_in_layer(layer))
                 .map(move |position| NodeIndex(layer, position))
@@ -155,7 +155,7 @@ impl MergeHeuristic {
         layer: usize,
         max_width: usize,
     ) -> Vec<Vec<NodeIndex>> {
-        let mdd = compiler.mdd();
+        let mdd = compiler.layered();
         assert!(
             max_width >= 1,
             "a layer cannot be merged down to a width of 0 nodes"
@@ -294,7 +294,7 @@ mod tests {
     #[should_panic(expected = "there is nothing to merge")]
     fn a_layer_that_fits_is_not_ranked() {
         let compiler = exact_mdd(MergeHeuristic::LessRelaxed);
-        let mdd = compiler.mdd();
+        let mdd = compiler.layered();
         let active = mdd
             .nodes_in_layer(2)
             .filter(|&n| mdd[n].is_active())
@@ -334,7 +334,7 @@ mod tests {
         // The ranking of StateSimilarity, by sorting the raw keys, against the one from the
         // compacted keys: on every layer of a diagram with several nodes per layer.
         let compiler = exact_mdd(MergeHeuristic::StateSimilarity);
-        let mdd = compiler.mdd();
+        let mdd = compiler.layered();
         for layer in 0..mdd.number_layers() {
             let nodes: Vec<NodeIndex> = mdd
                 .nodes_in_layer(layer)
@@ -440,7 +440,7 @@ mod tests {
     fn the_groups_partition_the_active_nodes_of_the_layer() {
         for heuristic in all() {
             let compiler = exact_mdd(heuristic.clone());
-            let mdd = compiler.mdd();
+            let mdd = compiler.layered();
             for layer in 1..mdd.number_layers() - 1 {
                 let active: Vec<_> = mdd
                     .nodes_in_layer(layer)
@@ -486,7 +486,7 @@ mod tests {
     fn a_ranking_lists_each_active_node_of_the_layer_once() {
         for heuristic in all() {
             let compiler = exact_mdd(heuristic.clone());
-            let mdd = compiler.mdd();
+            let mdd = compiler.layered();
             for layer in 0..mdd.number_layers() {
                 let mut ranking = heuristic.rank_nodes(&compiler, layer);
                 ranking.sort();

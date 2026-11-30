@@ -243,7 +243,8 @@
 //!   order of the diagram it is compiled into (which layers are in its scope), so [`Compiler::new`]
 //!   clones the constraints of the problem and gives the clone the order.
 //! - **The root and the sink are not stored.** They are the first node of the first layer and of
-//!   the last layer; [`Mdd::debug_assert_root_and_sink`] checks that those layers have a single node.
+//!   the last layer; [`Mdd::debug_assert_root_and_sink`] checks that those layers have a single
+//!   node.
 //! - **The heuristics only choose.** They name the node to split and the groups to merge, and
 //!   never change the diagram themselves, so no choice can make it unsound.
 //! - **The branching order is repaired, not trusted.** Heuristics know nothing of constraints that
@@ -251,12 +252,14 @@
 //!   if two constraints ask for contradictory sequences.
 //! - **A diagram is only as exact as its constraints' filtering.** Each constraint documents
 //!   what its properties can and cannot detect.
-//! - The MDD is separate from the compiler for at least two reasons. First, when compilation
-//!   finishes and the MDD must be used for other tasks (e.g., sampling or counting) then all
-//!   compilation-related data are not needed anymore (e.g., constraints' properties are not
-//!   useful). Then, the MDD structure can be extracted and used as-is. Moreover, a compiler
-//!   structure is useful when multiple turn of refine are called (e.g., with increased maximum
-//!   width).
+//! - **Two structures for the diagram.** The compiler works on a [`LayeredMdd`], made to be
+//!   changed: each node lists its parents and its children, and nodes and edges are deactivated
+//!   and compacted. What it hands out ([`Compiler::into_mdd`], and [`Compiler::mdd`] between
+//!   two refinements) is an [`Mdd`], made to be read: the children of each node in compressed
+//!   sparse rows, and none of what only the compilation needs (the constraints, their
+//!   properties, the parents). Counting, sampling, weighted counting, belief propagation and the
+//!   loss of the network read the diagram many times and never change it. Keeping the compiler
+//!   apart still lets a diagram be refined several times (e.g., with growing widths).
 
 use super::heuristics::*;
 use super::*;
@@ -268,7 +271,7 @@ use std::collections::BinaryHeap;
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::constraints::{
     AllDifferent, Among, AtLeast, Disjunctive, Gcc, NotEquals, Propagator, Regular, Sum, Table,
@@ -298,8 +301,11 @@ pub(crate) use order::enforce_precedence_order;
 /// The compilation of some constraints of a problem into a decision diagram, and the state it
 /// needs to go on.
 pub struct Compiler {
-    /// The diagram being built.
-    mdd: Mdd,
+    /// The diagram being built, in the structure that the compilation changes.
+    mdd: LayeredMdd,
+    /// The diagram as [`Compiler::mdd`] lends it out, laid out for reading: made from `mdd` on
+    /// the first call, and dropped by [`Compiler::refine`], which changes `mdd`.
+    snapshot: OnceLock<Mdd>,
     /// The constraints compiled in this diagram, grouped by kind, with the properties they keep on
     /// the nodes. They are copies of the problem's constraints: each one keeps the state that
     /// depends on this diagram's variable order (which layers it is in the scope of).
@@ -384,7 +390,8 @@ impl Compiler {
         let (groups, locate, order_keys) =
             build_groups(constraints, &spans, &layer_values, number_layers);
         let mut compiler = Self {
-            mdd: Mdd::with_layers(problem, number_layers),
+            mdd: LayeredMdd::with_layers(problem, number_layers),
+            snapshot: OnceLock::new(),
             groups,
             locate,
             full_pass,
@@ -466,13 +473,34 @@ impl Compiler {
 
     /// The diagram as it is now. It is a relaxation of the constraints' solutions, tighter after
     /// each [`Compiler::refine`].
+    ///
+    /// The compiler works on a structure made to be changed; the diagram lent out is laid out for
+    /// reading (see [`Mdd`]). It is made on the first call after [`Compiler::new`] or a refinement,
+    /// in O(nodes + edges), and kept until the next refinement.
     pub fn mdd(&self) -> &Mdd {
-        &self.mdd
+        self.snapshot.get_or_init(|| Mdd::from_layered(&self.mdd))
     }
 
     /// Gives the diagram away and drops everything that only the compilation needed: the
-    /// constraints, their properties and the heuristics. The diagram cannot be refined any more.
-    pub fn into_mdd(self) -> Mdd {
+    /// constraints, their properties, the heuristics and the structure the compilation worked on.
+    /// The diagram cannot be refined any more.
+    pub fn into_mdd(mut self) -> Mdd {
+        match self.snapshot.take() {
+            Some(mdd) => mdd,
+            None => Mdd::from_layered(&self.mdd),
+        }
+    }
+
+    /// The diagram in the structure that the compilation changes, for the heuristics and the
+    /// tests that look at it.
+    pub(crate) fn layered(&self) -> &LayeredMdd {
+        &self.mdd
+    }
+
+    /// The structure that the compilation worked on, without the compiler, for the tests that
+    /// look at it.
+    #[cfg(test)]
+    pub(crate) fn into_layered(self) -> LayeredMdd {
         self.mdd
     }
 

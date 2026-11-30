@@ -484,11 +484,10 @@ mod tests {
         let mut node = compiled.root();
         for layer in 0..compiled.order.len() {
             let value = ValueIndex(tuple[compiled.order[layer].0] as usize);
-            let next = compiled[node]
-                .iter_children()
-                .map(|edge| &compiled[edge])
-                .find(|edge| edge.is_active() && edge.assignment() == value)
-                .map(|edge| edge.to());
+            let next = compiled
+                .children(node)
+                .find(|&(edge_value, _)| edge_value == value)
+                .map(|(_, to)| to);
             match next {
                 Some(to) => node = to,
                 None => return false,

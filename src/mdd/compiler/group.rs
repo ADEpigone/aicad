@@ -220,7 +220,7 @@ pub(super) fn finish_fold<P: PartialEq>(folds: &[Fold], scratch: &mut [P], row: 
 /// Writes into `out`, sorted and without repetition, the positions of the nodes at the other end
 /// of the active parent edges of `node` (going `Down`) or of its active child edges (`Up`).
 pub(super) fn distinct_neighbours(
-    mdd: &Mdd,
+    mdd: &LayeredMdd,
     node: NodeIndex,
     direction: Direction,
     out: &mut Vec<u32>,
@@ -507,7 +507,7 @@ impl<C: Propagator> Group<C> {
     /// and absorbing is a join (law 7 of [`constraints`](crate::constraints)), so the edges that
     /// come from the same parent add nothing after the first. With a single parent edge, these
     /// are copied.
-    pub(super) fn fold_parents(&mut self, mdd: &Mdd, target: NodeIndex) -> bool {
+    pub(super) fn fold_parents(&mut self, mdd: &LayeredMdd, target: NodeIndex) -> bool {
         let NodeIndex(layer, index) = target;
         let width = self.width(layer);
         if width == 0 {
@@ -584,7 +584,7 @@ impl<C: Propagator> Group<C> {
     /// child edges, and returns whether any of them changed. The members in the scope of the layer
     /// fold each edge with [`Propagator::update_backward`], the others absorb the properties of
     /// the children, once per distinct child (see [`Group::fold_parents`]).
-    pub(super) fn fold_children(&mut self, mdd: &Mdd, target: NodeIndex) -> bool {
+    pub(super) fn fold_children(&mut self, mdd: &LayeredMdd, target: NodeIndex) -> bool {
         let NodeIndex(layer, index) = target;
         let width = self.width(layer);
         if width == 0 {
@@ -631,7 +631,12 @@ impl<C: Propagator> Group<C> {
     /// property if it is live at the layer, then filters the node's edges with it if the layer is
     /// in its scope. The pass goes constraint by constraint, since the filtering of one removes
     /// children that the folds of the next ones then no longer see.
-    pub(super) fn full_pass_member(&mut self, mdd: &mut Mdd, target: NodeIndex, member: u32) {
+    pub(super) fn full_pass_member(
+        &mut self,
+        mdd: &mut LayeredMdd,
+        target: NodeIndex,
+        member: u32,
+    ) {
         let NodeIndex(layer, index) = target;
         // The member's `Fold` of the layer, if it is stored there: one of the two lists.
         let fold = [
@@ -682,7 +687,7 @@ impl<C: Propagator> Group<C> {
     /// Deactivating an edge can leave a node without active parents or children, in which case
     /// that node is removed too (cascading through `remove_node`). The deactivated edges stay
     /// listed until the next compaction.
-    pub(super) fn filter(&self, mdd: &mut Mdd, target: NodeIndex, filters: &[Filter]) {
+    pub(super) fn filter(&self, mdd: &mut LayeredMdd, target: NodeIndex, filters: &[Filter]) {
         let NodeIndex(layer, index) = target;
         let row = row_of(&self.top_down[layer], index, self.width(layer));
         let children = &self.bottom_up[layer + 1];
@@ -780,7 +785,13 @@ impl<C: Propagator> Group<C> {
 
     /// Writes into the scratch row (or the second scratch row, with `second`) the live top-down
     /// properties of `layer` that the parent edge `edge` (into `layer`) brings to its child.
-    pub(super) fn through_edge(&mut self, mdd: &Mdd, edge: EdgeIndex, layer: usize, second: bool) {
+    pub(super) fn through_edge(
+        &mut self,
+        mdd: &LayeredMdd,
+        edge: EdgeIndex,
+        layer: usize,
+        second: bool,
+    ) {
         let NodeIndex(parent_layer, parent) = mdd[edge].from();
         let parent_width = self.width(parent_layer);
         let Self {

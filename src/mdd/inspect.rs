@@ -15,7 +15,6 @@ use super::memory::MemoryReport;
 use super::*;
 use crate::modelling::{ValueIndex, VariableIndex};
 
-use rustc_hash::FxHashMap;
 use std::fs;
 
 impl Mdd {
@@ -107,9 +106,8 @@ impl Mdd {
             let mut seen = vec![false; self.number_nodes_in_layer(layer + 1)];
             let mut next = vec![];
             for &node in &reached {
-                for edge in self[node].iter_children() {
-                    let to = self[edge].to();
-                    if self[edge].assignment().0 == value && !seen[to.position()] {
+                for (edge_value, to) in self.children(node) {
+                    if edge_value.0 == value && !seen[to.position()] {
                         seen[to.position()] = true;
                         next.push(to);
                     }
@@ -140,10 +138,8 @@ impl Mdd {
             ));
         }
 
-        for layer in 0..self.nodes.len() {
-            for index in
-                (0..self.nodes[layer].len()).filter(|i| self[NodeIndex(layer, *i)].is_active())
-            {
+        for layer in 0..self.number_layers() {
+            for index in 0..self.number_nodes_in_layer(layer) {
                 let id = format!(
                     "{{rank=same; N{}_{} [shape=point,width=0.05] L{}}}",
                     layer, index, layer
@@ -152,16 +148,20 @@ impl Mdd {
             }
         }
 
-        for layer in 0..self.edges.len() {
+        for layer in 0..self.number_layers().saturating_sub(1) {
             let variable = self.order[layer];
-            for edge in self.edges[layer].iter().filter(|e| e.is_active()) {
-                let NodeIndex(layer_from, index_from) = edge.from();
-                let NodeIndex(layer_to, index_to) = edge.to();
-                let assignment = self.problem[variable].value(edge.assignment());
-                subgraph.push_str(&format!(
-                    "\tN{}_{} -> N{}_{} [penwidth=1, label=\"{}\"];\n",
-                    layer_from, index_from, layer_to, index_to, assignment
-                ));
+            for from in self.nodes_in_layer(layer) {
+                for (value, to) in self.children(from) {
+                    let assignment = self.problem[variable].value(value);
+                    subgraph.push_str(&format!(
+                        "\tN{}_{} -> N{}_{} [penwidth=1, label=\"{}\"];\n",
+                        from.layer(),
+                        from.position(),
+                        to.layer(),
+                        to.position(),
+                        assignment
+                    ));
+                }
             }
         }
 
@@ -181,17 +181,14 @@ impl Mdd {
 
     /// Logs, at `info` level, which constraint types take the most memory.
     pub fn show_memory_footprint(&self) {
-        log::info!(
-            "Memory report for mdd with {} nodes",
-            self.nodes.iter().map(|layer| layer.len()).sum::<usize>()
-        );
+        log::info!("Memory report for mdd with {} nodes", self.number_nodes());
         let report = MemoryReport::build(self.problem.constraints().iter());
         report.print(80);
     }
 }
 
 /// The text dump of the diagram: `UNSAT`, or the variable order, the numbers of nodes and edges,
-/// the layer of each node and the edges as `source target value`.
+/// the layer of each node and the edges as `source target value`, node after node.
 impl std::fmt::Debug for Mdd {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         if self.is_unsat() {
@@ -205,35 +202,25 @@ impl std::fmt::Debug for Mdd {
                 .collect::<Vec<String>>()
                 .join(" ");
             writeln!(f, "{}", vorder_str)?;
-            let mut number_nodes = 0;
-            let mut number_edges = 0;
-            for layer in 0..self.nodes.len() {
-                number_nodes += self.nodes[layer].len();
-                if layer > 0 {
-                    number_edges += self.edges[layer - 1].len();
-                }
-            }
-            writeln!(f, "{} {}", number_nodes, number_edges)?;
-            let mut map_node_id = FxHashMap::<NodeIndex, usize>::default();
-            for layer in 0..self.nodes.len() {
-                for i in 0..self.nodes[layer].len() {
-                    let node = NodeIndex(layer, i);
-                    let id = map_node_id.len();
+            writeln!(f, "{} {}", self.number_nodes(), self.number_edges())?;
+            // The nodes are numbered layer after layer, as their ids.
+            for layer in 0..self.number_layers() {
+                for id in self.node_range(layer) {
                     writeln!(f, "{} {}", id, layer)?;
-                    map_node_id.insert(node, id);
                 }
             }
-            for layer in 0..self.edges.len() {
+            let mut written = 0;
+            for layer in 0..self.number_layers() - 1 {
                 let variable = self.order[layer];
-                for i in 0..self.edges[layer].len() {
-                    let source = map_node_id[&self.edges[layer][i].from()];
-                    let to = map_node_id[&self.edges[layer][i].to()];
-                    let assignment =
-                        self.problem[variable].value(self.edges[layer][i].assignment());
-                    if layer < self.edges.len() - 1 || i < self.edges[layer].len() - 1 {
-                        writeln!(f, "{} {} {}", source, to, assignment)?;
-                    } else {
-                        write!(f, "{} {} {}", source, to, assignment)?;
+                let next = self.node_range(layer + 1).start;
+                for source in self.node_range(layer) {
+                    for edge in self.edge_range(source) {
+                        let assignment = self.problem[variable].value(ValueIndex(self.value(edge)));
+                        write!(f, "{} {} {}", source, next + self.target(edge), assignment)?;
+                        written += 1;
+                        if written < self.number_edges() {
+                            writeln!(f)?;
+                        }
                     }
                 }
             }

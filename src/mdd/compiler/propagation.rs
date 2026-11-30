@@ -6,7 +6,7 @@ use super::*;
 /// Deactivates `node` and all its listed edges, then removes in turn every neighbour left without
 /// an active parent or child, since such a node is on no root-to-sink path. Does nothing if the
 /// node is already inactive. The deactivated edges stay listed until the next compaction.
-pub(super) fn remove_node(mdd: &mut Mdd, node: NodeIndex) {
+pub(super) fn remove_node(mdd: &mut LayeredMdd, node: NodeIndex) {
     if !mdd[node].is_active() {
         return;
     }

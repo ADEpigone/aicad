@@ -53,23 +53,25 @@ The two constraint kinds were chosen so that each mechanism shows up once:
 ```{figure} figures/ownership.svg
 :width: 100%
 
-Figure 2. A `Compiler` owns the diagram (`Mdd`) and the constraint groups. The problem is
-shared; the constraints are cloned. `into_mdd` hands the diagram over and drops everything that
-only the compilation needs.
+Figure 2. A `Compiler` owns the diagram (`LayeredMdd`) and the constraint groups. The problem is
+shared; the constraints are cloned. `into_mdd` lays the diagram out for reading (`Mdd`) and drops
+everything that only the compilation needs.
 ```
 
 A `Compiler` owns two kinds of state:
 
-- **The diagram itself (`Mdd`).** Its nodes and edges, the branching order, and an `Arc` to the
-  problem that gives the variables and values their meaning.
+- **The diagram itself (`LayeredMdd`).** Its nodes and edges, the branching order, and an `Arc`
+  to the problem that gives the variables and values their meaning.
 - **What only compiling needs.** The constraints, grouped by kind with their properties
   (`groups`), a few tables computed once from the branching order (`locate`, `full_pass`,
   `order_keys`), and a cache of one hash per node (`row_hashes`). The heuristics are also
   stored here.
 
-The `Mdd` is a separate struct so that it can leave the compiler. `Compiler::into_mdd` moves it
-out, and the groups, properties and tables are freed with the compiler. Counting, sampling,
-weighted counting and `MddArena` read only the `Mdd`.
+The diagram is a separate struct so that it can leave the compiler, in another form: the
+`LayeredMdd` is made to be changed, and what leaves the compiler is an `Mdd`, made to be read
+(see [](#ds-after-compilation)). `Compiler::into_mdd` lays it out and frees the groups,
+properties, tables and the `LayeredMdd` with the compiler. Counting, sampling, weighted counting,
+belief propagation and `MddArena` read only the `Mdd`.
 
 The constraints are cloned, not shared. Each clone learns the branching order of this diagram
 (`update_variable_ordering`), which tells it which layers are in its scope. Two compilers of the
@@ -85,8 +87,8 @@ Nothing in these structures is a pointer. Everything refers to everything else t
 | `NodeIndex(layer, position)` | a node | `mdd.nodes[layer][position]` |
 | `EdgeIndex(layer, position)` | an edge from `layer` to `layer + 1` | `mdd.edges[layer][position]` |
 
-`Mdd` implements `Index<NodeIndex>` and `Index<EdgeIndex>`, so `mdd[node]` and `mdd[edge]` are
-two vector reads. The two parts of an index are read with `layer()` and `position()`. Indices can be copied freely and never dangle while nothing moves. The cost is
+`LayeredMdd` implements `Index<NodeIndex>` and `Index<EdgeIndex>`, so `mdd[node]` and `mdd[edge]`
+are two vector reads. The two parts of an index are read with `layer()` and `position()`. Indices can be copied freely and never dangle while nothing moves. The cost is
 that moving anything means renumbering, which is why nothing moves until a compaction (see
 [](#ds-deleting-without-moving)).
 
@@ -158,7 +160,7 @@ of each vector, in order, and renames every index through a remap vector. The me
 reserved is given back by moving to a fresh allocation.
 ```
 
-While the diagram changes, nothing is deleted. `Mdd::deactivate_edge` does four things:
+While the diagram changes, nothing is deleted. `LayeredMdd::deactivate_edge` does four things:
 
 - flags the edge;
 - decrements `active_children` of its source and `active_parents` of its target;
@@ -505,16 +507,37 @@ Two properties of the steps are worth keeping in mind:
 (ds-after-compilation)=
 ## After compilation
 
-`refine` ends with `force_clean`, so a finished `Mdd` has active nodes and edges only, and
-readers walk the lists without checking `is_active`. The readers are:
+Once the diagram is compiled, nothing changes it any more, and the code that reads it walks it
+many times: belief propagation runs once per row and per step of the local search, and the loss
+of the network once per sample. `Compiler::into_mdd` therefore hands out a different structure,
+an `Mdd`, laid out for reading. `refine` ends with `force_clean`, so the `LayeredMdd` it is made
+from has active nodes and edges only.
+
+The `Mdd` keeps what the readers use and nothing else: the problem, the branching order, one
+relaxed flag per node, and the edges in compressed sparse row layout (Saad, *Iterative Methods for
+Sparse Linear Systems*, §3.4):
+
+- the nodes are numbered from 0, layer after layer, each layer in the order of its positions, so
+  that layer `l` holds the node ids `layer_start[l] .. layer_start[l + 1]`;
+- the child edges are numbered node after node, so that the children of node id `u` are the edges
+  `child_start[u] .. child_start[u + 1]`;
+- edge `e` goes to position `to[e]` of the next layer, with the value `value[e]`.
+
+An edge takes 8 bytes, where the `LayeredMdd` spends 48 on the edge and 16 on each of the two
+lists that hold its index, and a pass over a layer reads the arrays front to back. The positions
+and the order of the children are those of the `LayeredMdd`, so a `NodeIndex` names the same node
+in both, and a pass adds the same numbers in the same order. The parents are not kept: every
+reader walks from a node to its children.
+
+The readers are:
 
 - `count_solutions`, a dynamic program over the layers;
-- `exact_path` and `accepts`;
-- sampling and weighted counting (`mdd::wmc`).
+- `exact_path`, `get_solution` and `accepts`;
+- sampling, weighted counting (`mdd::wmc`), belief propagation (`bp`) and the loss of the network.
 
 `MddArena` keeps one `Arc<Mdd>` per constraint shape, compiled on synthetic variables. A
-`CompiledConstraint` pairs it with the real order. None of them needs the properties. A diagram
-handed out by `into_mdd` costs only its nodes and edges (72 and 48 bytes, plus the edge lists).
+`CompiledConstraint` pairs it with the real order. `Compiler::mdd` lends an `Mdd` out between two
+refinements: it is laid out on the first call and kept until the next `refine`.
 
 (ds-where-the-code-is)=
 ## Where the code is
@@ -535,8 +558,9 @@ The compiler is the module `src/mdd/compiler/`, one file per concern:
 | `check.rs` | `check_invariants` (debug builds) | nothing: it only reads |
 | `test_mdd.rs` | the tests of the compiler | |
 
-The diagram itself is in `src/mdd/`: `diagram.rs` (`Mdd`), `node.rs`, `edge.rs`, and the readers
-of a finished diagram (`count`, `sampling`, `wmc`, `inspect`).
+The diagram is in `src/mdd/`: `layered.rs` (`LayeredMdd`, with `node.rs` and `edge.rs`) for the
+compiler, `diagram.rs` (`Mdd`) for the readers, and the readers of a finished diagram
+(`inspect`, `wmc`, and `sampling` and `bp` outside the module).
 
 (ds-glossary)=
 ## Glossary

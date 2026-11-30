@@ -144,18 +144,18 @@ pub fn sample_solution(mdd: &Mdd, weights: &[Vec<f64>]) -> Vec<ValueIndex> {
     let mut node = mdd.root();
     while node != mdd.sink() {
         let NodeIndex(layer, _) = node;
-        let edges: Vec<_> = mdd[node].iter_children().collect();
+        let edges: Vec<(ValueIndex, NodeIndex)> = mdd.children(node).collect();
         let edge_weights: Vec<f64> = edges
             .iter()
-            .map(|&edge| weights[layer][mdd[edge].assignment().0])
+            .map(|&(value, _)| weights[layer][value.0])
             .collect();
         assert!(
             edge_weights.iter().sum::<f64>() > 0.0,
             "every edge leaving node {node:?} has a weight of zero: nothing can be sampled"
         );
-        let edge = edges[sample_categorical(&edge_weights)];
-        path.push(mdd[edge].assignment());
-        node = mdd[edge].to();
+        let (value, to) = edges[sample_categorical(&edge_weights)];
+        path.push(value);
+        node = to;
     }
     path
 }

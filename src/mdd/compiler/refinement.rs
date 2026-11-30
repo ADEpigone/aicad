@@ -45,8 +45,8 @@ impl Compiler {
             max_width >= 1,
             "max_width must be at least 1: a layer cannot have no node"
         );
-        // The layout of the passes describes the diagram as it is now, not as it is about to be.
-        self.mdd.forget_flat();
+        // The diagram lent out describes the diagram as it is now, not as it is about to be.
+        self.snapshot.take();
         if self.mdd.is_unsat() {
             return;
         }

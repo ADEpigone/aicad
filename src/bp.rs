@@ -193,7 +193,7 @@
 //! - **Memory.** A call allocates only what it returns. The messages, beliefs, priors and
 //!   marginals are flat vectors cut into one distribution per slot or per variable, in a
 //!   `Workspace` that belongs to the thread and is reused from one call to the next, and the
-//!   passes over the MDDs walk their flat layout ([`FlatMdd`](crate::mdd::FlatMdd)) with buffers
+//!   passes over the MDDs walk their compressed sparse rows (see [`crate::mdd::Mdd`]) with buffers
 //!   of their own. Belief propagation runs once per row and per step of the local search, so
 //!   allocating its vectors at each call used to cost as much as the passes themselves.
 //!
@@ -226,8 +226,8 @@
 
 use std::cell::RefCell;
 
-use crate::mdd::CompiledConstraint;
 use crate::mdd::wmc::Passes;
+use crate::mdd::{CompiledConstraint, Mdd};
 use crate::modelling::ValueIndex;
 
 /// Stand-in for `ln(0)`: about the smallest log of a positive `f64`, so sums of logs stay finite.
@@ -657,19 +657,20 @@ impl Workspace {
         for slot in slots.clone() {
             beliefs[slot_values.get(slot)].fill(0.0);
         }
-        let flat = mdd.structure.flat();
-        if flat.number_layers() > 0 {
+        let diagram: &Mdd = &mdd.structure;
+        if !diagram.is_unsat() {
             let first = slots.start;
             let messages = &self.messages;
             self.passes
-                .run(flat, |layer| &messages[slot_values.get(first + layer)]);
+                .run(diagram, |layer| &messages[slot_values.get(first + layer)]);
             if !self.passes.has_no_weighted_path() {
                 // Only the beliefs about the free variables are read.
                 let slot_var = &self.slot_var;
                 let wanted = |layer: usize| !decided[slot_var[first + layer]];
-                self.passes.gradient(flat, wanted, |layer, value, share| {
-                    beliefs[slot_values.start[first + layer] + value] += share
-                });
+                self.passes
+                    .gradient(diagram, wanted, |layer, value, share| {
+                        beliefs[slot_values.start[first + layer] + value] += share
+                    });
             }
         }
         for slot in slots {
