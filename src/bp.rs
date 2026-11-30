@@ -144,6 +144,22 @@
 //! only the freed variables are not decided, and only the constraints that touch one of them take
 //! part: on graph colouring with 30% of the variables freed, about half of the constraints.
 //!
+//! An MDD with a single free variable $x$ sends it the same message at every round, so it is
+//! computed in the first round only. Step by step:
+//!
+//! 1. Its message to $x$ is the gradient of its weighted count with respect to the labels of the
+//!    layer of $x$, normalised (*The message of a constraint*): $\mu_{c \to x}(v) \propto
+//!    \sum_{e \in E_{x,v}} \alpha(\mathrm{from}(e)) \beta(\mathrm{to}(e))$.
+//! 2. $\alpha$ is made of the labels of the layers above that of $x$, and $\beta$ of those below:
+//!    the labels of $x$ itself do not enter.
+//! 3. The other layers belong to decided variables, whose labels are their one-hot priors, the
+//!    same at every round.
+//!
+//! So the message does not change from one round to the next, and neither do the messages to
+//! the MDD, which only served to compute it. With the scaling of the passes, computing it again
+//! would only change its rounding. On graph colouring with 30% of the variables freed, about four
+//! constraints in five that take part have a single free variable.
+//!
 //! # Design notes
 //!
 //! - **The prior is permanent.** Pesant's baseline resets every marginal to uniform at each round,
@@ -503,9 +519,10 @@ struct Workspace {
     /// Where the distribution of each variable is in `priors`, `marginals`, `updated` and
     /// `log_marginals`.
     var_values: Pieces,
-    /// Whether each MDD has a variable that is not decided. The others are left out of the
-    /// rounds (see "Decided variables" in the module documentation).
-    active: Vec<bool>,
+    /// How many variables of each MDD are not decided. An MDD without any is left out of the
+    /// rounds, and one with a single one is computed in the first round only (see "Decided
+    /// variables" in the module documentation).
+    free: Vec<usize>,
     /// The slots of each variable, MDD after MDD and layer after layer: `var_slots[var_slot_start
     /// [v] .. var_slot_start[v + 1]]`.
     var_slots: Vec<usize>,
@@ -571,15 +588,15 @@ impl Workspace {
         self.slot_var.clear();
         self.slot_mdd.clear();
         self.slot_values.clear();
-        self.active.clear();
+        self.free.clear();
         self.messages.clear();
         let mut slots_of_var = vec![0usize; num_vars + 1];
         for (mdd_index, mdd) in mdds.iter().enumerate() {
             self.first_slot.push(self.slot_var.len());
-            let mut active = false;
+            let mut free = 0;
             for layer in 0..mdd.number_decisions() {
                 let var = mdd.decision_at_layer(layer).0;
-                active |= !decided[var];
+                free += usize::from(!decided[var]);
                 self.slot_var.push(var);
                 self.slot_mdd.push(mdd_index);
                 self.slot_values.push(probs[var].len());
@@ -588,7 +605,7 @@ impl Workspace {
                     .extend_from_slice(&self.priors[self.var_values.get(var)]);
                 slots_of_var[var + 1] += 1;
             }
-            self.active.push(active);
+            self.free.push(free);
         }
         self.first_slot.push(self.slot_var.len());
         self.beliefs.clear();
@@ -606,6 +623,17 @@ impl Workspace {
             self.var_slots[slots_of_var[var]] = slot;
             slots_of_var[var] += 1;
         }
+    }
+
+    /// Whether the local beliefs of MDD `mdd_index` are computed in a round, `first` or not: in
+    /// every round if it has two free variables or more, in the first only if it has one.
+    fn recomputed(&self, mdd_index: usize, first: bool) -> bool {
+        Self::recomputed_with(&self.free, mdd_index, first)
+    }
+
+    /// [`Workspace::recomputed`], from the counts of free variables alone.
+    fn recomputed_with(free: &[usize], mdd_index: usize, first: bool) -> bool {
+        free[mdd_index] >= 2 || (first && free[mdd_index] == 1)
     }
 
     /// The slots of `var`.
@@ -655,9 +683,10 @@ impl Workspace {
         // Every constraint computes its local beliefs for every variable in its scope from this
         // round's messages, in one combined forward-backward pass each.
         // An MDD whose variables are all decided is skipped: its beliefs would only reach the
-        // decided variables, which do not read them.
+        // decided variables, which do not read them. One with a single free variable tells it the
+        // same thing at every round, and is computed in the first only.
         for (mdd_index, mdd) in mdds.iter().enumerate() {
-            if self.active[mdd_index] {
+            if self.recomputed(mdd_index, first) {
                 self.local_beliefs(mdd_index, mdd);
             }
         }
@@ -675,8 +704,10 @@ impl Workspace {
             for &slot in &self.var_slots[self.var_slot_start[var]..self.var_slot_start[var + 1]] {
                 let slot_values = self.slot_values.get(slot);
                 let log_beliefs = &mut self.log_beliefs[slot_values.clone()];
-                for (log_b, &b) in log_beliefs.iter_mut().zip(&self.beliefs[slot_values]) {
-                    *log_b = safe_ln(b);
+                if Self::recomputed_with(&self.free, self.slot_mdd[slot], first) {
+                    for (log_b, &b) in log_beliefs.iter_mut().zip(&self.beliefs[slot_values]) {
+                        *log_b = safe_ln(b);
+                    }
                 }
                 for (log_d, &log_b) in self.log_marginals[values.clone()]
                     .iter_mut()
@@ -719,6 +750,10 @@ impl Workspace {
             }
             let log_marginal = &self.log_marginals[self.var_values.get(var)];
             for &slot in &self.var_slots[self.var_slot_start[var]..self.var_slot_start[var + 1]] {
+                // The messages to an MDD that is not computed again are not read again.
+                if !Self::recomputed_with(&self.free, self.slot_mdd[slot], false) {
+                    continue;
+                }
                 let slot_values = self.slot_values.get(slot);
                 let message = &mut self.messages[slot_values.clone()];
                 let log_belief = &self.log_beliefs[slot_values];
