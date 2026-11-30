@@ -10,7 +10,8 @@ class AicadError(Exception):
 
 
 class ModelError(AicadError, ValueError):
-    """The model, or one of its variables or constraints, is invalid."""
+    """The model, or one of its variables or constraints, is invalid, or models cannot be handled
+    together (for instance by a network that reads them in one batch)."""
 
 
 class CheckpointError(AicadError):

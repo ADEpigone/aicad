@@ -939,7 +939,9 @@ impl Disjunctive {
             panic!("Disjunctive: job {job} has a negative duration");
         }
         let mut precedences = precedences.unwrap_or_default();
-        if let Err(message) = Self::check_precedences(n, &precedences) {
+        if let Err(crate::Error::InvalidArgument(message)) =
+            Self::check_precedences(n, &precedences)
+        {
             panic!("Disjunctive: {message}");
         }
         precedences.sort_unstable();
@@ -949,7 +951,9 @@ impl Disjunctive {
                  matrix: rows,
                  relaxation,
              }| {
-                if let Err(message) = Self::check_setup_times(n, &rows) {
+                if let Err(crate::Error::InvalidArgument(message)) =
+                    Self::check_setup_times(n, &rows)
+                {
                     panic!("Disjunctive: {message}");
                 }
                 // The matrix without its diagonal, flattened. A matrix with no positive entry is no
@@ -1014,16 +1018,22 @@ impl Disjunctive {
 
     /// Checks that `precedences` are a valid set of precedences between `n` jobs: each one is
     /// between two different jobs of `0..n`, and together they have no cycle (which no sequence
-    /// could respect). Returns the reason if not.
-    pub fn check_precedences(n: usize, precedences: &[(usize, usize)]) -> Result<(), String> {
+    /// could respect).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument), saying which precedence is wrong.
+    pub fn check_precedences(n: usize, precedences: &[(usize, usize)]) -> crate::Result<()> {
         for &(before, after) in precedences {
             if before >= n || after >= n {
-                return Err(format!(
-                    "the precedence ({before}, {after}) names a job that is not in 0..{n}"
-                ));
+                return Err(crate::Error::invalid_argument(format!(
+                    "precedences: the precedence ({before}, {after}) names a job that is not in 0..{n}"
+                )));
             }
             if before == after {
-                return Err(format!("job {before} cannot precede itself"));
+                return Err(crate::Error::invalid_argument(format!(
+                    "job {before} cannot precede itself"
+                )));
             }
         }
         // Kahn's algorithm: a cycle is what stays when no job without predecessor is left.
@@ -1045,32 +1055,37 @@ impl Disjunctive {
             }
         }
         if done < n {
-            return Err("the precedences contain a cycle".to_string());
+            return Err(crate::Error::invalid_argument(
+                "the precedences contain a cycle".to_string(),
+            ));
         }
         Ok(())
     }
 
     /// Checks that `setup_times` is a valid matrix of setup times between `n` jobs: `n` rows of
-    /// `n` entries, none negative outside of the diagonal (which is ignored). Returns the reason
-    /// if not.
-    pub fn check_setup_times(n: usize, setup_times: &[Vec<isize>]) -> Result<(), String> {
+    /// `n` entries, none negative outside of the diagonal (which is ignored).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument), saying which entry is wrong.
+    pub fn check_setup_times(n: usize, setup_times: &[Vec<isize>]) -> crate::Result<()> {
         if setup_times.len() != n {
-            return Err(format!(
-                "the setup times have {} rows for {n} jobs",
+            return Err(crate::Error::invalid_argument(format!(
+                "setup_times: the setup times have {} rows for {n} jobs",
                 setup_times.len()
-            ));
+            )));
         }
         for (i, row) in setup_times.iter().enumerate() {
             if row.len() != n {
-                return Err(format!(
-                    "row {i} of the setup times has {} entries for {n} jobs",
+                return Err(crate::Error::invalid_argument(format!(
+                    "setup_times: row {i} of the setup times has {} entries for {n} jobs",
                     row.len()
-                ));
+                )));
             }
             if let Some(j) = (0..n).find(|&j| j != i && row[j] < 0) {
-                return Err(format!(
-                    "the setup time from job {i} to job {j} is negative"
-                ));
+                return Err(crate::Error::invalid_argument(format!(
+                    "setup_times: the setup time from job {i} to job {j} is negative"
+                )));
             }
         }
         Ok(())

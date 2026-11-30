@@ -2,6 +2,7 @@ use pyo3::prelude::*;
 
 mod build;
 mod compiler;
+mod errors;
 mod heuristics;
 #[cfg(feature = "learning")]
 mod learn;

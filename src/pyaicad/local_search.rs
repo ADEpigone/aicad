@@ -296,9 +296,7 @@ pub(crate) fn run_local_search(
     let checkpoint_dir = checkpoint_dir.map(PathBuf::from);
     let config = SolveConfig::try_from(&config).map_err(PyValueError::new_err)?;
 
-    let solutions = py
-        .detach(move || solve(&problems, &config, checkpoint_dir.as_deref()))
-        .map_err(PyValueError::new_err)?;
+    let solutions = py.detach(move || solve(&problems, &config, checkpoint_dir.as_deref()))?;
 
     if is_single {
         Ok(Py::new(py, PySolution::from(&solutions[0]))?.into_any())

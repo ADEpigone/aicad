@@ -21,11 +21,13 @@ import sys
 from pathlib import Path
 
 # Rank of each top-level module of the crate. Equal ranks may depend on each other freely.
-# `diagnostics` and `build_info` are leaves shared by all layers, so they sit next to `utils`.
+# `diagnostics`, `build_info` and `error` are leaves shared by all layers, so they sit next to
+# `utils`.
 LAYERS = [
     ("utils", 0),
     ("diagnostics", 0),
     ("build_info", 0),
+    ("error", 0),
     ("modelling", 1),
     ("constraints", 2),
     ("mdd", 3),

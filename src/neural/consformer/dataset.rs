@@ -195,18 +195,26 @@ impl<B: Backend> Dataset<ConsFormerSample<B>> for ConsFormerDataset<B> {
 /// the variables of the first problem, so every problem it handles must have the same variables
 /// (the same count, in the same order). Their domains and constraints may differ.
 ///
-/// Returns an error when `problems` is empty or its problems do not all have the same number of
-/// variables.
-pub(crate) fn try_shared_number_variables(problems: &[Arc<Problem>]) -> Result<usize, String> {
+/// # Errors
+///
+/// [`Error::InvalidArgument`](crate::Error::InvalidArgument) when `problems` is empty, and
+/// [`Error::IncompatibleProblems`](crate::Error::IncompatibleProblems) when its problems do not
+/// all have the same number of variables.
+pub(crate) fn try_shared_number_variables(problems: &[Arc<Problem>]) -> crate::Result<usize> {
     let n = problems
         .first()
-        .ok_or("a ConsFormer batch needs at least one problem")?
+        .ok_or_else(|| {
+            crate::Error::invalid_argument(
+                "problems: a ConsFormer batch needs at least one problem",
+            )
+        })?
         .number_variables();
-    if problems.iter().any(|p| p.number_variables() != n) {
-        return Err(
-            "ConsFormer needs every problem of a batch to have the same number of variables"
-                .to_string(),
-        );
+    if let Some(other) = problems.iter().find(|p| p.number_variables() != n) {
+        return Err(crate::Error::incompatible_problems(format!(
+            "ConsFormer needs every problem of a batch to have the same number of variables, \
+             got {n} and {}",
+            other.number_variables()
+        )));
     }
     Ok(n)
 }
@@ -419,7 +427,7 @@ impl<B: Backend> Batch<B> for ConsFormerBatch<B> {
         self.var_masks.clone()
     }
 
-    fn check_problems(problems: &[Arc<Problem>]) -> Result<(), String> {
+    fn check_problems(problems: &[Arc<Problem>]) -> crate::Result<()> {
         try_shared_number_variables(problems).map(|_| ())
     }
 

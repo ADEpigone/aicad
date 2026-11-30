@@ -261,7 +261,7 @@ where
     Ba: Batch<B>,
     N: Network<B, Ba>,
 {
-    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> Result<Box<dyn SearchState + 'a>, String> {
+    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> crate::Result<Box<dyn SearchState + 'a>> {
         Ba::check_problems(problems)?;
         Ok(Box::new(NeuralPriorState { search: self }))
     }
@@ -349,7 +349,7 @@ where
     N: Network<B, Ba>,
 {
     /// Checks the problems before compiling their constraints, which is the costly part.
-    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> Result<Box<dyn SearchState + 'a>, String> {
+    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> crate::Result<Box<dyn SearchState + 'a>> {
         Ba::check_problems(problems)?;
         let repair = MddRepair::new(
             MddCompilationConfig::default(),
@@ -427,8 +427,10 @@ pub(super) fn solve_with_consformer(
     config: &SolveConfig,
     checkpoint_dir: Option<&Path>,
     seed: u64,
-) -> Result<Vec<Solution>, String> {
-    let dir = checkpoint_dir.ok_or("a neural search needs a checkpoint_dir")?;
+) -> crate::Result<Vec<Solution>> {
+    let dir = checkpoint_dir.ok_or_else(|| {
+        crate::Error::invalid_argument("checkpoint_dir: a neural search needs a checkpoint")
+    })?;
     crate::neural::dispatch_backend!(
         inference,
         solve_with_checkpoint,
@@ -446,16 +448,10 @@ fn solve_with_checkpoint<B: Backend>(
     config: &SolveConfig,
     dir: &Path,
     seed: u64,
-) -> Result<Vec<Solution>, String> {
+) -> crate::Result<Vec<Solution>> {
     // Building the network reads the variables of the problems, so they are checked first.
     ConsFormerBatch::<B>::check_problems(problems)?;
-    let (_, network) =
-        load_network::<B, ConsFormerConfig>(dir, problems, &device).map_err(|e| {
-            format!(
-                "failed to load network from checkpoint {}: {e}",
-                dir.display()
-            )
-        })?;
+    let (_, network) = load_network::<B, ConsFormerConfig>(dir, problems, &device)?;
     solve_with_network::<B, ConsFormerBatch<B>, ConsFormer<B>>(
         network, device, problems, config, seed,
     )
@@ -467,15 +463,17 @@ fn solve_with_checkpoint<B: Backend>(
 ///
 /// # Errors
 ///
-/// When `config` is not a neural search, or when the network cannot search these problems
-/// together.
+/// [`Error::InvalidArgument`](crate::Error::InvalidArgument) when `config` is not a neural search,
+/// and the error of the network's `check_problems` (typically
+/// [`Error::IncompatibleProblems`](crate::Error::IncompatibleProblems)) when it cannot search these
+/// problems together.
 pub fn solve_with_network<B, Ba, N>(
     network: N,
     device: B::Device,
     problems: &[Arc<Problem>],
     config: &SolveConfig,
     seed: u64,
-) -> Result<Vec<Solution>, String>
+) -> crate::Result<Vec<Solution>>
 where
     B: Backend,
     Ba: Batch<B>,
@@ -489,7 +487,9 @@ where
             NeuralPriorBpSearch::<B, Ba, N>::new(network, c, device),
         )),
         SearchConfig::BeliefPropagation(_) => {
-            return Err("the belief-propagation search uses no network".to_string());
+            return Err(crate::Error::invalid_argument(
+                "config: the belief-propagation search uses no network",
+            ));
         }
     };
     run_batched(&engine, problems, config.batch_size, config.budget, seed)
@@ -546,7 +546,14 @@ mod tests {
             let error = engine
                 .run(&problems, Budget::default(), 0, None)
                 .expect_err("the problems cannot be searched together");
-            assert!(error.contains("same number of variables"), "{error}");
+            assert!(
+                matches!(error, crate::Error::IncompatibleProblems(_)),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("same number of variables"),
+                "{error}"
+            );
         }
     }
 

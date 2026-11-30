@@ -333,7 +333,7 @@ def test_training_can_start_from_the_weights_of_an_earlier_checkpoint(tmp_path):
 
 @needs_learning
 def test_missing_initial_weights_are_an_error(tmp_path):
-    with pytest.raises(ValueError, match="nowhere"):
+    with pytest.raises(CheckpointError, match="nowhere"):
         learning.fit(
             problems(6),
             "consformer",

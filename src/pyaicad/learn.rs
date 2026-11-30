@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::learning::consformer::{train_consformer as train, train_consformer_mdd as train_mdd};
@@ -209,7 +208,7 @@ pub(crate) fn train_consformer(
             &checkpoint_dir,
         )
     })
-    .map_err(PyValueError::new_err)
+    .map_err(PyErr::from)
 }
 
 /// Trains ConsFormer against the exact per-constraint MDD weighted model count (see
@@ -279,5 +278,5 @@ pub(crate) fn train_consformer_mdd(
             &checkpoint_dir,
         )
     })
-    .map_err(PyValueError::new_err)
+    .map_err(PyErr::from)
 }

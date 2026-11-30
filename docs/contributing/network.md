@@ -122,7 +122,8 @@ at the end of the file does.
 
 ## Tests
 
-- `check_problems` accepts what the network handles and refuses the rest with a clear message.
+- `check_problems` accepts what the network handles and refuses the rest with a clear message, as
+  an `aicad::Error::IncompatibleProblems`.
 - Logits have the shape `(batch, variables, domain)`; `decode` only changes the variables of
   `var_masks` and stays inside the domains.
 - A short training run lowers the loss, writes `weights`, and the checkpoint loads back to the same

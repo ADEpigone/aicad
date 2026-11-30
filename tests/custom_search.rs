@@ -26,9 +26,11 @@ struct RedrawState<'a> {
 }
 
 impl SearchArchitecture for Redraw {
-    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> Result<Box<dyn SearchState + 'a>, String> {
+    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> aicad::Result<Box<dyn SearchState + 'a>> {
         if problems.iter().any(|p| p.number_variables() == 0) {
-            return Err("a problem without variables cannot be searched".to_string());
+            return Err(aicad::Error::invalid_argument(
+                "problems: a problem without variables cannot be searched",
+            ));
         }
         Ok(Box::new(RedrawState { architecture: self }))
     }
@@ -92,5 +94,6 @@ fn the_error_of_setup_reaches_the_caller() {
     }));
     let empty = Arc::new(Problem::default());
     let error = run_batched(&engine, &[empty], None, Budget::default(), 0).unwrap_err();
-    assert!(error.contains("without variables"), "{error}");
+    assert!(matches!(error, aicad::Error::InvalidArgument(_)), "{error}");
+    assert!(error.to_string().contains("without variables"), "{error}");
 }

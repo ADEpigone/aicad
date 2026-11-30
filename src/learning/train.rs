@@ -93,7 +93,7 @@ pub fn train_model<B, NC, S, TBatch, Ba, L, SValid, VBatch>(
     training: TrainingConfig,
     out_dir: &Path,
     device: &B::Device,
-) -> Result<NC::N, String>
+) -> crate::Result<NC::N>
 where
     B: AutodiffBackend,
     NC: NetworkConfig<B>,
@@ -130,10 +130,12 @@ where
         network = network
             .load_file(checkpoint.join("weights"), &CompactRecorder::new(), device)
             .map_err(|e| {
-                format!(
-                    "cannot load the initial weights from {}: {e} (expected a checkpoint \
-                     directory holding `weights.mpk`, trained with this network configuration)",
-                    checkpoint.display()
+                crate::Error::checkpoint(
+                    checkpoint,
+                    format!(
+                        "cannot load the initial weights: {e} (expected a checkpoint directory \
+                         holding `weights.mpk`, trained with this network configuration)"
+                    ),
                 )
             })?;
         log::info!("initial weights loaded from {}", checkpoint.display());
@@ -341,10 +343,7 @@ where
         network = network
             .load_file(out_dir.join("weights"), &CompactRecorder::new(), device)
             .map_err(|e| {
-                format!(
-                    "cannot reload the best model from {}: {e}",
-                    out_dir.display()
-                )
+                crate::Error::checkpoint(out_dir, format!("cannot reload the best model: {e}"))
             })?;
     }
     Ok(network)
@@ -443,7 +442,7 @@ mod tests {
         network_config: ConsFormerConfig,
         training: TrainingConfig,
         out_dir: &Path,
-    ) -> Result<<ConsFormerConfig as NetworkConfig<Autodiff<NdArray>>>::N, String> {
+    ) -> crate::Result<<ConsFormerConfig as NetworkConfig<Autodiff<NdArray>>>::N> {
         type ADBackend = Autodiff<NdArray>;
         let device = NdArrayDevice::default();
         train_model::<ADBackend, ConsFormerConfig, _, _, _, ConsFormerLoss, _, _>(
@@ -536,7 +535,8 @@ mod tests {
             .with_num_epochs(10)
             .with_initial_weights(Some(out_dir.join("nowhere")));
         let error = train(&problems, network_config, training, &out_dir).unwrap_err();
-        assert!(error.contains("nowhere"), "{error}");
+        assert!(matches!(error, crate::Error::Checkpoint { .. }), "{error}");
+        assert!(error.to_string().contains("nowhere"), "{error}");
         std::fs::remove_dir_all(&out_dir).ok();
     }
 

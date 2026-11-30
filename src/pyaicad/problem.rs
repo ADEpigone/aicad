@@ -161,13 +161,11 @@ impl PyProblem {
         if duration.iter().any(|&p| p < 0) {
             return Err(PyValueError::new_err("duration: a duration is negative"));
         }
-        Disjunctive::check_precedences(jobs, &precedences)
-            .map_err(|reason| PyValueError::new_err(format!("precedences: {reason}")))?;
+        Disjunctive::check_precedences(jobs, &precedences)?;
         let setup_times = match setup_times {
             None => None,
             Some((rows, relaxation)) => {
-                Disjunctive::check_setup_times(jobs, &rows)
-                    .map_err(|reason| PyValueError::new_err(format!("setup_times: {reason}")))?;
+                Disjunctive::check_setup_times(jobs, &rows)?;
                 let relaxation = SetupRelaxation::from_name(&relaxation).ok_or_else(|| {
                     PyValueError::new_err(format!(
                         "setup_relaxation: unknown relaxation {relaxation:?}, expected one of {}",

@@ -53,16 +53,13 @@ fn split_train_validation(
 fn prepare_checkpoint_dir(
     checkpoint_dir: &Path,
     network_config: &ConsFormerConfig,
-) -> Result<(), String> {
-    std::fs::create_dir_all(checkpoint_dir).map_err(|e| {
-        format!(
-            "failed to create the checkpoint directory {}: {e}",
-            checkpoint_dir.display()
-        )
-    })?;
+) -> crate::Result<()> {
+    std::fs::create_dir_all(checkpoint_dir)
+        .map_err(|e| crate::Error::io("create the checkpoint directory", checkpoint_dir, e))?;
+    let config_file = checkpoint_dir.join("config.json");
     network_config
-        .save(checkpoint_dir.join("config.json"))
-        .map_err(|e| format!("failed to save the network configuration: {e}"))
+        .save(&config_file)
+        .map_err(|e| crate::Error::io("save the network configuration to", config_file, e))
 }
 
 /// Trains ConsFormer on `problems` with the classical loss, on the best device found. See
@@ -74,7 +71,7 @@ pub fn train_consformer(
     training_config: TrainingConfig,
     destroy: Option<Arc<dyn DestroyOperator>>,
     checkpoint_dir: &Path,
-) -> Result<(), String> {
+) -> crate::Result<()> {
     dispatch_backend!(
         training,
         train_consformer_on,
@@ -102,7 +99,7 @@ pub fn train_consformer_on<B: AutodiffBackend>(
     training_config: TrainingConfig,
     destroy: Option<Arc<dyn DestroyOperator>>,
     checkpoint_dir: &Path,
-) -> Result<(), String> {
+) -> crate::Result<()> {
     prepare_checkpoint_dir(checkpoint_dir, &network_config)?;
 
     let (all_problems, problems, validation_problems) =
@@ -152,7 +149,7 @@ pub fn train_consformer_mdd(
     bp_tolerance: f64,
     gumbel_scale: f32,
     checkpoint_dir: &Path,
-) -> Result<(), String> {
+) -> crate::Result<()> {
     dispatch_backend!(
         training,
         train_consformer_mdd_on,
@@ -188,8 +185,10 @@ pub fn train_consformer_mdd(
 ///
 /// # Errors
 ///
-/// If `bp_tolerance` or `gumbel_scale` is negative or not finite, or if the checkpoint directory
-/// cannot be prepared.
+/// [`Error::InvalidArgument`](crate::Error::InvalidArgument) if `bp_tolerance` or `gumbel_scale` is
+/// negative or not finite, [`Error::Io`](crate::Error::Io) if the checkpoint directory cannot be
+/// prepared, and [`Error::Checkpoint`](crate::Error::Checkpoint) if the initial weights cannot be
+/// loaded.
 #[allow(clippy::too_many_arguments)]
 pub fn train_consformer_mdd_on<B: AutodiffBackend>(
     device: B::Device,
@@ -203,17 +202,17 @@ pub fn train_consformer_mdd_on<B: AutodiffBackend>(
     bp_tolerance: f64,
     gumbel_scale: f32,
     checkpoint_dir: &Path,
-) -> Result<(), String> {
+) -> crate::Result<()> {
     if !bp_tolerance.is_finite() || bp_tolerance < 0.0 {
-        return Err(format!(
-            "the tolerance of belief propagation must be finite and non-negative, got \
+        return Err(crate::Error::invalid_argument(format!(
+            "bp_tolerance: the tolerance of belief propagation must be finite and non-negative, got \
              {bp_tolerance}"
-        ));
+        )));
     }
     if !gumbel_scale.is_finite() || gumbel_scale < 0.0 {
-        return Err(format!(
-            "the Gumbel scale must be finite and non-negative, got {gumbel_scale}"
-        ));
+        return Err(crate::Error::invalid_argument(format!(
+            "gumbel_scale: must be finite and non-negative, got {gumbel_scale}"
+        )));
     }
     prepare_checkpoint_dir(checkpoint_dir, &network_config)?;
 

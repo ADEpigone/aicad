@@ -82,7 +82,7 @@ impl BeliefPropagationSearch {
 }
 
 impl SearchArchitecture for BeliefPropagationSearch {
-    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> Result<Box<dyn SearchState + 'a>, String> {
+    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> crate::Result<Box<dyn SearchState + 'a>> {
         // The constraints are compiled over the alphabet that covers the values of the batch.
         let domain_size = MddRepair::domain_size_covering(problems);
         let repair = MddRepair::new(

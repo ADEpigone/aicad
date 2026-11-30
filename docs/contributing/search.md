@@ -6,7 +6,8 @@ the list of solved problems. What a step does belongs to the **architecture**, w
 two small traits in `src/local_search/mod.rs`:
 
 - `SearchArchitecture::setup(problems)` builds the state of a search over a batch of problems, or
-  returns an error naming the restriction when the architecture cannot search them together.
+  returns an error naming the restriction when the architecture cannot search them together
+  (`aicad::Error::IncompatibleProblems`, or `InvalidArgument` for a problem it refuses alone).
 - `SearchState::step(problems, assignments, pending, rng)` performs one iteration: it destroys and
   repairs the assignments of the rows flagged in `pending` and leaves the others as they are.
   `solved` and `retain` let it free per-row data; both do nothing by default.

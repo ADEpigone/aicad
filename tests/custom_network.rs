@@ -71,14 +71,14 @@ impl<B: Backend> Batch<B> for ToyBatch<B> {
         values.chunks(width).map(<[isize]>::to_vec).collect()
     }
 
-    fn check_problems(problems: &[Arc<Problem>]) -> Result<(), String> {
+    fn check_problems(problems: &[Arc<Problem>]) -> aicad::Result<()> {
         // The toy reads rectangular tensors: the problems must have as many variables.
         let n = problems[0].number_variables();
         match problems.iter().find(|p| p.number_variables() != n) {
-            Some(p) => Err(format!(
+            Some(p) => Err(aicad::Error::incompatible_problems(format!(
                 "the toy network needs {n} variables in every problem, found {}",
                 p.number_variables()
-            )),
+            ))),
             None => Ok(()),
         }
     }
@@ -229,12 +229,11 @@ struct Solve {
 }
 
 impl InferenceJob for Solve {
-    type Output = Result<usize, String>;
+    type Output = aicad::Result<usize>;
 
     fn run<B: Backend>(self, device: B::Device) -> Self::Output {
         ToyBatch::<B>::check_problems(&self.problems)?;
-        let (_, network) = load_network::<B, ToyConfig>(&self.dir, &self.problems, &device)
-            .map_err(|e| e.to_string())?;
+        let (_, network) = load_network::<B, ToyConfig>(&self.dir, &self.problems, &device)?;
         let config =
             SolveConfig::default()
                 .with_iteration_limit(50)
@@ -268,6 +267,6 @@ fn a_network_from_another_crate_trains_loads_and_searches() {
         problems: problems(3),
         dir: dir.clone(),
     });
-    assert_eq!(solved, Ok(3));
+    assert_eq!(solved.unwrap(), 3);
     std::fs::remove_dir_all(dir).ok();
 }

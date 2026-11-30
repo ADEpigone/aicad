@@ -108,7 +108,7 @@ pub trait SearchArchitecture {
     ///
     /// Returns an error naming the restriction when the architecture cannot search these problems
     /// together.
-    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> Result<Box<dyn SearchState + 'a>, String>;
+    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> crate::Result<Box<dyn SearchState + 'a>>;
 }
 
 /// The state of a search over a batch of problems, one row per problem still in the batch. The
@@ -227,7 +227,7 @@ impl LocalSearch {
         budget: Budget,
         seed: u64,
         progress: Option<&indicatif::ProgressBar>,
-    ) -> Result<Vec<Solution>, String> {
+    ) -> crate::Result<Vec<Solution>> {
         if problems.is_empty() {
             return Ok(Vec::new());
         }
@@ -326,7 +326,7 @@ pub fn run_batched(
     batch_size: Option<usize>,
     budget: Budget,
     seed: u64,
-) -> Result<Vec<Solution>, String> {
+) -> crate::Result<Vec<Solution>> {
     let batch_size = batch_size.unwrap_or(problems.len()).max(1);
     let batches: Vec<&[Arc<Problem>]> = problems.chunks(batch_size).collect();
     log::info!(
@@ -403,16 +403,21 @@ fn log_status_counts(label: &str, solutions: &[Solution]) {
 ///
 /// # Errors
 ///
-/// When `problems` is empty, when the checkpoint is missing for a neural architecture or given to
-/// one that has no network, when it cannot be loaded, or when the architecture cannot search these
-/// problems together.
+/// - [`Error::InvalidArgument`](crate::Error::InvalidArgument) when `problems` is empty, or when
+///   the checkpoint is missing for a neural architecture or given to one that has no network.
+/// - [`Error::Checkpoint`](crate::Error::Checkpoint) when the checkpoint cannot be loaded.
+/// - The error of [`SearchArchitecture::setup`], typically
+///   [`Error::IncompatibleProblems`](crate::Error::IncompatibleProblems), when the architecture
+///   cannot search these problems together.
 pub fn solve(
     problems: &[Arc<Problem>],
     config: &SolveConfig,
     checkpoint_dir: Option<&Path>,
-) -> Result<Vec<Solution>, String> {
+) -> crate::Result<Vec<Solution>> {
     if problems.is_empty() {
-        return Err("local search: there are no problems to solve".to_string());
+        return Err(crate::Error::invalid_argument(
+            "problems: there are no problems to solve",
+        ));
     }
     let seed = config
         .seed
@@ -420,10 +425,10 @@ pub fn solve(
     match &config.search {
         SearchConfig::BeliefPropagation(search) => {
             if checkpoint_dir.is_some() {
-                return Err(
-                    "the belief-propagation search uses no network: do not give a checkpoint"
-                        .to_string(),
-                );
+                return Err(crate::Error::invalid_argument(
+                    "checkpoint_dir: the belief-propagation search uses no network, do not give \
+                     a checkpoint",
+                ));
             }
             let engine = LocalSearch::new(Box::new(BeliefPropagationSearch::new(search)));
             run_batched(&engine, problems, config.batch_size, config.budget, seed)
@@ -468,7 +473,7 @@ mod tests {
         fn setup<'a>(
             &'a self,
             _problems: &[Arc<Problem>],
-        ) -> Result<Box<dyn SearchState + 'a>, String> {
+        ) -> crate::Result<Box<dyn SearchState + 'a>> {
             Ok(Box::new(IdleState { counter: &self.0 }))
         }
     }

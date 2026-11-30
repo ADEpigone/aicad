@@ -1025,6 +1025,7 @@ fn check_precedences_accepts_a_diamond_and_reports_the_reason() {
     assert!(
         Disjunctive::check_precedences(3, &[(0, 1), (1, 0)])
             .unwrap_err()
+            .to_string()
             .contains("cycle")
     );
 }
@@ -1360,11 +1361,17 @@ fn random_setup(rng: &mut Lcg, n: usize) -> Matrix {
 fn a_matrix_of_the_wrong_shape_is_refused() {
     assert!(Disjunctive::check_setup_times(2, &[vec![0, 1], vec![1, 0]]).is_ok());
     assert!(Disjunctive::check_setup_times(0, &[]).is_ok());
-    let rows = Disjunctive::check_setup_times(3, &[vec![0; 3], vec![0; 3]]).unwrap_err();
+    let rows = Disjunctive::check_setup_times(3, &[vec![0; 3], vec![0; 3]])
+        .unwrap_err()
+        .to_string();
     assert!(rows.contains("2 rows for 3 jobs"), "{rows}");
-    let row = Disjunctive::check_setup_times(2, &[vec![0, 1], vec![1]]).unwrap_err();
+    let row = Disjunctive::check_setup_times(2, &[vec![0, 1], vec![1]])
+        .unwrap_err()
+        .to_string();
     assert!(row.contains("row 1"), "{row}");
-    let negative = Disjunctive::check_setup_times(2, &[vec![0, -1], vec![1, 0]]).unwrap_err();
+    let negative = Disjunctive::check_setup_times(2, &[vec![0, -1], vec![1, 0]])
+        .unwrap_err()
+        .to_string();
     assert!(
         negative.contains("from job 0 to job 1 is negative"),
         "{negative}"
@@ -1374,7 +1381,9 @@ fn a_matrix_of_the_wrong_shape_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "Disjunctive: row 1 of the setup times has 1 entries for 2 jobs")]
+#[should_panic(
+    expected = "Disjunctive: setup_times: row 1 of the setup times has 1 entries for 2 jobs"
+)]
 fn the_constructor_refuses_a_ragged_matrix() {
     let mut problem = Problem::default();
     let vars = problem.add_variables(2, vec![0, 1]);

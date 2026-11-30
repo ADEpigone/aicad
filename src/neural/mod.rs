@@ -161,7 +161,7 @@ pub trait Batch<B: Backend>: Clone + Send + Sync + std::fmt::Debug + 'static {
     /// Whether `problems` can be handled together by this kind of batch: the requirement of the
     /// architecture on the problems it reads (for instance that they all have the same variables).
     /// Returns a message explaining what is wrong when they cannot.
-    fn check_problems(problems: &[Arc<Problem>]) -> Result<(), String>;
+    fn check_problems(problems: &[Arc<Problem>]) -> crate::Result<()>;
 
     /// Builds the batch for `assignments` (shape `(problems.len(), number_vars)`) at inference
     /// time, where `destroy_mask` holds 1 for the variables to re-predict and 0 for the others.
@@ -198,22 +198,34 @@ pub fn load_network<B, NC>(
     checkpoint_dir: &Path,
     problems: &[Arc<Problem>],
     device: &B::Device,
-) -> Result<(NC, NC::N), Box<dyn std::error::Error>>
+) -> crate::Result<(NC, NC::N)>
 where
     B: Backend,
     NC: NetworkConfig<B> + Config + Clone,
     NC::N: Module<B>,
 {
     // First, loads the config from the checkpoint
-    let config: NC = NC::load(checkpoint_dir.join("config.json"))?;
+    let config_file = checkpoint_dir.join("config.json");
+    let config: NC = NC::load(&config_file).map_err(|e| {
+        crate::Error::checkpoint(&config_file, format!("cannot read the configuration: {e}"))
+    })?;
     // Inits the network from the config and loads the weights.
     // The network initialisation is responsible for initiating problem-specific network's
     // component. For example, in ConsFormer, the variables positions are used in the positional
     // embedding. See each architecture's doc for further comment.
-    let network = config.clone().init(problems, device).load_file(
-        checkpoint_dir.join("weights"),
-        &CompactRecorder::new(),
-        device,
-    )?;
+    let weights = checkpoint_dir.join("weights");
+    let network = config
+        .clone()
+        .init(problems, device)
+        .load_file(&weights, &CompactRecorder::new(), device)
+        .map_err(|e| {
+            crate::Error::checkpoint(
+                &weights,
+                format!(
+                    "cannot load the weights: {e} (expected `weights.mpk`, trained with this \
+                     network configuration)"
+                ),
+            )
+        })?;
     Ok((config, network))
 }
