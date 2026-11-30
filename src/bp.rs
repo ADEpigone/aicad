@@ -109,6 +109,13 @@
 //! paths that give it another value have weight zero: the evidence restricts what the other
 //! variables of the constraint can say.
 //!
+//! An MDD whose variables are all decided takes no part in the rounds. Its messages go to the
+//! variables of its scope, which are all decided; step 2 leaves the marginal of a decided variable
+//! at its one-hot prior, and step 3 makes it send that prior whatever the MDDs say. Nothing such an
+//! MDD computes is ever read, so leaving it out changes no number. In a step of the local search
+//! only the freed variables are not decided, and only the constraints that touch one of them take
+//! part: on graph colouring with 30% of the variables freed, about half of the constraints.
+//!
 //! # Design notes
 //!
 //! - **The prior is permanent.** Pesant's baseline resets every marginal to uniform at each round,
@@ -468,6 +475,9 @@ struct Workspace {
     /// Where the distribution of each variable is in `priors`, `marginals`, `updated` and
     /// `log_marginals`.
     var_values: Pieces,
+    /// Whether each MDD has a variable that is not decided. The others are left out of the
+    /// rounds (see "Decided variables" in the module documentation).
+    active: Vec<bool>,
     /// The slots of each variable, MDD after MDD and layer after layer: `var_slots[var_slot_start
     /// [v] .. var_slot_start[v + 1]]`.
     var_slots: Vec<usize>,
@@ -526,12 +536,15 @@ impl Workspace {
         self.slot_var.clear();
         self.slot_mdd.clear();
         self.slot_values.clear();
+        self.active.clear();
         self.messages.clear();
         let mut slots_of_var = vec![0usize; num_vars + 1];
         for (mdd_index, mdd) in mdds.iter().enumerate() {
             self.first_slot.push(self.slot_var.len());
+            let mut active = false;
             for layer in 0..mdd.number_decisions() {
                 let var = mdd.decision_at_layer(layer).0;
+                active |= !decided[var];
                 self.slot_var.push(var);
                 self.slot_mdd.push(mdd_index);
                 self.slot_values.push(probs[var].len());
@@ -540,6 +553,7 @@ impl Workspace {
                     .extend_from_slice(&self.priors[self.var_values.get(var)]);
                 slots_of_var[var + 1] += 1;
             }
+            self.active.push(active);
         }
         self.first_slot.push(self.slot_var.len());
         self.beliefs.clear();
@@ -600,8 +614,12 @@ impl Workspace {
     fn round(&mut self, mdds: &[CompiledConstraint], decided: &[bool]) -> f64 {
         // Every constraint computes its local beliefs for every variable in its scope from this
         // round's messages, in one combined forward-backward pass each.
+        // An MDD whose variables are all decided is skipped: its beliefs would only reach the
+        // decided variables, which do not read them.
         for (mdd_index, mdd) in mdds.iter().enumerate() {
-            self.local_beliefs(mdd_index, mdd);
+            if self.active[mdd_index] {
+                self.local_beliefs(mdd_index, mdd);
+            }
         }
 
         // Reset every variable's marginal to its prior, then accumulate every MDD's local belief.
@@ -1009,6 +1027,32 @@ mod tests {
             ),
             large_call
         );
+    }
+
+    #[test]
+    fn an_mdd_over_decided_variables_only_changes_nothing() {
+        // x != y with x and y free, and y2 != z over decided variables: the second constraint
+        // says nothing to anyone, with or without it the marginals are the same.
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(4, vec![0, 1, 2]);
+        not_equals(&mut problem, vars[0], vars[1]);
+        not_equals(&mut problem, vars[2], vars[3]);
+        let problem = Arc::new(problem);
+        let mdds: Vec<CompiledConstraint> = problem
+            .iter_constraints()
+            .map(|c| build_mdd(problem.clone(), &[c]))
+            .collect();
+        let probs = vec![
+            vec![0.6, 0.3, 0.1],
+            vec![0.5, 0.2, 0.3],
+            vec![0.2, 0.2, 0.6],
+            vec![0.1, 0.8, 0.1],
+        ];
+        let assignment = [ValueIndex(0), ValueIndex(0), ValueIndex(1), ValueIndex(1)];
+        let decided = [false, false, true, true];
+        let both = belief_propagation(&mdds, &probs, &assignment, &decided, 3);
+        let first = belief_propagation(&mdds[..1], &probs, &assignment, &decided, 3);
+        assert_eq!(both, first);
     }
 
     #[test]
