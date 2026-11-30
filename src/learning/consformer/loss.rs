@@ -44,7 +44,7 @@ impl Penalty {
         } else if any.is::<AllDifferent>() {
             // When the scope covers the domain every value must appear (e.g. Sudoku); with a
             // smaller scope only "no duplicates" is meaningful.
-            if constraint.iter_scope().count() == domain_size {
+            if constraint.scope().len() == domain_size {
                 Some(Self::Permutation)
             } else {
                 Some(Self::Pairwise)
@@ -108,7 +108,12 @@ impl<B: Backend> Loss<B, ConsFormerBatch<B>> for ConsFormerLoss {
                         c.name()
                     );
                 };
-                let scope: Vec<i64> = c.iter_scope().map(|v| sample_offset + v.0 as i64).collect();
+                let scope: Vec<i64> = c
+                    .scope()
+                    .iter()
+                    .copied()
+                    .map(|v| sample_offset + v.0 as i64)
+                    .collect();
                 groups
                     .entry((penalty, scope.len()))
                     .or_default()

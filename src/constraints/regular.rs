@@ -279,8 +279,8 @@ impl Constraint for Regular {
         self.layer_in_scope[layer / 64] & (1 << (layer % 64)) != 0
     }
 
-    fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_> {
-        Box::new(self.variables.iter().copied())
+    fn scope(&self) -> &[VariableIndex] {
+        &self.variables
     }
 
     fn is_satisfied(&self, assignment: &[isize]) -> bool {
@@ -899,10 +899,7 @@ mod test_regular {
     #[test]
     fn scope_and_name() {
         let (_, vars, constraint) = build(&vec![dom(2); 3], &[2, 0], &no_two_ones(), 0, &[0]);
-        assert_eq!(
-            constraint.iter_scope().collect::<Vec<_>>(),
-            vec![vars[2], vars[0]]
-        );
+        assert_eq!(constraint.scope().to_vec(), vec![vars[2], vars[0]]);
         assert_eq!(constraint.name(), "Regular");
     }
 

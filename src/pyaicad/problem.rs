@@ -243,7 +243,9 @@ impl PyProblem {
 
     fn constraint_scope(&self, constraint: usize) -> Vec<usize> {
         self.inner[ConstraintIndex(constraint)]
-            .iter_scope()
+            .scope()
+            .iter()
+            .copied()
             .map(|v| v.0)
             .collect()
     }

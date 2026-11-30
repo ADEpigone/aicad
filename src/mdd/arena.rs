@@ -340,7 +340,7 @@ fn compute_constraint_order(
     constraint: ConstraintIndex,
     ordering: &OrderingHeuristic,
 ) -> Vec<VariableIndex> {
-    let scope: Vec<VariableIndex> = problem[constraint].iter_scope().collect();
+    let scope: Vec<VariableIndex> = problem[constraint].scope().to_vec();
     let owned: Vec<Box<dyn Constraint>> = vec![problem[constraint].clone()];
     let order = ordering.get_order(problem, &scope);
     enforce_precedence_order(order, &owned)
@@ -426,7 +426,7 @@ pub fn compile_constraints(
         .map(|c| {
             let label = problem[c].name();
 
-            for variable in problem[c].iter_scope() {
+            for &variable in problem[c].scope() {
                 for value in problem[variable].iter_domain() {
                     assert!(
                         value >= 0 && (value as usize) < domain_size,
@@ -639,11 +639,11 @@ mod tests {
                 usize::MAX,
                 usize::MAX,
             );
-            let declared: Vec<_> = problem[constraint].iter_scope().collect();
+            let declared: Vec<_> = problem[constraint].scope().to_vec();
             reordered += usize::from(compiled.order != declared);
             let mut order = compiled.order.clone();
             order.sort();
-            let mut scope: Vec<_> = problem[constraint].iter_scope().collect();
+            let mut scope: Vec<_> = problem[constraint].scope().to_vec();
             scope.sort();
             assert_eq!(order, scope, "{}", problem[constraint].name());
             assert_eq!(compiled.number_layers(), scope.len() + 1);

@@ -429,7 +429,7 @@ impl Compiler {
         let mut in_scope = vec![false; problem.number_variables()];
         let mut scope = vec![];
         for constraint in constraints {
-            for variable in constraint.iter_scope() {
+            for &variable in constraint.scope() {
                 if !in_scope[*variable] {
                     scope.push(variable);
                     in_scope[*variable] = true;

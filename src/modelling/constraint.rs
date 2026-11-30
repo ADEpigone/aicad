@@ -39,7 +39,7 @@ pub trait Constraint: DeepSizeOf + DynClone + Send + Sync {
     /// True if the variable branched at `layer` is in the scope of the constraint.
     fn is_layer_in_scope(&self, layer: usize) -> bool;
     /// The variables of the scope, in the order in which the constraint reads them.
-    fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_>;
+    fn scope(&self) -> &[VariableIndex];
     /// True if the constraint holds on `assignment`, which gives a value for every variable of
     /// the problem, indexed by variable. This is the specification of the constraint.
     fn is_satisfied(&self, assignment: &[isize]) -> bool;

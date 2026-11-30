@@ -101,10 +101,8 @@ impl std::hash::Hash for NotEqualsProperty {
 /// it is compiled into an MDD.
 #[derive(Clone, deepsize::DeepSizeOf)]
 pub struct NotEquals {
-    /// The first variable.
-    x: VariableIndex,
-    /// The second variable.
-    y: VariableIndex,
+    /// The scope `[x, y]`: the first variable, then the second.
+    scope: [VariableIndex; 2],
     /// Map each value in the union of the domains of `x` and `y` to a bit.
     val_to_bit: Arc<FxHashMap<isize, usize>>,
     /// Layer of variable `x`, set to `usize::MAX` until `update_variable_ordering` is called.
@@ -135,8 +133,7 @@ impl NotEquals {
                 .collect(),
         );
         Self {
-            x,
-            y,
+            scope: [x, y],
             val_to_bit,
             layer_x: usize::MAX,
             layer_y: usize::MAX,
@@ -152,10 +149,10 @@ impl Constraint for NotEquals {
     fn update_variable_ordering(&mut self, order: &[VariableIndex]) {
         // Two independent `if`s, not `else if`: when `x == y` both layers must be set.
         for (layer, &variable) in order.iter().enumerate() {
-            if variable == self.x {
+            if variable == self.scope[0] {
                 self.layer_x = layer;
             }
-            if variable == self.y {
+            if variable == self.scope[1] {
                 self.layer_y = layer;
             }
         }
@@ -169,14 +166,14 @@ impl Constraint for NotEquals {
         layer == self.layer_x || layer == self.layer_y
     }
 
-    fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_> {
-        Box::new([self.x, self.y].into_iter())
+    fn scope(&self) -> &[VariableIndex] {
+        &self.scope
     }
 
     fn is_satisfied(&self, assignment: &[isize]) -> bool {
         // `assignment` is indexed by variable index and must cover both variables, otherwise
         // this panics on the out-of-range index.
-        assignment[*self.x] != assignment[*self.y]
+        assignment[*self.scope[0]] != assignment[*self.scope[1]]
     }
 
     fn name(&self) -> &'static str {
@@ -246,7 +243,7 @@ impl Propagator for NotEquals {
     ) -> bool {
         // `x != x` has no solution: every edge of its layer is invalid. The sets cannot see this,
         // since there is no second variable to compare against.
-        if self.x == self.y {
+        if self.scope[0] == self.scope[1] {
             return true;
         }
 
@@ -409,7 +406,7 @@ mod test_not_equals {
     fn scope_and_structural_key() {
         let (problem, x, y) = pair(vec![0, 1], vec![0, 1]);
         let ne = NotEquals::new(x, y, &problem);
-        assert_eq!(ne.iter_scope().collect::<Vec<_>>(), vec![x, y]);
+        assert_eq!(ne.scope().to_vec(), vec![x, y]);
         assert_eq!(ne.structural_key(&problem), ConstraintShapeKey::NotEquals);
     }
 

@@ -66,7 +66,7 @@ impl OrderingHeuristic {
                     if problem[candidate].domain_size() == 1 {
                         order.push(candidate);
                         for constraint in problem[candidate].iter_constraints() {
-                            for linked_variable in problem[constraint].iter_scope() {
+                            for &linked_variable in problem[constraint].scope() {
                                 scores[linked_variable.0] += 1;
                             }
                         }
@@ -89,7 +89,7 @@ impl OrderingHeuristic {
                     let selected = candidates[best_index];
                     order.push(selected);
                     for constraint in problem[selected].iter_constraints() {
-                        for linked_variable in problem[constraint].iter_scope() {
+                        for &linked_variable in problem[constraint].scope() {
                             scores[linked_variable.0] += 1;
                         }
                     }

@@ -431,7 +431,7 @@ fn brute_force(problem: &Problem, constraints: &[ConstraintIndex]) -> Vec<Vec<is
 fn scope_of(problem: &Problem, constraints: &[ConstraintIndex]) -> Vec<usize> {
     let mut scope: Vec<usize> = constraints
         .iter()
-        .flat_map(|&c| problem[c].iter_scope().map(|v| v.0))
+        .flat_map(|&c| problem[c].scope().iter().copied().map(|v| v.0))
         .collect();
     scope.sort_unstable();
     scope.dedup();
@@ -536,7 +536,12 @@ fn shrink(
 
 /// A constraint as the reports show it: its kind and its scope.
 fn describe(problem: &Problem, constraint: ConstraintIndex) -> String {
-    let scope: Vec<usize> = problem[constraint].iter_scope().map(|v| v.0).collect();
+    let scope: Vec<usize> = problem[constraint]
+        .scope()
+        .iter()
+        .copied()
+        .map(|v| v.0)
+        .collect();
     format!("{} on {scope:?}", problem[constraint].name())
 }
 

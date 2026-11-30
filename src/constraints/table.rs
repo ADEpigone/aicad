@@ -448,8 +448,8 @@ impl Constraint for Table {
         self.layer_in_scope[layer / 64] & (1 << (layer % 64)) != 0
     }
 
-    fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_> {
-        Box::new(self.variables.iter().copied())
+    fn scope(&self) -> &[VariableIndex] {
+        &self.variables
     }
 
     fn is_satisfied(&self, assignment: &[isize]) -> bool {

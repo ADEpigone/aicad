@@ -258,8 +258,8 @@ impl Constraint for Gcc {
         self.layer_in_scope[layer / 64] & (1 << (layer % 64)) != 0
     }
 
-    fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_> {
-        Box::new(self.variables.iter().copied())
+    fn scope(&self) -> &[VariableIndex] {
+        &self.variables
     }
 
     fn is_satisfied(&self, assignment: &[isize]) -> bool {
@@ -690,7 +690,7 @@ mod test_gcc {
         let vars = problem.add_variables(3, dom(5));
         // Declared out of order: the key sorts them by value.
         let constraint = Gcc::new(vars.clone(), vec![(2, 0, 1), (0, 1, 1)]);
-        assert_eq!(constraint.iter_scope().collect::<Vec<_>>(), vars);
+        assert_eq!(constraint.scope().to_vec(), vars);
         assert_eq!(constraint.name(), "GCC");
         assert_eq!(
             constraint.structural_key(&problem),

@@ -190,8 +190,8 @@ impl Constraint for Among {
         self.layer_in_scope[layer / 64] & (1 << (layer % 64)) != 0
     }
 
-    fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_> {
-        Box::new(self.variables.iter().copied())
+    fn scope(&self) -> &[VariableIndex] {
+        &self.variables
     }
 
     fn is_satisfied(&self, assignment: &[isize]) -> bool {
@@ -520,7 +520,7 @@ mod test_among {
         let mut problem = Problem::default();
         let vars = problem.add_variables(3, dom(5));
         let among = Among::new(vars.clone(), set(&[4, 1, 3]), 1, 2);
-        assert_eq!(among.iter_scope().collect::<Vec<_>>(), vars);
+        assert_eq!(among.scope().to_vec(), vars);
         assert_eq!(among.name(), "Among");
         assert_eq!(
             among.structural_key(&problem),

@@ -330,8 +330,8 @@ impl Constraint for AllDifferent {
         self.layer_in_scope[layer / 64] & (1 << (layer % 64)) != 0
     }
 
-    fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_> {
-        Box::new(self.variables.iter().copied())
+    fn scope(&self) -> &[VariableIndex] {
+        &self.variables
     }
 
     fn is_satisfied(&self, assignment: &[isize]) -> bool {
@@ -679,7 +679,7 @@ mod test_all_diff {
     fn scope_name_and_structural_key() {
         let (problem, vars) = full(&[dom(2), dom(2), dom(2)]);
         let ad = AllDifferent::new(vars.clone(), &problem);
-        assert_eq!(ad.iter_scope().collect::<Vec<_>>(), vars);
+        assert_eq!(ad.scope().to_vec(), vars);
         assert_eq!(ad.name(), "AllDifferent");
         assert_eq!(
             ad.structural_key(&problem),

@@ -57,7 +57,7 @@ impl Problem {
         constraint: Box<dyn Constraint + Send + Sync>,
     ) -> ConstraintIndex {
         let ret = ConstraintIndex(self.constraints.len());
-        for variable in constraint.iter_scope() {
+        for &variable in constraint.scope() {
             if variable.0 >= self.variables.len() {
                 panic!(
                     "the {} constraint has variable {} in its scope, but the problem has only {} variables: add the variables before the constraints",

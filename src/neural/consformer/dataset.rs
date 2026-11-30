@@ -40,7 +40,7 @@ use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 
 use crate::destroy::DestroyOperator;
-use crate::modelling::{Problem, VariableIndex};
+use crate::modelling::Problem;
 use crate::neural::Batch;
 
 use super::ConsFormerInputs;
@@ -75,9 +75,7 @@ fn consformer_mask_data(problem: &Problem) -> ConsFormerMaskData {
 
     // Each variable linked in the primal graph gets attention between them.
     for constraint in problem.iter_constraints() {
-        let scope = problem[constraint]
-            .iter_scope()
-            .collect::<Vec<VariableIndex>>();
+        let scope = problem[constraint].scope();
         for i in 0..scope.len() {
             let u = *scope[i];
             for v in scope.iter().skip(i + 1).copied() {

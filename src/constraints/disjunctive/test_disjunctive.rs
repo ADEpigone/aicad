@@ -262,7 +262,7 @@ fn scope_name_and_structural_key() {
         false,
         &problem,
     );
-    assert_eq!(c.iter_scope().collect::<Vec<_>>(), vars);
+    assert_eq!(c.scope().to_vec(), vars);
     assert_eq!(c.name(), "Disjunctive");
     assert_eq!(
         c.structural_key(&problem),

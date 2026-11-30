@@ -86,7 +86,9 @@ impl PyCompiler {
 
     fn constraint_scope(&self, constraint: usize) -> Vec<usize> {
         self.problem[ConstraintIndex(constraint)]
-            .iter_scope()
+            .scope()
+            .iter()
+            .copied()
             .map(|v| v.0)
             .collect()
     }
@@ -243,7 +245,9 @@ impl PyMdd {
 
     fn constraint_scope(&self, constraint: usize) -> Vec<usize> {
         self.mdd().problem()[ConstraintIndex(constraint)]
-            .iter_scope()
+            .scope()
+            .iter()
+            .copied()
             .map(|v| v.0)
             .collect()
     }

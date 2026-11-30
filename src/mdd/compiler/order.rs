@@ -87,7 +87,9 @@ impl Compiler {
             .iter()
             .map(|constraint| {
                 let scope_layers: Vec<usize> = constraint
-                    .iter_scope()
+                    .scope()
+                    .iter()
+                    .copied()
                     .map(|variable| layer_of[&variable])
                     .collect();
                 Some((

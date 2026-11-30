@@ -80,7 +80,7 @@ impl DestroyOperator for WorstDestroy {
         let mut unsat_per_variable = vec![0f64; problem.number_variables()];
         for c in problem.iter_constraints() {
             if !problem[c].is_satisfied(assignment) {
-                for v in problem[c].iter_scope() {
+                for &v in problem[c].scope() {
                     unsat_per_variable[v.0] += 1.0;
                 }
             }
@@ -132,7 +132,7 @@ impl DestroyOperator for RelatedDestroy {
 
         let total_scope: usize = problem
             .iter_constraints()
-            .map(|c| problem[c].iter_scope().count())
+            .map(|c| problem[c].scope().len())
             .sum();
         let avg_scope = (total_scope as f64 / m as f64).max(1.0);
 
@@ -146,7 +146,7 @@ impl DestroyOperator for RelatedDestroy {
         let mut destroyed = Vec::new();
         for c in problem.iter_constraints() {
             if rng.random_bool(p_constraint) {
-                for v in problem[c].iter_scope() {
+                for &v in problem[c].scope() {
                     if problem[v].domain_size() > 1 && !seen[v.0] {
                         seen[v.0] = true;
                         destroyed.push(v.0);
@@ -188,7 +188,9 @@ impl UnitDestroy {
                 .iter_constraints()
                 .map(|c| {
                     let mut scope: Vec<usize> = problem[c]
-                        .iter_scope()
+                        .scope()
+                        .iter()
+                        .copied()
                         .map(|v| v.0)
                         .filter(|&v| is_free(v))
                         .collect();

@@ -1246,7 +1246,7 @@ fn the_key_has_the_arity_of_the_scope() {
         let c = instance.constraint.as_ref();
         let key = c.structural_key(&problem);
         assert_eq!(key.arity(), instance.scope_len, "{}", instance.name);
-        assert_eq!(key.arity(), c.iter_scope().count(), "{}", instance.name);
+        assert_eq!(key.arity(), c.scope().len(), "{}", instance.name);
         // The key of a clone is the same key.
         assert_eq!(dyn_clone::clone_box(c).structural_key(&problem), key);
     }
@@ -1292,7 +1292,7 @@ fn the_scope_is_what_is_satisfied_reads() {
     // Changing a variable outside the scope never changes the answer.
     for instance in instances() {
         let c = instance.constraint.as_ref();
-        let scope: Vec<usize> = c.iter_scope().map(|v| v.0).collect();
+        let scope: Vec<usize> = c.scope().iter().copied().map(|v| v.0).collect();
         for t in assignments(&instance) {
             for outside in (0..instance.layers()).filter(|i| !scope.contains(i)) {
                 for &other in &instance.domains[outside] {
@@ -1309,7 +1309,7 @@ fn the_scope_is_what_is_satisfied_reads() {
 fn layers_in_scope_are_the_layers_of_the_scope_variables() {
     for instance in instances() {
         let c = instance.constraint.as_ref();
-        let scope: Vec<usize> = c.iter_scope().map(|v| v.0).collect();
+        let scope: Vec<usize> = c.scope().iter().copied().map(|v| v.0).collect();
         for layer in 0..instance.layers() {
             assert_eq!(
                 c.is_layer_in_scope(layer),
@@ -1371,8 +1371,8 @@ macro_rules! constraint_with_defaults {
             fn is_layer_in_scope(&self, _: usize) -> bool {
                 true
             }
-            fn iter_scope(&self) -> Box<dyn Iterator<Item = VariableIndex> + '_> {
-                Box::new(std::iter::empty())
+            fn scope(&self) -> &[VariableIndex] {
+                &[]
             }
             fn is_satisfied(&self, _: &[isize]) -> bool {
                 true
