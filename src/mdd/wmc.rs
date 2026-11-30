@@ -101,7 +101,13 @@
 //!
 //! *Degenerate case.* If no weight reaches layer $\ell + 1$ then $c_{\ell+1} = 0$: $\hat\alpha$
 //! and $\hat\beta$ are taken to be $0$ from there on (to avoid a division by zero),
-//! $\mathrm{WMC} = 0$, $\ln \mathrm{WMC} = -\infty$ and the gradient is zero.
+//! $\mathrm{WMC} = 0$, $\ln \mathrm{WMC} = -\infty$ and the gradient is zero. So is a subnormal
+//! $c_{\ell+1}$ (below `f64::MIN_POSITIVE`, about $2.2 \times 10^{-308}$): the backward pass and
+//! the gradient divide by it, and $1 / c_{\ell+1}$ would overflow to infinity. Since
+//! $\hat\alpha$ sums to one on each layer, $c_{\ell+1}$ is the share of the weight of the paths
+//! to layer $\ell$ that goes on to layer $\ell + 1$, and a share that small means that the
+//! labels have all but ruled the diagram out; belief propagation gets there when the constraints
+//! leave a variable no value they all accept.
 //!
 //! # Design notes
 //!
@@ -216,11 +222,16 @@ impl Passes {
                     next_alpha[flat.to(edge)] += mass * weights[flat.value(edge)];
                 }
             }
-            let total: f64 = next_alpha.iter().sum();
-            if total > 0.0 {
+            let mut total: f64 = next_alpha.iter().sum();
+            if total >= f64::MIN_POSITIVE {
                 for mass in next_alpha.iter_mut() {
                     *mass /= total;
                 }
+            } else {
+                // A subnormal total is taken as zero: its inverse, by which the backward pass and
+                // the gradient multiply, would overflow (see "Degenerate case").
+                next_alpha.fill(0.0);
+                total = 0.0;
             }
             self.scale.push(total);
         }
@@ -612,6 +623,24 @@ mod tests {
         assert_eq!(log_count, f64::NEG_INFINITY);
         assert_eq!(wmc(&mdd, &weights), 0.0);
         assert_eq!(gradient, vec![vec![0.0; 2]; 3]);
+    }
+
+    #[test]
+    fn a_subnormal_share_counts_as_no_weighted_path() {
+        let mut problem = Problem::default();
+        let vars = problem.add_variables(2, vec![0, 1]);
+        not_equals(&mut problem, vars[0], vars[1]);
+        let problem = Arc::new(problem);
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        let mdd = build_mdd(Arc::clone(&problem), &constraints);
+
+        // x = 0 for sure, and y = 1, the only value left to y, has a subnormal weight: the
+        // gradient would divide by it.
+        let by_variable = vec![vec![1.0, 0.0], vec![1.0, 1e-310]];
+        let weights = by_layer(&mdd, &by_variable);
+        let (log_count, gradient) = log_wmc_and_gradient(&mdd, &weights);
+        assert_eq!(log_count, f64::NEG_INFINITY);
+        assert_eq!(gradient, vec![vec![0.0; 2]; 2]);
     }
 
     #[test]
