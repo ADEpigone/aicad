@@ -51,8 +51,8 @@ impl From<&Solution> for PySolution {
     }
 }
 
-#[pyclass(from_py_object)]
-#[derive(Clone)]
+#[pyclass(from_py_object, eq, eq_int)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum PyStatus {
     Satisfiable,
     Unsatisfiable,
@@ -144,8 +144,8 @@ pub enum PySearch {
     },
     /// A trained network whose probabilities weight the paths of a relaxed MDD of the problem, of
     /// at most `width` nodes per layer, compiled in at most `max_passes` passes (`None`: to the
-    /// fix point) and within `compile_time_limit` seconds and `compile_node_limit` nodes. Needs
-    /// the `learning` feature to run.
+    /// fix point) and within `compile_time_limit` seconds and `compile_node_limit` nodes; the
+    /// logits are softened by `temperature`. Needs the `learning` feature to run.
     NeuralRelaxedMdd {
         destroy_kind: PyDestroyKind,
         destroy_fraction: f64,
@@ -153,6 +153,7 @@ pub enum PySearch {
         max_passes: Option<usize>,
         compile_time_limit: Option<f64>,
         compile_node_limit: Option<usize>,
+        temperature: f64,
     },
 }
 
@@ -209,9 +210,15 @@ impl TryFrom<&PySearch> for SearchConfig {
                 max_passes,
                 compile_time_limit,
                 compile_node_limit,
+                temperature,
             } => {
                 if *width == 0 || *max_passes == Some(0) {
                     return Err("width and max_passes must be at least 1".to_string());
+                }
+                if !(*temperature > 0.0 && temperature.is_finite()) {
+                    return Err(format!(
+                        "the temperature must be positive and finite, got {temperature}"
+                    ));
                 }
                 SearchConfig::NeuralRelaxedMdd(NeuralRelaxedMddSearchConfig {
                     destroy_kind: destroy_kind.into(),
@@ -222,6 +229,7 @@ impl TryFrom<&PySearch> for SearchConfig {
                         *compile_time_limit,
                         *compile_node_limit,
                     )?,
+                    temperature: *temperature,
                 })
             }
             #[cfg(not(feature = "learning"))]

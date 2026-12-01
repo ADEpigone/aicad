@@ -440,28 +440,38 @@ pub struct NeuralRelaxedMddSearchConfig {
     /// Bounds the compilation of each relaxed MDD. A compilation that reaches a limit keeps the
     /// diagram built so far, which is still a valid relaxation: see [`CompileLimits`].
     pub compile_limits: CompileLimits,
+    /// Temperature of the softmax that turns the logits of the network into the weights of the
+    /// values: above 1 it softens them, below 1 it sharpens them. Positive and finite.
+    pub temperature: f64,
 }
 
 impl Default for NeuralRelaxedMddSearchConfig {
+    /// The related destroy operator, freeing every variable: each step draws a whole path of the
+    /// diagram by the network's probabilities, at temperature 1.
     fn default() -> Self {
         Self {
-            destroy_kind: DestroyKind::default(),
+            destroy_kind: DestroyKind::Related,
             destroy_fraction: 1.0,
             width: 1,
             max_passes: usize::MAX,
             compile_limits: CompileLimits::new(),
+            temperature: 1.0,
         }
     }
 }
 
-/// The NeuralRelaxedMdd local search: a trained network whose probabilities weight the paths of a
-/// relaxed MDD of each problem, compiled once per batch. The freed variables are repaired along a
-/// path sampled in the diagram, and a diagram without any path proves its problem unsatisfiable.
+/// The NeuralRelaxedMdd local search: the paths of a relaxed MDD of each problem, compiled once
+/// per batch, are the space it moves in, and the probabilities of a trained network the
+/// distribution over them. Each step draws a path edge by edge, each edge in proportion to the
+/// probability of its value (see [`RelaxedMddRepair::repair`]). A diagram without any path proves
+/// its problem unsatisfiable, and a path of exact nodes is a solution, both before the first step.
 pub struct NeuralRelaxedMddSearch<B: Backend, Ba, N> {
     /// The network and destroy operator.
     core: Core<B, Ba, N>,
     /// Compiles the relaxed MDDs, and repairs along their paths.
     repair: RelaxedMddRepair,
+    /// Temperature of the softmax of the logits.
+    temperature: f64,
 }
 
 impl<B, Ba, N> NeuralRelaxedMddSearch<B, Ba, N>
@@ -472,7 +482,17 @@ where
 {
     /// Builds the search from its network and settings. Nothing depends on the problems being
     /// solved, so it can be reused across batches.
+    ///
+    /// # Panics
+    ///
+    /// If the temperature is not positive and finite, or if the width or the number of passes is
+    /// 0.
     pub fn new(network: N, config: &NeuralRelaxedMddSearchConfig, device: B::Device) -> Self {
+        assert!(
+            config.temperature > 0.0 && config.temperature.is_finite(),
+            "the temperature must be positive and finite, got {}",
+            config.temperature
+        );
         Self {
             core: Core {
                 network,
@@ -481,6 +501,7 @@ where
                 batch: PhantomData,
             },
             repair: RelaxedMddRepair::new(config.width, config.max_passes, config.compile_limits),
+            temperature: config.temperature,
         }
     }
 }
@@ -527,7 +548,7 @@ where
             .propose(problems, assignments, pending, rng);
         let seeds = row_seeds(problems.len(), rng);
         let [_, n, domain_width] = proposal.logits.dims();
-        let probs: Vec<f32> = softmax(proposal.logits, 2)
+        let probs: Vec<f32> = softmax(proposal.logits.div_scalar(self.search.temperature), 2)
             .into_data()
             .to_vec::<f32>()
             .expect("softmax output should be f32-convertible");

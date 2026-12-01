@@ -349,6 +349,7 @@ class PySearch:
             "max_passes",
             "compile_time_limit",
             "compile_node_limit",
+            "temperature",
         )
         @property
         def destroy_kind(self) -> PyDestroyKind: ...
@@ -362,6 +363,8 @@ class PySearch:
         def compile_time_limit(self) -> Optional[float]: ...
         @property
         def compile_node_limit(self) -> Optional[int]: ...
+        @property
+        def temperature(self) -> float: ...
         def __new__(
             cls,
             destroy_kind: PyDestroyKind,
@@ -370,6 +373,7 @@ class PySearch:
             max_passes: Optional[int],
             compile_time_limit: Optional[float],
             compile_node_limit: Optional[int],
+            temperature: float,
         ) -> "PySearch.NeuralRelaxedMdd": ...
 
 @final
