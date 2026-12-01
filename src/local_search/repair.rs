@@ -9,10 +9,11 @@
 //! over the decomposed MDDs of the problem, one per constraint, then takes the value of largest
 //! marginal or samples one.
 //!
-//! [`RelaxedMddRepair`] instead compiles one relaxed MDD of the whole problem, of bounded width,
-//! and samples a path of it, each edge weighted by the probability of its value: the freed
-//! variables take the values of the path, the others keep theirs (almost surely). A relaxed MDD
-//! holds every solution of its problem, so one without any path proves the problem
+//! [`RelaxedMddRepair`] instead samples the new assignment in a relaxed MDD of the whole problem,
+//! of bounded width. The diagram is the sampling space: its paths are the assignments the search
+//! may move to, every solution among them. The probabilities are the distribution over that
+//! space: each edge weighs the probability of its value, and a path is drawn edge by edge in
+//! proportion to those weights. A relaxed MDD without any path proves the problem
 //! unsatisfiable.
 //!
 //! # How it works
@@ -29,8 +30,8 @@
 //! [`RelaxedMddRepair::prepare`], and held for a batch by [`BatchRelaxedRepair`]. What a diagram
 //! settles is reported by [`BatchRelaxedRepair::proved`] before the search steps the problem: no
 //! solution when it has no path, a solution when it has a path of exact nodes. Otherwise each
-//! repair weights the layers with the probabilities of their variable (1 on the current value of
-//! a kept variable) and samples a path.
+//! repair weights the edges of each layer with the probabilities of the values of its variable,
+//! samples a path and writes its values into the assignment in place.
 //!
 //! # Design notes
 //!
@@ -39,8 +40,25 @@
 //!   make the result depend on the thread schedule. [`RelaxedMddRepair::repair`] samples its
 //!   path with the generator of its row too.
 //! - **A probability is never zero on the relaxed MDD.** A confident network gives some values a
-//!   probability that rounds to 0 in `f32`; a node whose edges all lead to such values would
-//!   leave nothing to sample, so each weight of a freed variable is at least a small floor.
+//!   probability that rounds to 0 in `f32`, and a network may give the variables it was not asked
+//!   to change a one-hot distribution on their current value; a node whose edges all lead to such
+//!   values would leave nothing to draw, so each weight is at least a small floor. The draw is
+//!   then uniform among the edges left.
+//! - **The diagram defines the space, the probabilities the distribution.** The repair does not
+//!   correct the probabilities, it only restricts them to the paths of the diagram: at each node,
+//!   the next value is drawn among the edges that leave it, in proportion to their probabilities.
+//!   How much the search explores is therefore set by the distribution: a softer one (a higher
+//!   temperature of the network's softmax) spreads the draws over more paths. The wider the
+//!   diagram, the fewer of its paths are not solutions.
+//! - **A kept variable keeps its value if the path still allows it.** At the layer of a variable
+//!   the destroy operator did not free, the path takes the edge of its current value when the
+//!   node reached has one, and otherwise draws among the edges left by their probabilities, as
+//!   for a free variable. The path is drawn from the root and not conditioned on the kept values,
+//!   so a free variable above can lead to such a node. With everything freed, the default, every
+//!   value is drawn.
+//! - **A repair allocates nothing per row.** The probabilities and the weights of the edges are
+//!   written into buffers kept per worker thread, and the path straight into the assignment. The
+//!   rows with nothing freed are skipped.
 //! - **Compiling a relaxed MDD is the costly part.** Its memory grows with the number of layers,
 //!   the width and the number of constraints, and a whole batch is compiled at once: wide
 //!   diagrams of large problems need small batches. [`RelaxedMddRepair`] bounds the number of
@@ -66,7 +84,7 @@ use crate::mdd::heuristics::{
 };
 use crate::mdd::{CompileLimits, CompiledConstraint, Compiler, Mdd, MddArena};
 use crate::modelling::{ConstraintIndex, Problem, ValueIndex, VariableIndex};
-use crate::sampling::{DecodeMode, argmax, sample_categorical_with, sample_solution_with};
+use crate::sampling::{DecodeMode, argmax, sample_categorical_with};
 
 /// The decomposed MDDs of a problem, one compiled constraint per constraint. The `Arc` is shared
 /// by the copies of the same problem in a batch.
@@ -148,9 +166,11 @@ pub struct RelaxedMddRepair {
 }
 
 impl RelaxedMddRepair {
-    /// The smallest weight a value of a free variable gets, so that every edge of the relaxed
-    /// MDD can still be sampled.
-    const MIN_WEIGHT: f64 = 1e-12;
+    /// The smallest weight a value gets, so that every edge of the relaxed MDD can still be
+    /// drawn: a confident network gives some values a probability that rounds to exactly 0 in
+    /// `f32`, and a network may give the variables it was not asked to change a one-hot
+    /// distribution on their current value.
+    pub const MIN_WEIGHT: f64 = 1e-12;
 
     /// A repair on relaxed MDDs of at most `width` nodes per layer, compiled in at most
     /// `max_passes` passes and within `limits`.
@@ -213,89 +233,99 @@ impl RelaxedMddRepair {
         prepare_distinct(problems, |problem| self.compile(problem))
     }
 
-    /// The next assignment of `problem`, given its `current` assignment and the `free` variables
-    /// the search may change: the other values are kept. `probability(variable, value)` is the
+    /// Repairs `assignment`, an assignment of `problem`, in place, with the values of a path of the
+    /// relaxed MDD in `prepared`, sampled with `rng`. `probability(variable, value)` is the
     /// probability of a raw value for a variable, over `0..domain_size`.
     ///
-    /// `rng` is meant to make the sampling reproducible, as in the BP search.
+    /// The path is drawn from the root, one layer at a time. At the layer of a variable of `free`,
+    /// the edge is drawn among those leaving the node, in proportion to the probabilities of their
+    /// values (each at least [`Self::MIN_WEIGHT`]). At the layer of a kept variable, the path takes
+    /// the edge of its current value if the node has one, and draws as for a free variable
+    /// otherwise.
     ///
-    /// Return `current` unchanged when nothing is free and when the problem is unsat.
-    /// If there exists an exact path, it is returned.
+    /// Does nothing when nothing is free or the diagram has no path.
     pub fn repair(
         &self,
         problem: &Problem,
-        prepared: Option<&PreparedRelaxedMdd>,
-        current: &[isize],
+        prepared: &PreparedRelaxedMdd,
+        assignment: &mut [isize],
         free: &[usize],
         rng: &mut StdRng,
         probability: impl Fn(usize, usize) -> f64,
-    ) -> Vec<isize> {
-        if free.is_empty() {
-            return current.to_vec();
+    ) {
+        let mdd = &prepared.mdd;
+        if free.is_empty() || mdd.is_unsat() {
+            return;
         }
-
-        let n = problem.number_variables();
-
-        // The opposite of `free` : those are the variables that are not destroyed.
-        let mut kept: Vec<bool> = vec![true; n];
-        for &v in free {
-            kept[v] = false;
-        }
-
-        let PreparedRelaxedMdd { mdd, .. } =
-            prepared.expect("The relaxed MDD repair expects its problem prepared before search");
-        let mut next = current.to_vec();
-
-        // A diagram without path, or with an exact one, settled its problem at setup (see
-        // `BatchRelaxedRepair::proved`): its row is never stepped.
-        if mdd.is_unsat() {
-            return next;
-        }
-
-        let mut probs: Vec<Vec<f64>> = Vec::with_capacity(n);
-        for (v, &current_value) in current.iter().enumerate() {
-            let variable = VariableIndex(v);
-
-            // We reconstruct the probability vector of the variable
-            // If it's to be kept, then we assign a probability of 1 to its raw value
-            // Otherwise we copy the probability provided.
-            let probs_v = problem[variable]
-                .iter_domain()
-                .map(|raw_value| {
-                    if kept[variable.0] {
-                        if raw_value == current_value {
-                            1.0
-                        } else {
-                            10e-9
-                        }
-                    } else {
-                        // A confident network gives some values a probability that rounds to
-                        // exactly 0 in f32. On a node whose edges all lead to such values,
-                        // `sample_solution` would have nothing to sample.
-                        probability(v, raw_value as usize).max(RelaxedMddRepair::MIN_WEIGHT)
+        RELAXED_SCRATCH.with_borrow_mut(|scratch| {
+            let RelaxedScratch {
+                is_free,
+                weights,
+                edge_weights,
+            } = scratch;
+            is_free.clear();
+            is_free.resize(problem.number_variables(), false);
+            for &variable in free {
+                is_free[variable] = true;
+            }
+            // The probabilities of the values of the variable of each layer, by value index.
+            let layers = mdd.number_layers() - 1;
+            if weights.len() < layers {
+                weights.resize_with(layers, Vec::new);
+            }
+            for (layer, row) in weights.iter_mut().enumerate().take(layers) {
+                let variable = mdd.decision_at_layer(layer);
+                row.clear();
+                row.extend(
+                    problem[variable]
+                        .iter_domain()
+                        .map(|value| probability(variable.0, value as usize).max(Self::MIN_WEIGHT)),
+                );
+            }
+            let mut node = mdd.root();
+            for (layer, row) in weights.iter().enumerate().take(layers) {
+                let variable = mdd.decision_at_layer(layer);
+                let current = assignment[variable.0];
+                let kept = (!is_free[variable.0])
+                    .then(|| {
+                        mdd.children(node)
+                            .find(|&(value, _)| problem[variable].value(value) == current)
+                    })
+                    .flatten();
+                let (value, to) = match kept {
+                    Some(edge) => edge,
+                    None => {
+                        edge_weights.clear();
+                        edge_weights.extend(mdd.children(node).map(|(value, _)| row[value.0]));
+                        let chosen = sample_categorical_with(edge_weights, rng);
+                        mdd.children(node)
+                            .nth(chosen)
+                            .expect("the index of an edge of the node")
                     }
-                })
-                .collect();
-            probs.push(probs_v);
-        }
-
-        // We then use the probabilities to get the weights as it is structured in the relaxed MDD:
-        // the row of a layer is the probability vector of the variable branched on there, so the
-        // kept variables stay (almost surely) on their current value.
-        let weights: Vec<Vec<f64>> = (0..mdd.number_layers() - 1)
-            .map(|layer| probs[mdd.decision_at_layer(layer).0].clone())
-            .collect();
-
-        // And use it to sample a path, which gives a new assignment to return.
-        let path = sample_solution_with(mdd, &weights, rng);
-        let (values, variables) = mdd.solution_from_path(&path);
-
-        for (&value, variable) in values.iter().zip(variables) {
-            next[variable.0] = value;
-        }
-
-        next
+                };
+                assignment[variable.0] = problem[variable].value(value);
+                node = to;
+            }
+        });
     }
+}
+
+/// The buffers of [`RelaxedMddRepair::repair`], kept between the calls of a worker thread so that
+/// a repair allocates nothing once they have grown.
+#[derive(Default)]
+struct RelaxedScratch {
+    /// Whether each variable of the problem is free.
+    is_free: Vec<bool>,
+    /// The probabilities of the values of each layer.
+    weights: Vec<Vec<f64>>,
+    /// The weights of the edges leaving the node being drawn from.
+    edge_weights: Vec<f64>,
+}
+
+thread_local! {
+    /// The buffers of the relaxed repairs run on this thread.
+    static RELAXED_SCRATCH: std::cell::RefCell<RelaxedScratch> =
+        std::cell::RefCell::new(RelaxedScratch::default());
 }
 
 /// A [`RelaxedMddRepair`] prepared for the rows of a batch: it owns the relaxed MDDs of every row
@@ -315,7 +345,8 @@ impl<'a> BatchRelaxedRepair<'a> {
         Self { repair, prepared }
     }
 
-    /// Repairs, in parallel, the variables each row of `destroyed` frees, in `assignments`.
+    /// Repairs, in parallel and in place, the variables each row of `destroyed` frees, in
+    /// `assignments`. A row with nothing freed (one that is not pending) is left untouched.
     /// `seeds` holds one seed per row for its sampling, and `probability(row, variable, value)`
     /// the probability of a raw value for a variable of a row.
     pub fn repair_rows(
@@ -326,27 +357,30 @@ impl<'a> BatchRelaxedRepair<'a> {
         seeds: &[u64],
         probability: impl Fn(usize, usize, usize) -> f64 + Sync,
     ) {
-        let next: Vec<Vec<isize>> = crate::utils::worker_pool().install(|| {
-            (0..problems.len())
-                .into_par_iter()
-                .map(|row| {
+        crate::utils::worker_pool().install(|| {
+            assignments
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(row, assignment)| {
+                    let Some(prepared) = self.prepared[row].as_deref() else {
+                        return;
+                    };
+                    if destroyed[row].is_empty() {
+                        return;
+                    }
                     let mut rng = StdRng::seed_from_u64(seeds[row]);
                     self.repair.repair(
                         &problems[row],
-                        self.prepared[row].as_deref(),
-                        &assignments[row],
+                        prepared,
+                        assignment,
                         &destroyed[row],
                         &mut rng,
                         |variable, value| probability(row, variable, value),
-                    )
-                })
-                .collect()
+                    );
+                });
         });
-
-        for (row, values) in assignments.iter_mut().zip(next) {
-            *row = values;
-        }
     }
+
     /// What the relaxed MDD of `row` proves: no solution when it has no path from the root to the
     /// sink (a relaxed MDD holds every solution of its problem), or a solution when a path of exact
     /// nodes was found in it. `None` once the row is solved, as nothing is kept for it then.
@@ -731,14 +765,108 @@ mod tests {
         // Without its exact path, the repair has to sample one in the diagram.
         Arc::get_mut(&mut prepared[0]).unwrap().exact_path = None;
 
-        let next = repair.repair(
+        let mut next = vec![0, 0, 0];
+        repair.repair(
             &problem,
-            Some(&*prepared[0]),
-            &[0, 0, 0],
+            &prepared[0],
+            &mut next,
             &[0, 1, 2],
             &mut StdRng::seed_from_u64(0),
             |_, _| 0.0,
         );
-        assert!(next.iter().all(|v| (0..3).contains(v)));
+        // The diagram is exact: whatever the weights, its paths are the solutions.
+        assert!(problem.is_solution(&next));
+    }
+
+    #[test]
+    fn a_kept_variable_without_an_edge_for_its_value_follows_its_probabilities() {
+        // Two variables over {0, 1, 2} that must differ, both at 0. The first variable of the
+        // diagram is freed, and its probabilities put it on 0: the second, kept, has no edge for
+        // 0 at the node reached, and takes 1 or 2 by its probabilities, which put it on 2.
+        let problem = clique_problem(2, 3);
+        let repair = relaxed(100);
+        let prepared = repair.prepare(std::slice::from_ref(&problem));
+        let first = prepared[0].mdd.decision_at_layer(0).0;
+        let second = 1 - first;
+        for seed in 0..20 {
+            let mut next = vec![0, 0];
+            repair.repair(
+                &problem,
+                &prepared[0],
+                &mut next,
+                &[first],
+                &mut StdRng::seed_from_u64(seed),
+                |variable, value| match (variable == first, value) {
+                    (true, 0) => 1.0,
+                    (true, _) => 0.0,
+                    (false, 2) => 0.999,
+                    (false, _) => 0.0005,
+                },
+            );
+            assert_eq!((next[first], next[second]), (0, 2), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_kept_variable_keeps_its_value_whenever_the_path_allows_it() {
+        // The same two variables, now at 1 and 0, the first freed and put on 1 by its
+        // probabilities: the second keeps 0, whatever its probabilities say, here one-hot on 2.
+        let problem = clique_problem(2, 3);
+        let repair = relaxed(100);
+        let prepared = repair.prepare(std::slice::from_ref(&problem));
+        let first = prepared[0].mdd.decision_at_layer(0).0;
+        let second = 1 - first;
+        for seed in 0..20 {
+            let mut next = vec![0, 0];
+            next[first] = 1;
+            repair.repair(
+                &problem,
+                &prepared[0],
+                &mut next,
+                &[first],
+                &mut StdRng::seed_from_u64(seed),
+                |variable, value| {
+                    f64::from(u8::from(value == if variable == first { 1 } else { 2 }))
+                },
+            );
+            assert_eq!((next[first], next[second]), (1, 0), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_kept_variable_one_hot_on_a_value_the_path_forbids_is_drawn_uniformly() {
+        // As in the first test, but the network gives the kept variable a one-hot distribution
+        // on its current value, 0, which the node reached does not allow: the floor of the
+        // weights leaves 1 and 2 equally likely, and both come up.
+        let problem = clique_problem(2, 3);
+        let repair = relaxed(100);
+        let prepared = repair.prepare(std::slice::from_ref(&problem));
+        let first = prepared[0].mdd.decision_at_layer(0).0;
+        let second = 1 - first;
+        let mut seen = [false; 3];
+        for seed in 0..40 {
+            let mut next = vec![0, 0];
+            repair.repair(
+                &problem,
+                &prepared[0],
+                &mut next,
+                &[first],
+                &mut StdRng::seed_from_u64(seed),
+                |_, value| f64::from(u8::from(value == 0)),
+            );
+            assert_eq!(next[first], 0);
+            seen[next[second] as usize] = true;
+        }
+        assert_eq!(seen, [false, true, true]);
+    }
+
+    #[test]
+    fn a_row_with_nothing_freed_is_left_as_it_is() {
+        let problems = vec![clique_problem(3, 3)];
+        let repair = relaxed(1);
+        let batch = BatchRelaxedRepair::new(&repair, &problems);
+        let mut assignments = vec![vec![0, 0, 0]];
+        batch.repair_rows(&problems, &mut assignments, &[vec![]], &[7], |_, _, _| 1.0);
+        assert_eq!(assignments, vec![vec![0, 0, 0]]);
     }
 }
