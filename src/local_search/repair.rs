@@ -26,11 +26,11 @@
 //! [`BatchRepair`] holds those for the rows of a batch and repairs all of them in parallel.
 //!
 //! The relaxed MDDs are prepared the same way, once per problem and in parallel, by
-//! [`RelaxedMddRepair::prepare`], and held for a batch by [`BatchRelaxedRepair`]. A problem whose
-//! diagram has no path is reported by [`BatchRelaxedRepair::unsatisfiable`] before the search
-//! steps it, and one whose diagram yields a solution at once is given that solution at its first
-//! repair. Otherwise each repair weights the layers with the probabilities of their variable (1
-//! on the current value of a kept variable) and samples a path.
+//! [`RelaxedMddRepair::prepare`], and held for a batch by [`BatchRelaxedRepair`]. What a diagram
+//! settles is reported by [`BatchRelaxedRepair::proved`] before the search steps the problem: no
+//! solution when it has no path, a solution when it has a path of exact nodes. Otherwise each
+//! repair weights the layers with the probabilities of their variable (1 on the current value of
+//! a kept variable) and samples a path.
 //!
 //! # Design notes
 //!
@@ -52,6 +52,8 @@ use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rayon::prelude::*;
+
+use super::Proved;
 
 use crate::bp::{BpRounds, belief_propagation};
 use crate::mdd::arena::{MddCompilationConfig, compile_constraints};
@@ -174,20 +176,13 @@ impl RelaxedMddRepair {
             kept[v] = false;
         }
 
-        let PreparedRelaxedMdd { mdd, exact_path } =
+        let PreparedRelaxedMdd { mdd, .. } =
             prepared.expect("The relaxed MDD repair expects its problem prepared before search");
         let mut next = current.to_vec();
 
-        // Before sampling the MDD, we check if there is either
-        // no s->t path at all, or if there is an exact one.
+        // A diagram without path, or with an exact one, settled its problem at setup (see
+        // `BatchRelaxedRepair::proved`): its row is never stepped.
         if mdd.is_unsat() {
-            return next;
-        }
-
-        if let Some(exact_path) = &exact_path {
-            for (v, &value) in exact_path.iter().enumerate() {
-                next[v] = value;
-            }
             return next;
         }
 
@@ -285,13 +280,15 @@ impl BatchRelaxedRepair {
             *row = values;
         }
     }
-    /// Whether the relaxed MDD of `row` has no path from the root to the sink. A relaxed MDD holds
-    /// every solution of its problem, so this proves the problem has none. `false` once the row
-    /// is solved, as nothing is kept for it then.
-    pub fn unsatisfiable(&self, row: usize) -> bool {
-        self.prepared[row]
-            .as_ref()
-            .is_some_and(|prepared| prepared.mdd.is_unsat())
+    /// What the relaxed MDD of `row` proves: no solution when it has no path from the root to the
+    /// sink (a relaxed MDD holds every solution of its problem), or a solution when a path of exact
+    /// nodes was found in it. `None` once the row is solved, as nothing is kept for it then.
+    pub fn proved(&self, row: usize) -> Option<Proved> {
+        let prepared = self.prepared[row].as_ref()?;
+        if prepared.mdd.is_unsat() {
+            return Some(Proved::Unsatisfiable);
+        }
+        prepared.exact_path.clone().map(Proved::Solution)
     }
 
     /// Frees what was compiled for the rows flagged in `solved`.
@@ -646,21 +643,27 @@ mod tests {
     }
 
     #[test]
-    fn the_relaxed_repair_reports_the_rows_whose_relaxed_mdd_has_no_path() {
+    fn the_relaxed_repair_proves_what_its_diagrams_settle() {
         // Four variables pairwise different over three values have no solution; the width is
-        // large enough for the diagram to be exact.
+        // large enough for the diagrams to be exact, so the other two problems have an exact path.
         let problems = vec![clique_problem(3, 3), clique_problem(4, 3)];
         let batch = BatchRelaxedRepair::new(RelaxedMddRepair::new(100), &problems);
-        assert!(!batch.unsatisfiable(0));
-        assert!(batch.unsatisfiable(1));
+        match batch.proved(0) {
+            Some(Proved::Solution(solution)) => assert!(problems[0].is_solution(&solution)),
+            other => panic!("expected a solution, got {other:?}"),
+        }
+        assert_eq!(batch.proved(1), Some(Proved::Unsatisfiable));
+        // A diagram of width 1 of a clique has no exact path, nor proves anything.
+        let batch = BatchRelaxedRepair::new(RelaxedMddRepair::new(1), &problems[..1]);
+        assert_eq!(batch.proved(0), None);
     }
 
     #[test]
-    fn a_solved_row_is_not_reported_unsatisfiable() {
+    fn a_solved_row_proves_nothing_any_more() {
         let problems = vec![clique_problem(4, 3)];
         let mut batch = BatchRelaxedRepair::new(RelaxedMddRepair::new(100), &problems);
         batch.solved(&[true]);
-        assert!(!batch.unsatisfiable(0));
+        assert_eq!(batch.proved(0), None);
     }
 
     #[test]

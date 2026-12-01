@@ -38,7 +38,6 @@ use burn::tensor::{Distribution, Int, Tensor};
 use rand::rngs::StdRng;
 
 use crate::destroy::{DestroyKind, DestroyOperator};
-use crate::local_search::repair::{BatchRelaxedRepair, RelaxedMddRepair};
 use crate::mdd::arena::MddCompilationConfig;
 use crate::modelling::Problem;
 use crate::modelling::Solution;
@@ -47,9 +46,9 @@ use crate::neural::{Batch, Network, load_network};
 use crate::sampling::DecodeMode;
 use crate::utils::tensor::{rows_to_tensor, to_rows};
 
-use super::repair::{BatchRepair, MddRepair};
+use super::repair::{BatchRelaxedRepair, BatchRepair, MddRepair, RelaxedMddRepair};
 use super::{
-    LocalSearch, SearchArchitecture, SearchConfig, SearchState, SolveConfig, destroy_rows,
+    LocalSearch, Proved, SearchArchitecture, SearchConfig, SearchState, SolveConfig, destroy_rows,
     row_seeds, run_batched,
 };
 use crate::bp::BpRounds;
@@ -548,8 +547,8 @@ where
         self.repair.retain(keep);
     }
 
-    fn unsatisfiable(&self, row: usize) -> bool {
-        self.repair.unsatisfiable(row)
+    fn proved(&self, row: usize) -> Option<Proved> {
+        self.repair.proved(row)
     }
 }
 
@@ -714,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn the_neural_relaxed_mdd_search_reports_an_unsatisfiable_problem_without_searching_it() {
+    fn the_neural_relaxed_mdd_search_reports_what_its_diagrams_prove_without_searching() {
         use crate::modelling::Status;
 
         // Both have four variables over three values: the first only needs three of them
@@ -743,7 +742,11 @@ mod tests {
 
         assert_eq!(solutions[1].status(), Status::Unsatisfiable);
         assert_eq!(solutions[1].iterations(), Some(0));
+        // The diagram of the first one is exact at this width: its exact path is a solution,
+        // reported without searching either.
         assert_eq!(solutions[0].status(), Status::Satisfiable);
+        assert_eq!(solutions[0].iterations(), Some(0));
+        assert!(problems[0].is_solution(solutions[0].assignment().unwrap()));
     }
 
     #[test]
