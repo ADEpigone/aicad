@@ -125,6 +125,13 @@
 //! again with a larger width continues from the diagram left by the previous call, so
 //! refining with growing widths and ending with `usize::MAX` gives an exact diagram.
 //!
+//! [`Compiler::refine_with`] and [`Compiler::refine_until`] also take limits on time and on the
+//! number of nodes, and a function asked whether to stop (see [`CompileLimits`]). They are
+//! checked after each layer of a sweep and after each propagation pass of `settle`, the points
+//! where the diagram is consistent. A refinement that stops there updates the relaxed flags of
+//! the layers it did not reach, then hands the diagram over as one that ran to its end would: a
+//! valid relaxation, cleaned.
+//!
 //! ## Exact and relaxed nodes
 //!
 //! A node is *exact* if every path that reaches it leads to the same state of the constraints

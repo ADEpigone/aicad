@@ -100,7 +100,22 @@ practical for small ones.
 :end-before: // [docs:end dot]
 ```
 
-## Memory
+## Limits
 
-An exact diagram can be too large to build, and nothing bounds the memory of an unbounded
-compilation. The next chapter shows how to bound the size of the diagram.
+An exact diagram can be too large to build: nothing else bounds the time and the memory of an
+exact refinement. `refine_with` takes a `CompileLimits`, built from `CompileLimits::new()` with
+`with_time_limit` and `with_node_limit` (a number of nodes rather than of bytes, so that the same
+program stops at the same point from one version of the crate to the next). When a limit is
+reached, the refinement stops, says why, and leaves the diagram it has built so far: a valid
+relaxation, in which every solution is still a path but some paths are not solutions.
+`Mdd::is_exact` tells, and refining again continues from there.
+
+```{literalinclude} ../../tests/rust_guide/compiling.rs
+:language: rust
+:start-after: // [docs:start limits]
+:end-before: // [docs:end limits]
+```
+
+`refine_until` also takes a function that is asked, between the same steps, whether to stop: a
+flag set by another thread, say. The Python bindings use it to stop on Ctrl-C. The next chapter
+shows how to bound the width of the diagram instead.

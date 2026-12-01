@@ -425,3 +425,152 @@ def test_an_iteration_limit_below_one_is_refused(bad):
         ac.Compiler(model).compile(max_passes=bad)
     with pytest.raises(ValueError, match="at least 1"):
         ac.Compiler(model).compile().refine(max_passes=bad)
+
+
+# --- limits and interruption --- #
+
+
+def all_different(n):
+    m = ac.Model()
+    x = m.int_vars(n, domain=range(n))
+    m.add(ac.all_different(x))
+    return m
+
+
+def test_limits_are_built_one_at_a_time():
+    limits = ac.CompileLimits()
+    assert (limits.time_limit, limits.node_limit) == (None, None)
+    both = limits.with_time_limit(2).with_node_limit(10)
+    assert (both.time_limit, both.node_limit) == (2.0, 10)
+    # Each builder returns new limits; the old ones are unchanged.
+    assert limits == ac.CompileLimits()
+    assert both.with_node_limit(20) == ac.CompileLimits(time_limit=2, node_limit=20)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: ac.CompileLimits().with_time_limit(0),
+        lambda: ac.CompileLimits().with_time_limit(-1),
+        lambda: ac.CompileLimits().with_time_limit(float("inf")),
+        lambda: ac.CompileLimits().with_node_limit(0),
+    ],
+)
+def test_invalid_limits_are_refused(build):
+    with pytest.raises(ValueError):
+        build()
+
+
+def test_limits_must_be_compile_limits():
+    with pytest.raises(TypeError):
+        ac.Compiler(all_different(3)).compile(limits=ac.Limits(time=1))
+
+
+def test_a_compilation_without_limits_runs_to_its_end():
+    mdd = ac.Compiler(all_different(5)).compile(limits=ac.CompileLimits().with_node_limit(10_000))
+    assert mdd.is_exact
+    assert mdd.stop_reason is None
+    assert mdd.count() == 120
+    assert repr(mdd).startswith("MDD(exact")
+
+
+def test_the_node_limit_returns_a_relaxation_that_refine_continues():
+    model = all_different(8)
+    mdd = ac.Compiler(model).compile(limits=ac.CompileLimits().with_node_limit(50))
+    assert mdd.stop_reason is ac.StopReason.NODE_LIMIT
+    assert not mdd.is_exact
+    assert sum(mdd.widths) < 256  # the exact diagram has 2^8 nodes
+    assert mdd.count() > 40320  # a relaxation: more paths than solutions
+    assert "stopped by node limit" in repr(mdd)
+    mdd.refine()
+    assert mdd.stop_reason is None
+    assert mdd.is_exact
+    assert mdd.count() == 40320
+
+
+def test_a_relaxed_compilation_can_be_limited_too():
+    model = all_different(8)
+    mdd = ac.Compiler(model).compile(width=20, limits=ac.CompileLimits().with_node_limit(30))
+    assert mdd.stop_reason is ac.StopReason.NODE_LIMIT
+    assert max(mdd.widths) <= 20
+    assert mdd.count() >= 40320
+
+
+def test_the_time_limit_stops_a_long_compilation():
+    import time
+
+    start = time.monotonic()
+    mdd = ac.Compiler(all_different(16)).compile(limits=ac.CompileLimits().with_time_limit(0.2))
+    elapsed = time.monotonic() - start
+    assert mdd.stop_reason is ac.StopReason.TIME_LIMIT
+    assert not mdd.is_exact
+    assert elapsed < 5  # the exact diagram, 2^16 nodes deep in splits, takes far longer
+
+
+def test_ctrl_c_stops_a_compilation():
+    import signal
+    import threading
+    import time
+
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("Python only handles signals in the main thread")
+    timer = threading.Timer(0.3, signal.raise_signal, args=(signal.SIGINT,))
+    start = time.monotonic()
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            ac.Compiler(all_different(18)).compile()
+    finally:
+        timer.cancel()
+    assert time.monotonic() - start < 3
+
+
+def test_ctrl_c_during_refine_leaves_a_valid_diagram():
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("Python only handles signals in the main thread")
+    model = all_different(18)
+    mdd = ac.Compiler(model).compile(width=1)
+    timer = threading.Timer(0.3, signal.raise_signal, args=(signal.SIGINT,))
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            mdd.refine()
+    finally:
+        timer.cancel()
+    assert mdd.stop_reason is ac.StopReason.INTERRUPTED
+    assert not mdd.is_exact
+    # Still a sound diagram: every solution is a path, so it counts at least 18! paths.
+    import math
+
+    assert mdd.count() >= math.factorial(18)
+    # Refining on works as for any diagram: here, up to a few more nodes.
+    nodes = sum(mdd.widths)
+    mdd.refine(limits=ac.CompileLimits().with_node_limit(nodes + 100))
+    assert mdd.stop_reason is ac.StopReason.NODE_LIMIT
+    assert sum(mdd.widths) > nodes
+
+
+def test_a_compilation_does_not_hold_the_gil():
+    import threading
+    import time
+
+    ticks = []
+    stop = threading.Event()
+
+    def ticker():
+        while not stop.is_set():
+            ticks.append(time.monotonic())
+            time.sleep(0.01)
+
+    thread = threading.Thread(target=ticker)
+    thread.start()
+    try:
+        ac.Compiler(all_different(16)).compile(limits=ac.CompileLimits().with_time_limit(0.5))
+    finally:
+        stop.set()
+        thread.join()
+    # The other thread kept running during the half second of compilation.
+    assert len(ticks) > 10

@@ -8,7 +8,8 @@
 //! sampling and belief propagation code.
 //!
 //! - [`Compiler`] builds a diagram from any subset of the constraints of a problem and refines it,
-//!   as many times as wanted and with growing widths if wanted.
+//!   as many times as wanted and with growing widths if wanted, within [`CompileLimits`] if
+//!   wanted.
 //! - [`Mdd`] is the compiled diagram, laid out for reading, which a [`Compiler`] hands out after
 //!   (or between) refinements; the compiler itself works on a structure of its own,
 //!   `LayeredMdd`, made to be changed.
@@ -62,6 +63,7 @@ pub(crate) mod diagram;
 pub(crate) mod edge;
 mod inspect;
 mod layered;
+mod limits;
 mod memory;
 pub(crate) mod node;
 
@@ -69,6 +71,8 @@ pub use arena::MddArena;
 pub use compiler::Compiler;
 pub use diagram::Mdd;
 pub(crate) use layered::LayeredMdd;
+pub(crate) use limits::Budget;
+pub use limits::{CompileLimits, StopReason};
 
 pub use arena::{CompiledConstraint, MddCompilationConfig, compile_constraints};
 pub(crate) use edge::Edge;

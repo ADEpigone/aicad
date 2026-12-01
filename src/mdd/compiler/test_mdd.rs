@@ -638,6 +638,211 @@ fn a_zero_pass_limit_is_refused() {
     all_different_compiler(3).refine(usize::MAX, 0);
 }
 
+/// Tests of the limits of `refine` (`refine_with`, `refine_until`): a refinement may stop after
+/// any of its checks, and must then leave a diagram that is sound, cleaned and flagged as a
+/// finished one is.
+mod limits {
+    use super::*;
+    use crate::constraints::{among, not_equals, sum};
+    use std::time::Duration;
+
+    /// The problems of these tests, with their solutions: `case` 0 mixes constraints of several
+    /// kinds over five variables in `0..4`; 1 is a sum over irregular domains whose settling
+    /// takes several propagation passes, so that a stop can happen inside it.
+    fn problem(case: usize) -> (Problem, Vec<Vec<isize>>) {
+        let mut problem = Problem::default();
+        let domains: Vec<Vec<isize>> = if case == 0 {
+            vec![(0..4).collect(); 5]
+        } else {
+            vec![
+                vec![-1, 3],
+                vec![-3, -2, -1, 0, 2, 3],
+                vec![-3, -2, -1, 1, 2, 3],
+            ]
+        };
+        let v: Vec<VariableIndex> = domains
+            .iter()
+            .map(|domain| problem.add_variable(domain.clone()))
+            .collect();
+        if case == 0 {
+            all_different(&mut problem, v[..4].to_vec());
+            not_equals(&mut problem, v[3], v[4]);
+            among(&mut problem, v.clone(), vec![0, 1], 2, 3);
+            sum(&mut problem, v[1..].to_vec(), 7);
+        } else {
+            sum(&mut problem, v, -5);
+        }
+        // Every assignment of the domains, by brute force.
+        let mut assignments: Vec<Vec<isize>> = vec![vec![]];
+        for domain in &domains {
+            assignments = assignments
+                .into_iter()
+                .flat_map(|prefix| {
+                    domain.iter().map(move |&value| {
+                        let mut next = prefix.clone();
+                        next.push(value);
+                        next
+                    })
+                })
+                .collect();
+        }
+        let solutions: Vec<Vec<isize>> = assignments
+            .into_iter()
+            .filter(|assignment| {
+                problem
+                    .iter_constraints()
+                    .all(|c| problem[c].is_satisfied(assignment))
+            })
+            .collect();
+        assert!(!solutions.is_empty());
+        (problem, solutions)
+    }
+
+    /// The compiler of every constraint of `problem`, not refined yet.
+    fn compiler_of(problem: Problem) -> Compiler {
+        let problem = Arc::new(problem);
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        Compiler::new(problem, CompilationHeuristic::default(), &constraints)
+    }
+
+    /// The checks a stopped refinement must pass: every solution is a path, nothing stale is
+    /// left, and the relaxed flags are those that recomputing them gives.
+    fn assert_handed_over(compiler: &mut Compiler, solutions: &[Vec<isize>], context: &str) {
+        for solution in solutions {
+            assert!(
+                is_a_path(&compiler.mdd, solution),
+                "{context}: the solution {solution:?} is not a path any more"
+            );
+        }
+        assert_eq!(compiler.mdd.stale_nodes, 0, "{context}: stale nodes left");
+        assert_eq!(compiler.mdd.stale_edges, 0, "{context}: stale edges left");
+        let flags = |compiler: &Compiler| -> Vec<Vec<bool>> {
+            compiler
+                .mdd
+                .nodes
+                .iter()
+                .map(|layer| layer.iter().map(|node| node.is_relaxed()).collect())
+                .collect()
+        };
+        let before = flags(compiler);
+        for layer in 0..compiler.mdd.nodes.len() {
+            compiler.update_exactness(layer);
+        }
+        assert_eq!(flags(compiler), before, "{context}: stale relaxed flags");
+    }
+
+    #[test]
+    fn without_limits_nothing_changes() {
+        for width in [2, 3, usize::MAX] {
+            let mut plain = compiler_of(problem(0).0);
+            plain.refine(width, usize::MAX);
+            let mut limited = compiler_of(problem(0).0);
+            let stopped = limited.refine_until(width, usize::MAX, &CompileLimits::new(), || false);
+            assert_eq!(stopped, None);
+            assert_eq!(plain.fingerprint(), limited.fingerprint(), "width {width}");
+            // Limits that are never reached change nothing either.
+            let mut generous = compiler_of(problem(0).0);
+            let limits = CompileLimits::new()
+                .with_node_limit(1_000_000)
+                .with_time_limit(Duration::from_secs(3600));
+            assert_eq!(generous.refine_with(width, usize::MAX, &limits), None);
+            assert_eq!(plain.fingerprint(), generous.fingerprint(), "width {width}");
+        }
+    }
+
+    #[test]
+    fn stopping_after_any_check_hands_over_a_sound_diagram_that_can_be_refined_on() {
+        for case in 0..2 {
+            let solutions = problem(case).1;
+            for width in [2, 3, usize::MAX] {
+                let mut stop_at = 1;
+                loop {
+                    let mut compiler = compiler_of(problem(case).0);
+                    let mut checks = 0;
+                    let stopped =
+                        compiler.refine_until(width, usize::MAX, &CompileLimits::new(), || {
+                            checks += 1;
+                            checks == stop_at
+                        });
+                    let context = format!("case {case}, width {width}, stopped at check {stop_at}");
+                    if stopped.is_none() {
+                        // Past the last check: the refinement ran to its end.
+                        assert!(stop_at > 1, "{context}: no check at all");
+                        break;
+                    }
+                    assert_eq!(stopped, Some(StopReason::Interrupted), "{context}");
+                    assert_handed_over(&mut compiler, &solutions, &context);
+                    // Refining on reaches an end as sound as a refinement that never stopped.
+                    compiler.refine(width, usize::MAX);
+                    assert_handed_over(&mut compiler, &solutions, &context);
+                    if width == usize::MAX {
+                        assert!(compiler.mdd().is_exact(), "{context}");
+                        assert_eq!(
+                            compiler.mdd().count_solutions(),
+                            BigUint::from(solutions.len()),
+                            "{context}"
+                        );
+                    }
+                    stop_at += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_node_limit_stops_an_exact_refinement_early() {
+        let mut compiler = all_different_compiler(8);
+        let limits = CompileLimits::new().with_node_limit(50);
+        let stopped = compiler.refine_with(usize::MAX, usize::MAX, &limits);
+        assert_eq!(stopped, Some(StopReason::NodeLimit));
+        // It stopped at the first check past the limit: one step over it at most, far from the
+        // 2^8 nodes of the exact diagram.
+        assert!(compiler.mdd.active_nodes > 50 && compiler.mdd.active_nodes < 256);
+        assert!(!compiler.mdd().is_exact());
+        assert!(compiler.mdd().count_solutions() > BigUint::from(40320u32));
+        // A limit above the size of the exact diagram is never reached.
+        let mut compiler = all_different_compiler(8);
+        let limits = CompileLimits::new().with_node_limit(256);
+        assert_eq!(compiler.refine_with(usize::MAX, usize::MAX, &limits), None);
+        assert!(compiler.mdd().is_exact());
+        assert_eq!(compiler.mdd().count_solutions(), BigUint::from(40320u32));
+    }
+
+    #[test]
+    fn a_time_limit_of_zero_stops_at_the_first_check() {
+        let mut compiler = all_different_compiler(6);
+        let limits = CompileLimits::new().with_time_limit(Duration::ZERO);
+        let stopped = compiler.refine_with(usize::MAX, usize::MAX, &limits);
+        assert_eq!(stopped, Some(StopReason::TimeLimit));
+        assert!(!compiler.mdd().is_exact());
+        assert!(compiler.mdd().count_solutions() >= BigUint::from(720u32));
+    }
+
+    #[test]
+    fn the_limits_are_checked_before_the_interrupt() {
+        let mut compiler = all_different_compiler(6);
+        let limits = CompileLimits::new().with_time_limit(Duration::ZERO);
+        assert_eq!(
+            compiler.refine_until(usize::MAX, usize::MAX, &limits, || true),
+            Some(StopReason::TimeLimit)
+        );
+    }
+
+    #[test]
+    fn refining_an_unsatisfiable_diagram_stops_for_no_limit() {
+        let mut compiler = unsatisfiable();
+        let limits = CompileLimits::new().with_time_limit(Duration::ZERO);
+        assert_eq!(compiler.refine_with(usize::MAX, usize::MAX, &limits), None);
+        assert!(compiler.mdd().is_exact());
+    }
+
+    #[test]
+    #[should_panic(expected = "the node limit must be at least 1")]
+    fn a_node_limit_of_zero_is_refused() {
+        let _ = CompileLimits::new().with_node_limit(0);
+    }
+}
+
 #[test]
 fn merging_does_not_read_removed_edges() {
     // Three variables with the domain {0, 1, 2}, and at least two of them take a value in

@@ -7,7 +7,7 @@ The three things you do with it:
   :func:`gcc`, :func:`regular`, :func:`table` and :func:`disjunctive`.
 * **Compile** it into a decision diagram: a :class:`Compiler` made for the model and its
   heuristics hands out an :class:`MDD`, as exact or as relaxed as you ask, to count, sample and
-  refine.
+  refine, within :class:`CompileLimits` if you want.
 * **Search** for solutions with :func:`local_search`, repairing with a trained network
   (:class:`NeuralPriorSearch`, :class:`NeuralPriorBPSearch`) or with belief propagation alone
   (:class:`BeliefPropagationSearch`).
@@ -33,7 +33,7 @@ from ._runtime import (
     version,
 )
 from .errors import AicadError, CheckpointError, FeatureUnavailableError, ModelError
-from .mdd import MDD, Compiler
+from .mdd import MDD, CompileLimits, Compiler, StopReason
 from .model import (
     Constraint,
     Model,
@@ -78,6 +78,8 @@ __all__ = [
     "disjunctive",
     # compiling
     "Compiler",
+    "CompileLimits",
+    "StopReason",
     "MDD",
     # searching
     "local_search",

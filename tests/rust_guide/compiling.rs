@@ -195,3 +195,36 @@ fn a_diagram_can_be_drawn_with_graphviz() {
     // [docs:end dot]
     assert!(dot.starts_with("digraph"));
 }
+
+#[test]
+fn limits_stop_a_refinement_and_leave_a_relaxation() {
+    // [docs:start limits]
+    use aicad::constraints::all_different;
+    use aicad::mdd::heuristics::CompilationHeuristic;
+    use aicad::mdd::{CompileLimits, Compiler, StopReason};
+    use std::time::Duration;
+
+    let mut problem = Problem::default();
+    let variables = problem.add_variables(10, (0..10).collect());
+    let constraint = all_different(&mut problem, variables);
+    let mut compiler = Compiler::new(
+        Arc::new(problem),
+        CompilationHeuristic::default(),
+        &[constraint],
+    );
+
+    let limits = CompileLimits::new()
+        .with_node_limit(500)
+        .with_time_limit(Duration::from_secs(10));
+    let stopped = compiler.refine_with(usize::MAX, usize::MAX, &limits);
+    let exact = compiler.mdd().is_exact();
+    println!("stopped by: {stopped:?}, exact: {exact}");
+
+    // No limit this time: on to the exact diagram.
+    compiler.refine(usize::MAX, usize::MAX);
+    println!("solutions: {}", compiler.mdd().count_solutions()); // 10!
+    // [docs:end limits]
+    assert_eq!(stopped, Some(StopReason::NodeLimit));
+    assert!(compiler.mdd().is_exact());
+    assert_eq!(compiler.mdd().count_solutions().to_string(), "3628800");
+}

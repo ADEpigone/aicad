@@ -193,6 +193,14 @@ impl Mdd {
         self.relaxed[self.node_id(node)]
     }
 
+    /// `true` if no node is relaxed: the paths are then exactly the solutions of the compiled
+    /// constraints. An unsatisfiable diagram is exact. A refinement to `max_width = usize::MAX`
+    /// that runs to its end gives an exact diagram; one stopped by a limit (see
+    /// [`CompileLimits`]) or by a width usually does not.
+    pub fn is_exact(&self) -> bool {
+        !self.relaxed.contains(&true)
+    }
+
     /// Number of variables branched on, which is the number of layers but the sink's.
     pub fn number_decisions(&self) -> usize {
         self.order.len()

@@ -11,14 +11,18 @@
 
 from __future__ import annotations
 
+import dataclasses
+import enum
+import math
 import operator
+from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Union
 
 from . import _core
 from .errors import ModelError
 from .model import Model, Var
 
-__all__ = ["Compiler", "MDD"]
+__all__ = ["Compiler", "CompileLimits", "MDD", "StopReason"]
 
 _USIZE_MAX = 2**64 - 1
 
@@ -57,6 +61,70 @@ def _passes(max_passes: Optional[int]) -> Optional[int]:
     if max_passes < 1:
         raise ValueError(f"max_passes must be at least 1, got {max_passes}")
     return max_passes
+
+
+@dataclass(frozen=True)
+class CompileLimits:
+    """Limits on one compilation or refinement: whichever is reached first stops it.
+
+    Built from no limit, one limit at a time:
+
+    >>> import pyaicad as ac
+    >>> limits = ac.CompileLimits().with_time_limit(10).with_node_limit(100_000)
+    >>> limits.time_limit, limits.node_limit
+    (10.0, 100000)
+
+    A compilation that reaches a limit stops and returns the diagram it has built so far. That
+    diagram is a valid relaxation: every solution is still a path, but some paths may not be
+    solutions, even without a ``width``. :attr:`MDD.is_exact` and :attr:`MDD.stop_reason` tell,
+    and :meth:`MDD.refine` continues from it.
+
+    The limits are checked between the steps of the compilation, which are never cut in the
+    middle: the time can go over by the length of one step, and the number of nodes by what one
+    step adds. Each call has its own limits: the time is counted from the start of the call.
+    """
+
+    time_limit: Optional[float] = None  #: wall-clock seconds
+    node_limit: Optional[int] = None  #: nodes of the whole diagram, the root and the sink included
+
+    def __post_init__(self) -> None:
+        if self.time_limit is not None:
+            time = float(self.time_limit)
+            if not (time > 0 and math.isfinite(time)):
+                raise ValueError(
+                    f"the time limit must be a positive number of seconds, got {self.time_limit!r}"
+                )
+            object.__setattr__(self, "time_limit", time)
+        if self.node_limit is not None:
+            nodes = operator.index(self.node_limit)
+            if nodes < 1:
+                raise ValueError(f"the node limit must be at least 1, got {self.node_limit!r}")
+            object.__setattr__(self, "node_limit", nodes)
+
+    def with_time_limit(self, seconds: float) -> "CompileLimits":
+        """The same limits, with at most ``seconds`` of wall-clock time."""
+        return dataclasses.replace(self, time_limit=seconds)
+
+    def with_node_limit(self, nodes: int) -> "CompileLimits":
+        """The same limits, with at most ``nodes`` nodes in the diagram."""
+        return dataclasses.replace(self, node_limit=nodes)
+
+
+class StopReason(str, enum.Enum):
+    """Why a compilation or a refinement stopped before its end (:attr:`MDD.stop_reason`)."""
+
+    TIME_LIMIT = "time limit"  #: the time limit of its :class:`CompileLimits` was reached
+    NODE_LIMIT = "node limit"  #: the diagram went over the node limit
+    INTERRUPTED = "interrupted"  #: Ctrl-C during :meth:`MDD.refine`, which raised ``KeyboardInterrupt``
+
+
+def _limit_arguments(limits: Optional[CompileLimits]) -> Any:
+    """The keyword arguments of the native compilation for ``limits``."""
+    if limits is None:
+        return {}
+    if not isinstance(limits, CompileLimits):
+        raise TypeError(f"limits must be a CompileLimits, got {type(limits).__name__}")
+    return {"time_limit": limits.time_limit, "node_limit": limits.node_limit}
 
 
 class Compiler:
@@ -108,12 +176,17 @@ class Compiler:
         """The model this compiler was made for, as it was then."""
         return self._model
 
-    def compile(self, width: Optional[int] = None, max_passes: Optional[int] = None) -> "MDD":
+    def compile(
+        self,
+        width: Optional[int] = None,
+        max_passes: Optional[int] = None,
+        limits: Optional[CompileLimits] = None,
+    ) -> "MDD":
         """A new diagram of the model.
 
         Without ``width`` the diagram is exact: its paths are exactly the solutions of the model.
         **An exact diagram can grow without bound and fill the memory**, so give a ``width`` for
-        models whose size you do not know.
+        models whose size you do not know, or ``limits``.
 
         With ``width``, the diagram is relaxed: no layer has more than ``width`` nodes, and every
         solution of the model is still a path, but some paths are not solutions.
@@ -122,6 +195,25 @@ class Compiler:
         once); by default it goes on until nothing more can be split. The later passes tighten a
         diagram little for what they cost, so a limit trades a looser diagram, still a valid
         relaxation, for time. At least 1.
+
+        ``limits`` bounds the time and the size of the compilation (see :class:`CompileLimits`).
+        When one is reached, the diagram built so far is returned: a valid relaxation, which
+        :attr:`MDD.stop_reason` explains and :meth:`MDD.refine` can continue.
+
+        The compilation can be stopped with Ctrl-C, which raises ``KeyboardInterrupt``. It does
+        not hold the GIL, so other threads run meanwhile; Python only handles Ctrl-C in the main
+        thread, so a compilation in another thread is stopped by ``limits`` only.
+
+        >>> import pyaicad as ac
+        >>> m = ac.Model()
+        >>> x = m.int_vars(8, domain=range(8))
+        >>> m.add(ac.all_different(x))
+        >>> mdd = ac.Compiler(m).compile(limits=ac.CompileLimits().with_node_limit(50))
+        >>> mdd.is_exact, mdd.stop_reason
+        (False, <StopReason.NODE_LIMIT: 'node limit'>)
+        >>> mdd.refine()
+        >>> mdd.is_exact, mdd.count()
+        (True, 40320)
         """
         if width is not None:
             width = operator.index(width)
@@ -134,6 +226,7 @@ class Compiler:
             pyordering=self._ordering,
             pymerge=self._merge,
             max_passes=max_passes,
+            **_limit_arguments(limits),
         )
         return MDD(self._model, native, width)
 
@@ -161,7 +254,8 @@ class MDD:
 
     @property
     def width(self) -> Optional[int]:
-        """The width bound it was compiled with, ``None`` for an exact diagram."""
+        """The width bound of its last compilation or refinement, ``None`` for none. A diagram
+        without a width bound is exact unless a limit stopped it: see :attr:`is_exact`."""
         return self._width
 
     @property
@@ -169,15 +263,24 @@ class MDD:
         """Whether the model is proved to have no solution. A relaxed diagram can prove it too."""
         return bool(self._native.is_unsat())
 
-    def refine(self, width: Optional[int] = None, max_passes: Optional[int] = None) -> None:
+    def refine(
+        self,
+        width: Optional[int] = None,
+        max_passes: Optional[int] = None,
+        limits: Optional[CompileLimits] = None,
+    ) -> None:
         """Tightens the diagram in place, up to ``width`` nodes per layer (``None``: exact).
 
         A diagram compiled with a small width can be refined step by step, each step keeping the
         solutions and removing paths that are not. Refining to a width below the current one
         merges nodes again, giving a looser diagram. Fails on a frozen diagram.
 
-        ``max_passes`` limits the passes of this refinement, as in :meth:`Compiler.compile`,
-        and is chosen at each call: many passes to a small width, then few to a large one.
+        ``max_passes`` and ``limits`` bound this refinement, as in :meth:`Compiler.compile`,
+        and are chosen at each call: many passes to a small width, then few to a large one.
+
+        Ctrl-C stops the refinement and raises ``KeyboardInterrupt``. The diagram is then left as
+        the refinement had made it, a valid relaxation, with :attr:`stop_reason`
+        :attr:`StopReason.INTERRUPTED`, and can be refined again.
         """
         if self.is_frozen:
             raise RuntimeError("this diagram is frozen and cannot be refined")
@@ -185,11 +288,30 @@ class MDD:
             width = operator.index(width)
             if width < 1:
                 raise ValueError(f"width must be at least 1, got {width}")
+        arguments = _limit_arguments(limits)
+        self._width = width
         self._native.refine(
             _USIZE_MAX if width is None else width,
             _USIZE_MAX if max_passes is None else _passes(max_passes),
+            **arguments,
         )
-        self._width = width
+
+    @property
+    def is_exact(self) -> bool:
+        """Whether the paths are exactly the solutions: no node of the diagram is relaxed.
+
+        A diagram compiled without ``width`` is exact, unless a limit stopped its compilation (see
+        :attr:`stop_reason`). One compiled with a ``width`` is usually not, but can be when the
+        width was large enough.
+        """
+        return bool(self._native.is_exact())
+
+    @property
+    def stop_reason(self) -> Optional[StopReason]:
+        """Why the last compilation or refinement of the diagram stopped before its end, or
+        ``None`` if it ran to its end."""
+        reason = self._native.stop_reason()
+        return None if reason is None else StopReason(reason)
 
     def freeze(self) -> "MDD":
         """Drops what only refining needs and keeps the diagram. Returns the diagram itself.
@@ -270,5 +392,12 @@ class MDD:
         return str(self._native.as_graphviz())
 
     def __repr__(self) -> str:
-        kind = "exact" if self._width is None else f"relaxed, width {self._width}"
-        return f"MDD({kind}, {self.num_layers} layers)"
+        if self.is_exact:
+            kind = "exact"
+        elif self._width is None:
+            kind = "relaxed"
+        else:
+            kind = f"relaxed, width {self._width}"
+        reason = self.stop_reason
+        stopped = "" if reason is None else f", stopped by {reason.value}"
+        return f"MDD({kind}{stopped}, {self.num_layers} layers)"

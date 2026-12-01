@@ -9,6 +9,8 @@ pub(super) struct Sweep {
     pub(super) split: bool,
     /// A layer had to be merged down to the width with a loss.
     pub(super) merged_lossily: bool,
+    /// The budget ran out after a layer: the sweep stopped there.
+    pub(super) stopped: Option<StopReason>,
 }
 
 /// What `refine` does after a sweep (see `Compiler::after_sweep`).
@@ -17,6 +19,8 @@ pub(super) enum AfterSweep {
     Continue,
     /// Nothing more to do: hand the diagram over.
     Stop,
+    /// The budget ran out while settling: hand the diagram over.
+    Stopped(StopReason),
     /// The constraints have no solution: the diagram has been cleared.
     Unsat,
 }
@@ -32,11 +36,48 @@ impl Compiler {
     /// to a small width with many passes, then to a large one with a few. The relaxed flags of the
     /// diagram are up to date when it returns.
     ///
+    /// [`refine_with`](Self::refine_with) also bounds the time and the size of the diagram.
+    ///
     /// # Panics
     ///
     /// - If `max_passes` is 0, which would make the call do nothing: do not call it instead.
     /// - If `max_width` is 0: a layer cannot be merged down to no node.
     pub fn refine(&mut self, max_width: usize, max_passes: usize) {
+        self.refine_until(max_width, max_passes, &CompileLimits::new(), || false);
+    }
+
+    /// [`refine`](Self::refine) within `limits`: stops as soon as one is reached, and returns
+    /// which one, or `None` if the refinement ran to its end. Stopped or not, the diagram is a
+    /// valid relaxation, cleaned and with its relaxed flags up to date, and refining it again
+    /// continues from there. See [`CompileLimits`].
+    ///
+    /// # Panics
+    ///
+    /// As [`refine`](Self::refine).
+    pub fn refine_with(
+        &mut self,
+        max_width: usize,
+        max_passes: usize,
+        limits: &CompileLimits,
+    ) -> Option<StopReason> {
+        self.refine_until(max_width, max_passes, limits, || false)
+    }
+
+    /// [`refine_with`](Self::refine_with), which also stops, with [`StopReason::Interrupted`], as
+    /// soon as `interrupt` returns `true`. It is called between the same steps as the limits are
+    /// checked, so it should be cheap: a flag set by another thread, say. The Python bindings use
+    /// it to stop on Ctrl-C.
+    ///
+    /// # Panics
+    ///
+    /// As [`refine`](Self::refine).
+    pub fn refine_until(
+        &mut self,
+        max_width: usize,
+        max_passes: usize,
+        limits: &CompileLimits,
+        mut interrupt: impl FnMut() -> bool,
+    ) -> Option<StopReason> {
         assert!(
             max_passes >= 1,
             "max_passes must be at least 1: with 0 passes `refine` would do nothing"
@@ -48,40 +89,64 @@ impl Compiler {
         // The diagram lent out describes the diagram as it is now, not as it is about to be.
         self.snapshot.take();
         if self.mdd.is_unsat() {
-            return;
+            return None;
         }
+        let mut budget = Budget::start(limits, &mut interrupt);
+        let mut stopped = None;
         let mut merged_lossily = false;
         let mut seen_fingerprints: HashSet<u64> = HashSet::default();
         seen_fingerprints.insert(self.fingerprint());
         for _ in 0..max_passes {
-            let Some(sweep) = self.sweep(max_width) else {
-                return; // Unsatisfiable: the diagram has been cleared.
+            let Some(sweep) = self.sweep(max_width, &mut budget) else {
+                return None; // Unsatisfiable: the diagram has been cleared.
             };
+            if sweep.stopped.is_some() {
+                stopped = sweep.stopped;
+                break;
+            }
             merged_lossily |= sweep.merged_lossily;
-            match self.after_sweep(sweep.split, merged_lossily, &mut seen_fingerprints) {
+            match self.after_sweep(
+                sweep.split,
+                merged_lossily,
+                &mut seen_fingerprints,
+                &mut budget,
+            ) {
                 AfterSweep::Continue => {}
                 AfterSweep::Stop => break,
-                AfterSweep::Unsat => return,
+                AfterSweep::Stopped(reason) => {
+                    stopped = Some(reason);
+                    break;
+                }
+                AfterSweep::Unsat => return None,
             }
         }
-        // Handover: the readers of a finished diagram walk its listed nodes and edges.
+        // Handover: the readers of a finished diagram walk its listed nodes and edges. A stopped
+        // refinement hands over the same way: its diagram is as valid as any other.
         self.force_clean();
         #[cfg(debug_assertions)]
         self.check_invariants();
+        stopped
     }
 
     /// One pass of `refine` over the layers between the root and the sink, from the top: in each
     /// layer that is not full, splits one node, propagates, merges back to `max_width` and
     /// compacts (see [`Compiler::refine_layer`]); then updates the relaxed flags of the layer,
-    /// which the next layers read. Returns what the pass did, or `None` if the diagram turned out
-    /// to be unsatisfiable (it is then cleared).
-    pub(super) fn sweep(&mut self, max_width: usize) -> Option<Sweep> {
+    /// which the next layers read. Checks `budget` after each layer, and stops there if it ran
+    /// out. Returns what the pass did, or `None` if the diagram turned out to be unsatisfiable (it
+    /// is then cleared).
+    pub(super) fn sweep<F: FnMut() -> bool>(
+        &mut self,
+        max_width: usize,
+        budget: &mut Budget<'_, F>,
+    ) -> Option<Sweep> {
         let mut sweep = Sweep {
             split: false,
             merged_lossily: false,
+            stopped: None,
         };
         let select_heuristic = self.select_heuristic;
-        for layer in 1..self.mdd.nodes.len() - 1 {
+        let last = self.mdd.nodes.len() - 1;
+        for layer in 1..last {
             // Inactive nodes of previous splits are dropped once per sweep, so the width check
             // counts the active ones.
             if self.mdd.number_active_nodes_in_layer(layer) != max_width
@@ -91,8 +156,17 @@ impl Compiler {
                 sweep.merged_lossily |= self.refine_layer(node, max_width)?;
             }
             self.update_exactness(layer);
+            // Between two layers the diagram is consistent: the place to stop. The flags of the
+            // layers below are then brought up to date as the rest of the sweep would have.
+            if let Some(reason) = budget.exceeded(self.mdd.active_nodes) {
+                sweep.stopped = Some(reason);
+                for below in layer + 1..last {
+                    self.update_exactness(below);
+                }
+                break;
+            }
         }
-        self.update_exactness(self.mdd.nodes.len() - 1);
+        self.update_exactness(last);
         // The split layers were compacted as they went; what filtering and merging left
         // elsewhere is collected here once it is a sizeable part of the diagram.
         self.clean();
@@ -142,19 +216,23 @@ impl Compiler {
     /// it goes on if settling gave a new diagram, which the fingerprint detects even when only
     /// properties changed, unless it was going in circles or a lossy merge happened (the diagram
     /// then keeps moving without settling).
-    pub(super) fn after_sweep(
+    pub(super) fn after_sweep<F: FnMut() -> bool>(
         &mut self,
         split: bool,
         merged_lossily: bool,
         seen_fingerprints: &mut HashSet<u64>,
+        budget: &mut Budget<'_, F>,
     ) -> AfterSweep {
         let cycled = split && !seen_fingerprints.insert(self.fingerprint());
         if split && !cycled {
             return AfterSweep::Continue;
         }
-        self.settle();
+        let stopped = self.settle(budget);
         if self.mdd.is_unsat() {
             return AfterSweep::Unsat;
+        }
+        if let Some(reason) = stopped {
+            return AfterSweep::Stopped(reason);
         }
         if cycled || merged_lossily || !seen_fingerprints.insert(self.fingerprint()) {
             AfterSweep::Stop
@@ -176,7 +254,15 @@ impl Compiler {
     /// It may tighten properties without removing a node or an edge, and tighter properties can
     /// make a node splittable again; so `refine` does not judge by the size of the diagram whether
     /// settling changed something, but by its fingerprint, which hashes the properties too.
-    pub(super) fn settle(&mut self) {
+    ///
+    /// `budget` is checked after each propagation pass: if it ran out, the passes stop there and
+    /// the rest (collapsing, cleaning, the flags) is done all the same, and the reason is
+    /// returned.
+    pub(super) fn settle<F: FnMut() -> bool>(
+        &mut self,
+        budget: &mut Budget<'_, F>,
+    ) -> Option<StopReason> {
+        let mut stopped = None;
         let active_edges = |compiler: &Self| -> usize {
             compiler
                 .mdd
@@ -191,9 +277,14 @@ impl Compiler {
             self.propagate_constraints();
             if self.lost_root_or_sink() {
                 self.unsat();
-                return;
+                return None;
             }
             if active_edges(self) == edges {
+                break;
+            }
+            // Between two passes the diagram is consistent, only looser than the fix point.
+            stopped = budget.exceeded(self.mdd.active_nodes);
+            if stopped.is_some() {
                 break;
             }
         }
@@ -204,12 +295,13 @@ impl Compiler {
         }
         if self.lost_root_or_sink() {
             self.unsat();
-            return;
+            return None;
         }
         self.clean();
         for layer in 0..self.mdd.nodes.len() {
             self.update_exactness(layer);
         }
+        stopped
     }
 
     /// Sets the relaxed flag of the nodes of `layer` from their top-down properties and the flags

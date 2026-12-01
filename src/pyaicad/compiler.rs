@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use num_bigint::BigUint;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -10,6 +11,77 @@ use crate::modelling::*;
 
 use super::heuristics::{PyMergeHeuristic, PyOrderingHeuristic, PySelectHeuristic};
 use super::problem::PyProblem;
+
+/// How often a refinement run from Python checks for Ctrl-C: often enough to stop at once to
+/// the eye, rarely enough that taking the GIL to check costs nothing.
+const SIGNAL_CHECK_PERIOD: Duration = Duration::from_millis(50);
+
+/// The limits given from Python: seconds and nodes, either may be absent.
+fn limits_of(time_limit: Option<f64>, node_limit: Option<usize>) -> PyResult<CompileLimits> {
+    let mut limits = CompileLimits::new();
+    if let Some(seconds) = time_limit {
+        let time = Duration::try_from_secs_f64(seconds).map_err(|_| {
+            PyValueError::new_err(format!(
+                "time_limit must be a non-negative number of seconds, got {seconds}"
+            ))
+        })?;
+        limits = limits.with_time_limit(time);
+    }
+    if let Some(nodes) = node_limit {
+        if nodes == 0 {
+            return Err(PyValueError::new_err(
+                "node_limit must be at least 1: every diagram has a node",
+            ));
+        }
+        limits = limits.with_node_limit(nodes);
+    }
+    Ok(limits)
+}
+
+/// Refines `compiler` within `limits` without holding the GIL, so that other Python threads run
+/// meanwhile, and stops on Ctrl-C: every [`SIGNAL_CHECK_PERIOD`] the refinement takes the GIL
+/// back for a moment and lets Python run its signal handlers. If one raises (`KeyboardInterrupt`
+/// for Ctrl-C), the refinement stops as for a limit, and the exception is returned. Python
+/// handles signals in its main thread only, so a refinement run from another thread is not
+/// stopped by Ctrl-C.
+fn refine_detached(
+    py: Python<'_>,
+    compiler: &mut Compiler,
+    max_width: usize,
+    max_passes: usize,
+    limits: &CompileLimits,
+) -> Result<Option<StopReason>, PyErr> {
+    let mut raised: Option<PyErr> = None;
+    let stopped = py.detach(|| {
+        let mut last_check = Instant::now();
+        compiler.refine_until(max_width, max_passes, limits, || {
+            if last_check.elapsed() < SIGNAL_CHECK_PERIOD {
+                return false;
+            }
+            last_check = Instant::now();
+            match Python::attach(|py| py.check_signals()) {
+                Ok(()) => false,
+                Err(error) => {
+                    raised = Some(error);
+                    true
+                }
+            }
+        })
+    });
+    match raised {
+        Some(error) => Err(error),
+        None => Ok(stopped),
+    }
+}
+
+/// A [`StopReason`] as Python names it (see `pyaicad.StopReason`).
+fn stop_reason_name(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::TimeLimit => "time limit",
+        StopReason::NodeLimit => "node limit",
+        StopReason::Interrupted => "interrupted",
+    }
+}
 
 #[pyclass(name = "Compiler")]
 pub struct PyCompiler {
@@ -29,26 +101,34 @@ impl PyCompiler {
     /// constraints to compile over; when omitted, all constraints are used. If `max_width` is
     /// given, the returned `Mdd` is immediately refined to that width; otherwise it is returned
     /// as the universe MDD with constraint propagation applied. `max_passes` limits the passes
-    /// of the fix-point loop of that refinement; it must be at least 1 and defaults to no limit.
+    /// of that refinement; it must be at least 1 and defaults to no limit. `time_limit` (seconds)
+    /// and `node_limit` bound it too: the refinement then stops early and the `Mdd` says why
+    /// (`stop_reason`). The refinement runs without the GIL and stops on Ctrl-C, which raises
+    /// `KeyboardInterrupt`.
     #[pyo3(signature = (constraints=None, max_width=None,
             pyordering=PyOrderingHeuristic::MinDomMaxLinked(),
             pymerge=PyMergeHeuristic::StateSimilarity,
             pyselect=PySelectHeuristic::Greedy,
-            max_passes=None))]
+            max_passes=None, time_limit=None, node_limit=None))]
+    #[allow(clippy::too_many_arguments)]
     fn compile(
         &self,
+        py: Python<'_>,
         constraints: Option<Vec<usize>>,
         max_width: Option<usize>,
         pyordering: PyOrderingHeuristic,
         pymerge: PyMergeHeuristic,
         pyselect: PySelectHeuristic,
         max_passes: Option<usize>,
+        time_limit: Option<f64>,
+        node_limit: Option<usize>,
     ) -> PyResult<PyMdd> {
         if max_passes == Some(0) {
             return Err(PyValueError::new_err(
                 "max_passes must be at least 1: with 0 passes the refinement would do nothing",
             ));
         }
+        let limits = limits_of(time_limit, node_limit)?;
         let ordering: OrderingHeuristic = pyordering.into();
         let merge = pymerge.into_heuristic(&self.problem);
         let select: SelectHeuristic = pyselect.into();
@@ -57,6 +137,8 @@ impl PyCompiler {
             None => self.problem.iter_constraints().collect(),
         };
 
+        // Building the diagram of width one is a single propagation over a diagram of one node
+        // per layer: short, so it is not interruptible. The refinement is.
         let mut compiler = Compiler::new(
             Arc::clone(&self.problem),
             CompilationHeuristic {
@@ -66,11 +148,19 @@ impl PyCompiler {
             },
             &constraints,
         );
-        if let Some(width) = max_width {
-            compiler.refine(width, max_passes.unwrap_or(usize::MAX));
-        }
+        let stopped = match max_width {
+            Some(width) => refine_detached(
+                py,
+                &mut compiler,
+                width,
+                max_passes.unwrap_or(usize::MAX),
+                &limits,
+            )?,
+            None => None,
+        };
         Ok(PyMdd {
             held: Held::Compiling(Box::new(compiler)),
+            stopped,
         })
     }
 
@@ -120,6 +210,8 @@ enum Held {
 #[pyclass]
 pub struct PyMdd {
     held: Held,
+    /// Why the last refinement stopped early, `None` if it ran to its end.
+    stopped: Option<StopReason>,
 }
 
 impl PyMdd {
@@ -135,22 +227,53 @@ impl PyMdd {
 #[pymethods]
 impl PyMdd {
     /// Refines this Mdd in place, allowing up to `max_width` nodes per layer and at most
-    /// `max_passes` passes of the fix-point loop (at least 1). Fails on a frozen Mdd.
-    fn refine(&mut self, max_width: usize, max_passes: usize) -> PyResult<()> {
+    /// `max_passes` passes of the fix-point loop (at least 1), within `time_limit` (seconds) and
+    /// `node_limit` if given. Fails on a frozen Mdd. Runs without the GIL and stops on Ctrl-C,
+    /// raising `KeyboardInterrupt`; the diagram is then left as the refinement had made it, a
+    /// valid relaxation, with the stop reason "interrupted".
+    #[pyo3(signature = (max_width, max_passes, time_limit=None, node_limit=None))]
+    fn refine(
+        &mut self,
+        py: Python<'_>,
+        max_width: usize,
+        max_passes: usize,
+        time_limit: Option<f64>,
+        node_limit: Option<usize>,
+    ) -> PyResult<()> {
         if max_passes == 0 {
             return Err(PyValueError::new_err(
                 "max_passes must be at least 1: with 0 passes the refinement would do nothing",
             ));
         }
+        let limits = limits_of(time_limit, node_limit)?;
         match &mut self.held {
             Held::Compiling(compiler) => {
-                compiler.refine(max_width, max_passes);
-                Ok(())
+                match refine_detached(py, compiler, max_width, max_passes, &limits) {
+                    Ok(stopped) => {
+                        self.stopped = stopped;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.stopped = Some(StopReason::Interrupted);
+                        Err(error)
+                    }
+                }
             }
             _ => Err(PyRuntimeError::new_err(
                 "this diagram is frozen: it was released from its compiler and cannot be refined",
             )),
         }
+    }
+
+    /// Why the last refinement stopped before its end: "time limit", "node limit" or
+    /// "interrupted", or `None` if it ran to its end.
+    fn stop_reason(&self) -> Option<&'static str> {
+        self.stopped.map(stop_reason_name)
+    }
+
+    /// Whether no node is relaxed: the paths are then exactly the solutions.
+    fn is_exact(&self) -> bool {
+        self.mdd().is_exact()
     }
 
     /// Takes the diagram out of its compilation: the constraints, their properties and the

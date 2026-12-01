@@ -96,7 +96,27 @@ small.add(ac.all_different(x))
 print(ac.Compiler(small).compile().to_dot()[:200], "...")
 ```
 
-## Memory
+## Limits and Ctrl-C
 
-An exact diagram can be too large to build, and nothing bounds the memory of an unbounded
-compilation. The next chapter shows how to bound the size of the diagram.
+An exact diagram can be too large to build: nothing else bounds the time and the memory of an
+exact compilation. {class}`~pyaicad.CompileLimits` bounds them, by a number of seconds and by a
+number of nodes. When a limit is reached, the compilation returns the diagram it has built so
+far: a valid relaxation, in which every solution is still a path but some paths are not solutions.
+{attr}`~pyaicad.MDD.is_exact` and {attr}`~pyaicad.MDD.stop_reason` tell, and
+{meth}`~pyaicad.MDD.refine` continues from it.
+
+```{code-cell} python
+permutations = ac.Model()
+x = permutations.int_vars(10, domain=range(10))
+permutations.add(ac.all_different(x))
+limited = ac.Compiler(permutations).compile(limits=ac.CompileLimits().with_node_limit(500))
+print(limited, "- exact:", limited.is_exact, "- stopped by:", limited.stop_reason)
+
+limited.refine()                          # no limit this time: on to the exact diagram
+print(limited, "- solutions:", limited.count())
+```
+
+A compilation or a refinement can also be stopped with Ctrl-C, which raises `KeyboardInterrupt`.
+They run without holding the GIL, so other Python threads keep running meanwhile; Python only
+handles Ctrl-C in its main thread, so a compilation run from another thread can only be stopped by
+its limits. The next chapter shows how to bound the width of the diagram instead.
