@@ -143,13 +143,25 @@ fn prepare_distinct<T: Send + Sync>(
         .collect()
 }
 
-/// What [`RelaxedMddRepair`] compiles for a problem before the search.
-pub struct PreparedRelaxedMdd {
-    /// The relaxed MDD of the whole problem.
-    mdd: Mdd,
-    /// A solution of the problem read from a path of the diagram, when the first path found is
-    /// one: the repair returns it at once.
-    exact_path: Option<Vec<isize>>,
+/// The solution of its problem that a path of exact nodes of `mdd` gives, if it has one: the
+/// variables branched on take the values of the path, the others (in no constraint of the
+/// diagram) the first value of their domain.
+fn exact_solution(mdd: &Mdd) -> Option<Vec<isize>> {
+    let (values, variables) = mdd.get_solution()?;
+    let problem = mdd.problem();
+    let mut solution: Vec<isize> = problem
+        .iter_variables()
+        .map(|variable| {
+            problem[variable]
+                .iter_domain()
+                .next()
+                .expect("a variable has a non-empty domain")
+        })
+        .collect();
+    for (value, variable) in values.into_iter().zip(variables) {
+        solution[variable.0] = value;
+    }
+    Some(solution)
 }
 
 /// Repairs assignments along the paths of a relaxed MDD of the whole problem, of at most `width`
@@ -188,8 +200,8 @@ impl RelaxedMddRepair {
         }
     }
 
-    /// The relaxed MDD of `problem`, with its exact path if it has one that is a solution.
-    fn compile(&self, problem: &Arc<Problem>) -> PreparedRelaxedMdd {
+    /// The relaxed MDD of `problem`.
+    fn compile(&self, problem: &Arc<Problem>) -> Mdd {
         let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
         let mut compiler = Compiler::new(
             Arc::clone(problem),
@@ -207,34 +219,17 @@ impl RelaxedMddRepair {
                 problem.number_variables()
             );
         }
-        let mdd = compiler.into_mdd();
-        // A path of exact nodes is a solution of the constraints of the diagram; the variables
-        // in no constraint take the first value of their domain.
-        let exact_path = mdd.get_solution().and_then(|(values, variables)| {
-            let mut solution: Vec<isize> = (0..problem.number_variables())
-                .map(|v| {
-                    problem[VariableIndex(v)]
-                        .iter_domain()
-                        .next()
-                        .expect("a variable has a non-empty domain")
-                })
-                .collect();
-            for (value, variable) in values.into_iter().zip(variables) {
-                solution[variable.0] = value;
-            }
-            problem.is_solution(&solution).then_some(solution)
-        });
-        PreparedRelaxedMdd { mdd, exact_path }
+        compiler.into_mdd()
     }
 
     /// Compiles the relaxed MDD of each distinct problem of `problems` in parallel, one entry per
     /// problem in order; the copies of a problem share their diagram.
-    pub fn prepare(&self, problems: &[Arc<Problem>]) -> Vec<Arc<PreparedRelaxedMdd>> {
+    pub fn prepare(&self, problems: &[Arc<Problem>]) -> Vec<Arc<Mdd>> {
         prepare_distinct(problems, |problem| self.compile(problem))
     }
 
     /// Repairs `assignment`, an assignment of `problem`, in place, with the values of a path of the
-    /// relaxed MDD in `prepared`, sampled with `rng`. `probability(variable, value)` is the
+    /// relaxed MDD `mdd` of `problem`, sampled with `rng`. `probability(variable, value)` is the
     /// probability of a raw value for a variable, over `0..domain_size`.
     ///
     /// The path is drawn from the root, one layer at a time. At the layer of a variable of `free`,
@@ -247,13 +242,12 @@ impl RelaxedMddRepair {
     pub fn repair(
         &self,
         problem: &Problem,
-        prepared: &PreparedRelaxedMdd,
+        mdd: &Mdd,
         assignment: &mut [isize],
         free: &[usize],
         rng: &mut StdRng,
         probability: impl Fn(usize, usize) -> f64,
     ) {
-        let mdd = &prepared.mdd;
         if free.is_empty() || mdd.is_unsat() {
             return;
         }
@@ -335,7 +329,7 @@ pub struct BatchRelaxedRepair<'a> {
     repair: &'a RelaxedMddRepair,
     /// What was compiled for each row, `None` once the row is solved. The rows of the same
     /// problem share it.
-    prepared: Vec<Option<Arc<PreparedRelaxedMdd>>>,
+    prepared: Vec<Option<Arc<Mdd>>>,
 }
 
 impl<'a> BatchRelaxedRepair<'a> {
@@ -362,7 +356,7 @@ impl<'a> BatchRelaxedRepair<'a> {
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(row, assignment)| {
-                    let Some(prepared) = self.prepared[row].as_deref() else {
+                    let Some(mdd) = self.prepared[row].as_deref() else {
                         return;
                     };
                     if destroyed[row].is_empty() {
@@ -371,7 +365,7 @@ impl<'a> BatchRelaxedRepair<'a> {
                     let mut rng = StdRng::seed_from_u64(seeds[row]);
                     self.repair.repair(
                         &problems[row],
-                        prepared,
+                        mdd,
                         assignment,
                         &destroyed[row],
                         &mut rng,
@@ -382,14 +376,14 @@ impl<'a> BatchRelaxedRepair<'a> {
     }
 
     /// What the relaxed MDD of `row` proves: no solution when it has no path from the root to the
-    /// sink (a relaxed MDD holds every solution of its problem), or a solution when a path of exact
-    /// nodes was found in it. `None` once the row is solved, as nothing is kept for it then.
+    /// sink (a relaxed MDD holds every solution of its problem), or a solution when it has a path
+    /// of exact nodes. `None` once the row is solved, as nothing is kept for it then.
     pub fn proved(&self, row: usize) -> Option<Proved> {
-        let prepared = self.prepared[row].as_ref()?;
-        if prepared.mdd.is_unsat() {
+        let mdd = self.prepared[row].as_ref()?;
+        if mdd.is_unsat() {
             return Some(Proved::Unsatisfiable);
         }
-        prepared.exact_path.clone().map(Proved::Solution)
+        exact_solution(mdd).map(Proved::Solution)
     }
 
     /// Frees what was compiled for the rows flagged in `solved`.
@@ -717,17 +711,17 @@ mod tests {
             CompileLimits::new().with_node_limit(20),
         );
         let prepared = limited.prepare(std::slice::from_ref(&problem));
-        assert!(!prepared[0].mdd.is_exact());
-        assert!(prepared[0].exact_path.is_none());
+        assert!(!prepared[0].is_exact());
+        assert!(exact_solution(&prepared[0]).is_none());
         // Without the limit, the same width compiles the exact diagram.
         let prepared = relaxed(usize::MAX).prepare(std::slice::from_ref(&problem));
-        assert!(prepared[0].mdd.is_exact());
-        assert!(prepared[0].exact_path.is_some());
+        assert!(prepared[0].is_exact());
+        assert!(exact_solution(&prepared[0]).is_some_and(|s| problem.is_solution(&s)));
         // A single pass at a width that allows more leaves a looser diagram than the fix point.
         let one_pass = RelaxedMddRepair::new(4, 1, CompileLimits::new())
             .prepare(std::slice::from_ref(&problem));
         let fix_point = relaxed(4).prepare(&[problem]);
-        assert!(one_pass[0].mdd.count_solutions() >= fix_point[0].mdd.count_solutions());
+        assert!(one_pass[0].count_solutions() >= fix_point[0].count_solutions());
     }
 
     #[test]
@@ -761,9 +755,7 @@ mod tests {
     fn the_relaxed_repair_samples_even_when_the_network_gives_every_value_a_zero_probability() {
         let problem = clique_problem(3, 3);
         let repair = relaxed(100);
-        let mut prepared = repair.prepare(std::slice::from_ref(&problem));
-        // Without its exact path, the repair has to sample one in the diagram.
-        Arc::get_mut(&mut prepared[0]).unwrap().exact_path = None;
+        let prepared = repair.prepare(std::slice::from_ref(&problem));
 
         let mut next = vec![0, 0, 0];
         repair.repair(
@@ -786,7 +778,7 @@ mod tests {
         let problem = clique_problem(2, 3);
         let repair = relaxed(100);
         let prepared = repair.prepare(std::slice::from_ref(&problem));
-        let first = prepared[0].mdd.decision_at_layer(0).0;
+        let first = prepared[0].decision_at_layer(0).0;
         let second = 1 - first;
         for seed in 0..20 {
             let mut next = vec![0, 0];
@@ -814,7 +806,7 @@ mod tests {
         let problem = clique_problem(2, 3);
         let repair = relaxed(100);
         let prepared = repair.prepare(std::slice::from_ref(&problem));
-        let first = prepared[0].mdd.decision_at_layer(0).0;
+        let first = prepared[0].decision_at_layer(0).0;
         let second = 1 - first;
         for seed in 0..20 {
             let mut next = vec![0, 0];
@@ -841,7 +833,7 @@ mod tests {
         let problem = clique_problem(2, 3);
         let repair = relaxed(100);
         let prepared = repair.prepare(std::slice::from_ref(&problem));
-        let first = prepared[0].mdd.decision_at_layer(0).0;
+        let first = prepared[0].decision_at_layer(0).0;
         let second = 1 - first;
         let mut seen = [false; 3];
         for seed in 0..40 {
