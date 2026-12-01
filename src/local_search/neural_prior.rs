@@ -38,6 +38,7 @@ use burn::tensor::{Distribution, Int, Tensor};
 use rand::rngs::StdRng;
 
 use crate::destroy::{DestroyKind, DestroyOperator};
+use crate::mdd::CompileLimits;
 use crate::mdd::arena::MddCompilationConfig;
 use crate::modelling::Problem;
 use crate::modelling::Solution;
@@ -433,6 +434,12 @@ pub struct NeuralRelaxedMddSearchConfig {
     pub destroy_fraction: f64,
     /// Largest number of nodes of a layer of the relaxed MDD, at least 1.
     pub width: usize,
+    /// Most passes of the refinement that compiles each relaxed MDD, at least 1; `usize::MAX`
+    /// refines to the fix point. The later passes tighten a diagram little for what they cost.
+    pub max_passes: usize,
+    /// Bounds the compilation of each relaxed MDD. A compilation that reaches a limit keeps the
+    /// diagram built so far, which is still a valid relaxation: see [`CompileLimits`].
+    pub compile_limits: CompileLimits,
 }
 
 impl Default for NeuralRelaxedMddSearchConfig {
@@ -441,6 +448,8 @@ impl Default for NeuralRelaxedMddSearchConfig {
             destroy_kind: DestroyKind::default(),
             destroy_fraction: 1.0,
             width: 1,
+            max_passes: usize::MAX,
+            compile_limits: CompileLimits::new(),
         }
     }
 }
@@ -451,8 +460,8 @@ impl Default for NeuralRelaxedMddSearchConfig {
 pub struct NeuralRelaxedMddSearch<B: Backend, Ba, N> {
     /// The network and destroy operator.
     core: Core<B, Ba, N>,
-    /// Largest number of nodes of a layer of the relaxed MDDs.
-    width: usize,
+    /// Compiles the relaxed MDDs, and repairs along their paths.
+    repair: RelaxedMddRepair,
 }
 
 impl<B, Ba, N> NeuralRelaxedMddSearch<B, Ba, N>
@@ -471,7 +480,7 @@ where
                 device,
                 batch: PhantomData,
             },
-            width: config.width,
+            repair: RelaxedMddRepair::new(config.width, config.max_passes, config.compile_limits),
         }
     }
 }
@@ -484,10 +493,9 @@ where
 {
     fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> crate::Result<Box<dyn SearchState + 'a>> {
         Ba::check_problems(problems)?;
-        let repair = RelaxedMddRepair::new(self.width);
         Ok(Box::new(NeuralRelaxedMddState {
             search: self,
-            repair: BatchRelaxedRepair::new(repair, problems),
+            repair: BatchRelaxedRepair::new(&self.repair, problems),
         }))
     }
 }
@@ -497,7 +505,7 @@ struct NeuralRelaxedMddState<'a, B: Backend, Ba, N> {
     /// The components of the search.
     search: &'a NeuralRelaxedMddSearch<B, Ba, N>,
     /// Repairs the freed variables on the rows.
-    repair: BatchRelaxedRepair,
+    repair: BatchRelaxedRepair<'a>,
 }
 
 impl<B, Ba, N> SearchState for NeuralRelaxedMddState<'_, B, Ba, N>

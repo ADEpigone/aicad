@@ -25,7 +25,7 @@
 //!
 //! [`BatchRepair`] holds those for the rows of a batch and repairs all of them in parallel.
 //!
-//! The relaxed MDDs are prepared the same way, once per problem and in parallel, by
+//! The relaxed MDDs are prepared the same way, once per distinct problem and in parallel, by
 //! [`RelaxedMddRepair::prepare`], and held for a batch by [`BatchRelaxedRepair`]. What a diagram
 //! settles is reported by [`BatchRelaxedRepair::proved`] before the search steps the problem: no
 //! solution when it has no path, a solution when it has a path of exact nodes. Otherwise each
@@ -43,7 +43,11 @@
 //!   leave nothing to sample, so each weight of a freed variable is at least a small floor.
 //! - **Compiling a relaxed MDD is the costly part.** Its memory grows with the number of layers,
 //!   the width and the number of constraints, and a whole batch is compiled at once: wide
-//!   diagrams of large problems need small batches.
+//!   diagrams of large problems need small batches. [`RelaxedMddRepair`] bounds the number of
+//!   passes of the refinement and takes [`CompileLimits`]: a compilation stopped by a limit keeps
+//!   the diagram built so far, which is still a valid relaxation, so the search goes on with it.
+//! - **The copies of a problem share one diagram.** A batch can hold the same problem several
+//!   times (several searches on it): both repairs compile each distinct problem once.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,13 +64,66 @@ use crate::mdd::arena::{MddCompilationConfig, compile_constraints};
 use crate::mdd::heuristics::{
     CompilationHeuristic, MergeHeuristic, OrderingHeuristic, SelectHeuristic,
 };
-use crate::mdd::{CompiledConstraint, Compiler, Mdd, MddArena};
+use crate::mdd::{CompileLimits, CompiledConstraint, Compiler, Mdd, MddArena};
 use crate::modelling::{ConstraintIndex, Problem, ValueIndex, VariableIndex};
 use crate::sampling::{DecodeMode, argmax, sample_categorical_with, sample_solution_with};
 
 /// The decomposed MDDs of a problem, one compiled constraint per constraint. The `Arc` is shared
 /// by the copies of the same problem in a batch.
 pub type Compiled = Arc<Vec<CompiledConstraint>>;
+
+/// Below this many distinct problems, preparing them shows no progress bar: it would finish
+/// before it could be read.
+const PROGRESS_BAR_MIN_PROBLEMS: usize = 4;
+
+/// `prepare` applied once to each distinct problem of `problems`, in parallel on the worker pool,
+/// and shared by every row of the same problem: the same problem can appear several times in a
+/// batch, for instance to run several searches on it. Shows a progress bar from
+/// [`PROGRESS_BAR_MIN_PROBLEMS`] distinct problems on.
+fn prepare_distinct<T: Send + Sync>(
+    problems: &[Arc<Problem>],
+    prepare: impl Fn(&Arc<Problem>) -> T + Sync,
+) -> Vec<Arc<T>> {
+    let mut first_of: HashMap<usize, usize> = HashMap::new();
+    let mut unique: Vec<&Arc<Problem>> = Vec::new();
+    let slots: Vec<usize> = problems
+        .iter()
+        .map(|problem| {
+            *first_of
+                .entry(Arc::as_ptr(problem) as usize)
+                .or_insert_with(|| {
+                    unique.push(problem);
+                    unique.len() - 1
+                })
+        })
+        .collect();
+    let prepare = |problem: &&Arc<Problem>| Arc::new(prepare(problem));
+    let prepared: Vec<Arc<T>> = if unique.len() < PROGRESS_BAR_MIN_PROBLEMS {
+        crate::utils::worker_pool().install(|| unique.par_iter().map(prepare).collect())
+    } else {
+        let progress = ProgressBar::new(unique.len() as u64);
+        progress.set_style(
+            ProgressStyle::with_template(
+                "{msg} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
+            )
+            .expect("hard-coded progress bar template should always be valid"),
+        );
+        progress.set_message("Compiling MDDs");
+        let prepared = crate::utils::worker_pool().install(|| {
+            unique
+                .par_iter()
+                .progress_with(progress.clone())
+                .map(prepare)
+                .collect()
+        });
+        progress.finish_and_clear();
+        prepared
+    };
+    slots
+        .into_iter()
+        .map(|slot| Arc::clone(&prepared[slot]))
+        .collect()
+}
 
 /// What [`RelaxedMddRepair`] compiles for a problem before the search.
 pub struct PreparedRelaxedMdd {
@@ -82,6 +139,12 @@ pub struct PreparedRelaxedMdd {
 pub struct RelaxedMddRepair {
     /// The largest number of nodes of a layer of the relaxed MDD.
     pub width: usize,
+    /// The most passes of the refinement that compiles it (see [`Compiler::refine`]); `usize::MAX`
+    /// refines to the fix point.
+    pub max_passes: usize,
+    /// Bounds the compilation of each diagram. One that reaches a limit keeps the diagram built so
+    /// far, a valid relaxation: see [`CompileLimits`].
+    pub limits: CompileLimits,
 }
 
 impl RelaxedMddRepair {
@@ -89,64 +152,67 @@ impl RelaxedMddRepair {
     /// MDD can still be sampled.
     const MIN_WEIGHT: f64 = 1e-12;
 
-    /// A repair on relaxed MDDs of at most `width` nodes per layer.
-    pub fn new(width: usize) -> Self {
-        Self { width }
+    /// A repair on relaxed MDDs of at most `width` nodes per layer, compiled in at most
+    /// `max_passes` passes and within `limits`.
+    ///
+    /// # Panics
+    ///
+    /// If `width` or `max_passes` is 0.
+    pub fn new(width: usize, max_passes: usize, limits: CompileLimits) -> Self {
+        assert!(width >= 1, "the width of a relaxed MDD must be at least 1");
+        assert!(max_passes >= 1, "max_passes must be at least 1");
+        Self {
+            width,
+            max_passes,
+            limits,
+        }
     }
 
-    /// Compiles the relaxed MDD of each problem, in parallel, one entry per problem in order.
-    pub fn prepare(&self, problems: &[Arc<Problem>]) -> Vec<Option<PreparedRelaxedMdd>> {
-        let progress = ProgressBar::new(problems.len() as u64);
-        progress.set_style(
-            ProgressStyle::with_template(
-                "{msg} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
-            )
-            .expect("hard-coded progress bar template should always be valid"),
+    /// The relaxed MDD of `problem`, with its exact path if it has one that is a solution.
+    fn compile(&self, problem: &Arc<Problem>) -> PreparedRelaxedMdd {
+        let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
+        let mut compiler = Compiler::new(
+            Arc::clone(problem),
+            CompilationHeuristic {
+                ordering: OrderingHeuristic::MinDomMaxLinked,
+                merge: MergeHeuristic::StateSimilarity,
+                selection: SelectHeuristic::Greedy,
+            },
+            &constraints,
         );
-        progress.set_message("Compiling MDDs");
-        crate::utils::worker_pool().install(|| {
-            problems
-                .par_iter()
-                .progress_with(progress.clone())
-                .map(|problem: &Arc<Problem>| {
-                    let constraints: Vec<ConstraintIndex> = problem.iter_constraints().collect();
-
-                    let mut compiler = Compiler::new(
-                        Arc::clone(problem),
-                        CompilationHeuristic {
-                            ordering: OrderingHeuristic::MinDomMaxLinked,
-                            merge: MergeHeuristic::StateSimilarity,
-                            selection: SelectHeuristic::Greedy,
-                        },
-                        &constraints,
-                    );
-
-                    compiler.refine(self.width, usize::MAX);
-                    let mdd = compiler.into_mdd();
-
-                    let n = problem.number_variables();
-
-                    let exact_path = mdd.get_solution().and_then(|(values, variables)| {
-                        let mut solution: Vec<isize> = (0..n)
-                            .map(|v| {
-                                problem[VariableIndex(v)]
-                                    .iter_domain()
-                                    .next()
-                                    .expect("Variables should not have empty domain")
-                            })
-                            .collect();
-
-                        for (value, variable) in values.into_iter().zip(variables) {
-                            solution[variable.0] = value;
-                        }
-
-                        problem.is_solution(&solution).then_some(solution)
-                    });
-                    Some(PreparedRelaxedMdd { mdd, exact_path })
+        if let Some(reason) = compiler.refine_with(self.width, self.max_passes, &self.limits) {
+            log::info!(
+                "the relaxed MDD of a problem of {} variables stopped compiling ({reason}): the \
+                 search uses the diagram built so far",
+                problem.number_variables()
+            );
+        }
+        let mdd = compiler.into_mdd();
+        // A path of exact nodes is a solution of the constraints of the diagram; the variables
+        // in no constraint take the first value of their domain.
+        let exact_path = mdd.get_solution().and_then(|(values, variables)| {
+            let mut solution: Vec<isize> = (0..problem.number_variables())
+                .map(|v| {
+                    problem[VariableIndex(v)]
+                        .iter_domain()
+                        .next()
+                        .expect("a variable has a non-empty domain")
                 })
-                .collect()
-        })
+                .collect();
+            for (value, variable) in values.into_iter().zip(variables) {
+                solution[variable.0] = value;
+            }
+            problem.is_solution(&solution).then_some(solution)
+        });
+        PreparedRelaxedMdd { mdd, exact_path }
     }
+
+    /// Compiles the relaxed MDD of each distinct problem of `problems` in parallel, one entry per
+    /// problem in order; the copies of a problem share their diagram.
+    pub fn prepare(&self, problems: &[Arc<Problem>]) -> Vec<Arc<PreparedRelaxedMdd>> {
+        prepare_distinct(problems, |problem| self.compile(problem))
+    }
+
     /// The next assignment of `problem`, given its `current` assignment and the `free` variables
     /// the search may change: the other values are kept. `probability(variable, value)` is the
     /// probability of a raw value for a variable, over `0..domain_size`.
@@ -234,17 +300,18 @@ impl RelaxedMddRepair {
 
 /// A [`RelaxedMddRepair`] prepared for the rows of a batch: it owns the relaxed MDDs of every row
 /// and repairs all the rows at once.
-pub struct BatchRelaxedRepair {
+pub struct BatchRelaxedRepair<'a> {
     /// Repairs one row.
-    repair: RelaxedMddRepair,
-    /// What was compiled for each row, `None` once the row is solved.
-    prepared: Vec<Option<PreparedRelaxedMdd>>,
+    repair: &'a RelaxedMddRepair,
+    /// What was compiled for each row, `None` once the row is solved. The rows of the same
+    /// problem share it.
+    prepared: Vec<Option<Arc<PreparedRelaxedMdd>>>,
 }
 
-impl BatchRelaxedRepair {
+impl<'a> BatchRelaxedRepair<'a> {
     /// Compiles the relaxed MDDs of `problems`, one row each.
-    pub fn new(repair: RelaxedMddRepair, problems: &[Arc<Problem>]) -> Self {
-        let prepared = repair.prepare(problems);
+    pub fn new(repair: &'a RelaxedMddRepair, problems: &[Arc<Problem>]) -> Self {
+        let prepared = repair.prepare(problems).into_iter().map(Some).collect();
         Self { repair, prepared }
     }
 
@@ -266,7 +333,7 @@ impl BatchRelaxedRepair {
                     let mut rng = StdRng::seed_from_u64(seeds[row]);
                     self.repair.repair(
                         &problems[row],
-                        self.prepared[row].as_ref(),
+                        self.prepared[row].as_deref(),
                         &assignments[row],
                         &destroyed[row],
                         &mut rng,
@@ -354,10 +421,6 @@ impl MddRepair {
             .unwrap_or(1)
     }
 
-    /// Below this many distinct problems, `prepare` shows no progress bar: it would finish
-    /// before it could be read.
-    const PROGRESS_BAR_MIN_PROBLEMS: usize = 4;
-
     /// Compiles the constraints of every distinct problem of `problems` in parallel.
     ///
     /// The arena that shares the structures of the constraints is local to the call: it is
@@ -369,57 +432,9 @@ impl MddRepair {
     /// problem.
     pub fn prepare(&self, problems: &[Arc<Problem>]) -> Vec<Compiled> {
         let arena = MddArena::new();
-        // The same problem can appear several times in a batch, for instance to run several
-        // searches on it: it is compiled once.
-        let mut first_of: HashMap<usize, usize> = HashMap::new();
-        let mut unique: Vec<&Arc<Problem>> = Vec::new();
-        let slots: Vec<usize> = problems
-            .iter()
-            .map(|problem| {
-                *first_of
-                    .entry(Arc::as_ptr(problem) as usize)
-                    .or_insert_with(|| {
-                        unique.push(problem);
-                        unique.len() - 1
-                    })
-            })
-            .collect();
-
-        let compile = |problem: &&Arc<Problem>| {
-            Arc::new(compile_constraints(
-                problem,
-                &arena,
-                &self.compilation,
-                self.domain_size,
-            ))
-        };
-        let compiled: Vec<Arc<Vec<CompiledConstraint>>> =
-            if unique.len() < Self::PROGRESS_BAR_MIN_PROBLEMS {
-                crate::utils::worker_pool().install(|| unique.par_iter().map(compile).collect())
-            } else {
-                let progress = ProgressBar::new(unique.len() as u64);
-                progress.set_style(
-                    ProgressStyle::with_template(
-                        "{msg} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
-                    )
-                    .expect("hard-coded progress bar template should always be valid"),
-                );
-                progress.set_message("Compiling MDDs");
-                let compiled = crate::utils::worker_pool().install(|| {
-                    unique
-                        .par_iter()
-                        .progress_with(progress.clone())
-                        .map(compile)
-                        .collect()
-                });
-                progress.finish_and_clear();
-                compiled
-            };
-
-        slots
-            .into_iter()
-            .map(|slot| Arc::clone(&compiled[slot]))
-            .collect()
+        prepare_distinct(problems, |problem| {
+            compile_constraints(problem, &arena, &self.compilation, self.domain_size)
+        })
     }
 
     /// The next assignment of `problem`, given its `current` assignment and the `free` variables
@@ -642,26 +657,68 @@ mod tests {
         assert_eq!(next, [2, 1, 0]);
     }
 
+    /// A relaxed repair of the given width, refined to the fix point without limits.
+    fn relaxed(width: usize) -> RelaxedMddRepair {
+        RelaxedMddRepair::new(width, usize::MAX, CompileLimits::new())
+    }
+
+    #[test]
+    fn the_copies_of_a_problem_share_their_relaxed_mdd() {
+        let a = clique_problem(5, 5);
+        let b = clique_problem(5, 5);
+        let prepared = relaxed(3).prepare(&[Arc::clone(&a), Arc::clone(&b), a]);
+        assert!(Arc::ptr_eq(&prepared[0], &prepared[2]));
+        assert!(!Arc::ptr_eq(&prepared[0], &prepared[1]));
+    }
+
+    #[test]
+    fn the_compile_settings_of_the_relaxed_repair_are_followed() {
+        // Six variables pairwise different over six values: the exact diagram has 2^6 nodes, so
+        // a node limit of 20 stops the compilation early, and the diagram is left relaxed: no
+        // exact path, nothing proved.
+        let problem = clique_problem(6, 6);
+        let limited = RelaxedMddRepair::new(
+            usize::MAX,
+            usize::MAX,
+            CompileLimits::new().with_node_limit(20),
+        );
+        let prepared = limited.prepare(std::slice::from_ref(&problem));
+        assert!(!prepared[0].mdd.is_exact());
+        assert!(prepared[0].exact_path.is_none());
+        // Without the limit, the same width compiles the exact diagram.
+        let prepared = relaxed(usize::MAX).prepare(std::slice::from_ref(&problem));
+        assert!(prepared[0].mdd.is_exact());
+        assert!(prepared[0].exact_path.is_some());
+        // A single pass at a width that allows more leaves a looser diagram than the fix point.
+        let one_pass = RelaxedMddRepair::new(4, 1, CompileLimits::new())
+            .prepare(std::slice::from_ref(&problem));
+        let fix_point = relaxed(4).prepare(&[problem]);
+        assert!(one_pass[0].mdd.count_solutions() >= fix_point[0].mdd.count_solutions());
+    }
+
     #[test]
     fn the_relaxed_repair_proves_what_its_diagrams_settle() {
         // Four variables pairwise different over three values have no solution; the width is
         // large enough for the diagrams to be exact, so the other two problems have an exact path.
         let problems = vec![clique_problem(3, 3), clique_problem(4, 3)];
-        let batch = BatchRelaxedRepair::new(RelaxedMddRepair::new(100), &problems);
+        let repair = relaxed(100);
+        let batch = BatchRelaxedRepair::new(&repair, &problems);
         match batch.proved(0) {
             Some(Proved::Solution(solution)) => assert!(problems[0].is_solution(&solution)),
             other => panic!("expected a solution, got {other:?}"),
         }
         assert_eq!(batch.proved(1), Some(Proved::Unsatisfiable));
         // A diagram of width 1 of a clique has no exact path, nor proves anything.
-        let batch = BatchRelaxedRepair::new(RelaxedMddRepair::new(1), &problems[..1]);
+        let repair = relaxed(1);
+        let batch = BatchRelaxedRepair::new(&repair, &problems[..1]);
         assert_eq!(batch.proved(0), None);
     }
 
     #[test]
     fn a_solved_row_proves_nothing_any_more() {
         let problems = vec![clique_problem(4, 3)];
-        let mut batch = BatchRelaxedRepair::new(RelaxedMddRepair::new(100), &problems);
+        let repair = relaxed(100);
+        let mut batch = BatchRelaxedRepair::new(&repair, &problems);
         batch.solved(&[true]);
         assert_eq!(batch.proved(0), None);
     }
@@ -669,14 +726,14 @@ mod tests {
     #[test]
     fn the_relaxed_repair_samples_even_when_the_network_gives_every_value_a_zero_probability() {
         let problem = clique_problem(3, 3);
-        let repair = RelaxedMddRepair::new(100);
+        let repair = relaxed(100);
         let mut prepared = repair.prepare(std::slice::from_ref(&problem));
         // Without its exact path, the repair has to sample one in the diagram.
-        prepared[0].as_mut().unwrap().exact_path = None;
+        Arc::get_mut(&mut prepared[0]).unwrap().exact_path = None;
 
         let next = repair.repair(
             &problem,
-            prepared[0].as_ref(),
+            Some(&*prepared[0]),
             &[0, 0, 0],
             &[0, 1, 2],
             &mut StdRng::seed_from_u64(0),

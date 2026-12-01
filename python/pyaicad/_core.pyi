@@ -342,18 +342,34 @@ class PySearch:
 
     @final
     class NeuralRelaxedMdd(PySearch):
-        __match_args__ = ("destroy_kind", "destroy_fraction", "width")
+        __match_args__ = (
+            "destroy_kind",
+            "destroy_fraction",
+            "width",
+            "max_passes",
+            "compile_time_limit",
+            "compile_node_limit",
+        )
         @property
         def destroy_kind(self) -> PyDestroyKind: ...
         @property
         def destroy_fraction(self) -> float: ...
         @property
         def width(self) -> int: ...
+        @property
+        def max_passes(self) -> Optional[int]: ...
+        @property
+        def compile_time_limit(self) -> Optional[float]: ...
+        @property
+        def compile_node_limit(self) -> Optional[int]: ...
         def __new__(
             cls,
             destroy_kind: PyDestroyKind,
             destroy_fraction: float,
             width: int,
+            max_passes: Optional[int],
+            compile_time_limit: Optional[float],
+            compile_node_limit: Optional[int],
         ) -> "PySearch.NeuralRelaxedMdd": ...
 
 @final

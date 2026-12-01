@@ -32,6 +32,7 @@ from typing import Any, List, Optional, Sequence, Union, overload
 from . import _core
 from ._runtime import require_learning, set_seed
 from .learning import Checkpoint
+from .mdd import CompileLimits, _passes
 from .model import Model
 
 __all__ = [
@@ -348,6 +349,13 @@ class NeuralRelaxedMddSearch(_LocalSearch):
         destroy: Which variables are repaired at each iteration; see :class:`NeuralPriorSearch`.
         destroy_fraction: The fraction of the variables repaired at each iteration.
         width: The largest number of nodes of a layer of the relaxed MDD, at least 1.
+        max_passes: The most passes of the refinement that compiles each diagram, as in
+            :meth:`pyaicad.Compiler.compile`; ``None`` refines to the fix point. The later passes
+            tighten a diagram little for what they cost.
+        compile_limits: Bounds the compilation of each diagram (:class:`pyaicad.CompileLimits`).
+            A compilation that reaches a limit keeps the diagram built so far, still a valid
+            relaxation, and the search uses it. The compilation time counts in the ``runtime``
+            and ``compile_time`` of the result, and in the time limit of the search.
         batch_size: How many problems are stepped together on the device; see
             :class:`NeuralPriorSearch`.
     """
@@ -356,6 +364,8 @@ class NeuralRelaxedMddSearch(_LocalSearch):
     destroy: str = "related"
     destroy_fraction: float = 1.0
     width: int = 1
+    max_passes: Optional[int] = None
+    compile_limits: Optional[CompileLimits] = None
     batch_size: Optional[int] = None
 
     name = "neural-relaxed-mdd"
@@ -365,15 +375,24 @@ class NeuralRelaxedMddSearch(_LocalSearch):
         _check_search(self.destroy, self.destroy_fraction, self.batch_size)
         if self.width < 1:
             raise ValueError("width must be at least 1")
+        _passes(self.max_passes)
+        if self.compile_limits is not None and not isinstance(self.compile_limits, CompileLimits):
+            raise TypeError(
+                f"compile_limits must be a CompileLimits, got {type(self.compile_limits).__name__}"
+            )
 
     def _checkpoint(self) -> Optional[Checkpoint]:
         return _load(self.checkpoint)
 
     def _search(self) -> Any:
+        limits = self.compile_limits
         return _core.PySearch.NeuralRelaxedMdd(
             destroy_kind=_DESTROY[self.destroy],
             destroy_fraction=self.destroy_fraction,
             width=self.width,
+            max_passes=self.max_passes,
+            compile_time_limit=None if limits is None else limits.time_limit,
+            compile_node_limit=None if limits is None else limits.node_limit,
         )
 
 

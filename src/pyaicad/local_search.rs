@@ -143,11 +143,16 @@ pub enum PySearch {
         bp_tolerance: f64,
     },
     /// A trained network whose probabilities weight the paths of a relaxed MDD of the problem, of
-    /// at most `width` nodes per layer. Needs the `learning` feature to run.
+    /// at most `width` nodes per layer, compiled in at most `max_passes` passes (`None`: to the
+    /// fix point) and within `compile_time_limit` seconds and `compile_node_limit` nodes. Needs
+    /// the `learning` feature to run.
     NeuralRelaxedMdd {
         destroy_kind: PyDestroyKind,
         destroy_fraction: f64,
         width: usize,
+        max_passes: Option<usize>,
+        compile_time_limit: Option<f64>,
+        compile_node_limit: Option<usize>,
     },
 }
 
@@ -201,11 +206,24 @@ impl TryFrom<&PySearch> for SearchConfig {
                 destroy_kind,
                 destroy_fraction,
                 width,
-            } => SearchConfig::NeuralRelaxedMdd(NeuralRelaxedMddSearchConfig {
-                destroy_kind: destroy_kind.into(),
-                destroy_fraction: *destroy_fraction,
-                width: *width,
-            }),
+                max_passes,
+                compile_time_limit,
+                compile_node_limit,
+            } => {
+                if *width == 0 || *max_passes == Some(0) {
+                    return Err("width and max_passes must be at least 1".to_string());
+                }
+                SearchConfig::NeuralRelaxedMdd(NeuralRelaxedMddSearchConfig {
+                    destroy_kind: destroy_kind.into(),
+                    destroy_fraction: *destroy_fraction,
+                    width: *width,
+                    max_passes: max_passes.unwrap_or(usize::MAX),
+                    compile_limits: super::compiler::compile_limits(
+                        *compile_time_limit,
+                        *compile_node_limit,
+                    )?,
+                })
+            }
             #[cfg(not(feature = "learning"))]
             PySearch::NeuralPrior { .. }
             | PySearch::NeuralPriorBp { .. }
