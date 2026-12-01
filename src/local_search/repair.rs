@@ -36,8 +36,8 @@
 //!
 //! - **Sampling follows the rng it is given.** [`MddRepair::repair`] runs for many rows in
 //!   parallel, so each row gets its own generator, seeded beforehand; the process-wide one would
-//!   make the result depend on the thread schedule. [`RelaxedMddRepair::repair`] does not follow
-//!   it yet: the sampling of a path takes no generator, so its repairs are not reproducible.
+//!   make the result depend on the thread schedule. [`RelaxedMddRepair::repair`] samples its
+//!   path with the generator of its row too.
 //! - **A probability is never zero on the relaxed MDD.** A confident network gives some values a
 //!   probability that rounds to 0 in `f32`; a node whose edges all lead to such values would
 //!   leave nothing to sample, so each weight of a freed variable is at least a small floor.

@@ -337,8 +337,7 @@ class NeuralRelaxedMddSearch(_LocalSearch):
     sampled from the diagram, the other variables keeping their values (almost surely).
 
     A diagram without any path proves its problem infeasible, which is then reported without
-    being searched. The sampling of the paths does not follow the ``seed`` of
-    :func:`local_search`, so two runs may differ.
+    being searched.
 
     What problems a network accepts depends on the network: see its documentation in the Rust
     crate (``neural::consformer`` for ConsFormer).

@@ -483,7 +483,7 @@ where
     Ba: Batch<B>,
     N: Network<B, Ba>,
 {
-    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> Result<Box<dyn SearchState + 'a>, String> {
+    fn setup<'a>(&'a self, problems: &[Arc<Problem>]) -> crate::Result<Box<dyn SearchState + 'a>> {
         Ba::check_problems(problems)?;
         let repair = RelaxedMddRepair::new(self.width);
         Ok(Box::new(NeuralRelaxedMddState {
